@@ -17,20 +17,20 @@ The [catalog](../../projects/wasm-memory/cases.json) retains all 27 configuratio
 Work from the repository root with Python 3.12 and `python3 -m pip install -r requirements.txt`. The cases create real VMs and need private profiles and artifacts. Follow [host admission and isolation](../guides/smoke_runner_isolation.md#canonical-multi-host-admission) before launch. Reserve an exclusive workspace, registry port and non-overlapping guest and base addresses. Check the bridge, routes, shared network and existing workloads. Keep profiles, results and raw evidence private and outside Git.
 
 1. Create [the QEMU environment](../guides/configuration_reference.md#configure-the-qemu-environment) at `~/.continuum/configs/profiles/environment/wasm-r12-local.yaml`. Set `guest_release: '22.04'`, `cpu_pin: true`, `delete_on_exit: true` and `netperf: false`. Leave network emulation off. Allow for a controller and worker with eight pinned vCPUs, full quota and 100 GiB each, plus host overhead and disk space for the images.
-2. Under `~/.continuum/configs/profiles/software/` create the profile named by `use.software`, for example `wasm-r12-wamr-local.yaml`. Assign [`kube_kata`](kube_kata_on_continuum.md#canonical-maintained-software-inputs) to both VMs with `runtime: runc`, `runtime_filesystem: overlayfs`, `kube_version: v1.27.0`, `kube_deployment: pod`, `cache_worker: true` and `pod_capacity: {max_pods: 500, node_cidr_prefix: 22}` across the comparison. The development runs used the [R03 node archive and four matching component images](columbo_on_continuum.md#provenance-and-retrieval) with the [other Kubernetes and Flannel inputs](columbo_on_continuum.md#explicit-software-inputs). Include the [stock Metrics Server pin](kube_kata_on_continuum.md#resource-metrics-for-r04). The isolated test deployment uses `resource_metrics: {kubelet_insecure_tls: true}`, which skips kubelet certificate verification. Omit Kata and Jaeger.
-3. For every configuration except runc/Python add one `wasm_runtime` module. Use `assign_to: {match: {tier: cloud}}` for both modules. Supply exactly the records below under its `config`. Each needs a canonical absolute `path` to a local file and its exact `sha256` from the [current software descriptor](../../modules/software/wasm_runtime/descriptor.py).
+2. Copy the [R03 template](../../configs/profiles/software/kubecontrol.yaml) to `~/.continuum/configs/profiles/software/columbo-r03-local.yaml`. Set the six [private paths](columbo_on_continuum.md#provenance-and-retrieval) for the node archive, manifest and four matching component images. Preserve the digests and `oci-archive:` prefixes. The [profile recipe](#create-the-software-profiles) adds stock Metrics Server. It needs no R04 or Kata archives.
+3. Collect the files for the arms you plan to run in one private local directory on the CLI host. Set `runtime_files` to that directory. Use the library and shim basenames below and `libyajl.so.2` for every crun variant. Use `crun_exec` for Python and [rebuild crun](#rebuild-embedded-crun) for the four embedded engines.
 
 | Arm in the YAML filename | Records | Inputs |
 | --- | --- | --- |
-| `crun-wamr` | `crun`, `libiwasm`, `libyajl` | Rebuilt crun and recovered `wamr/libiwasm.so` |
-| `crun-wasmtime` | `crun_wasmtime`, `libwasmtime`, `libyajl` | Rebuilt crun and full Wasmtime 23.0.1 C API |
-| `crun-wasmer` | `crun_wasmer`, `libwasmer`, `libyajl` | Rebuilt crun and full Wasmer 4.3.5 |
-| `crun-wasmedge` | `crun_wasmedge`, `libwasmedge`, `libyajl` | Rebuilt crun and WasmEdge 0.14.0, with `libwasmedge.so.0.1.0` staged as a regular `libwasmedge.so.0` |
+| `crun-wamr` | `crun`, `libiwasm`, `libyajl` | `crun-wamr` and recovered `wamr/libiwasm.so` saved as `libiwasm.so` |
+| `crun-wasmtime` | `crun_wasmtime`, `libwasmtime`, `libyajl` | `crun-wasmtime` and `libwasmtime.so` from the full Wasmtime 23.0.1 C API |
+| `crun-wasmer` | `crun_wasmer`, `libwasmer`, `libyajl` | `crun-wasmer` and `libwasmer.so` from full Wasmer 4.3.5 |
+| `crun-wasmedge` | `crun_wasmedge`, `libwasmedge`, `libyajl` | `crun-wasmedge` and WasmEdge 0.14.0, with `libwasmedge.so.0.1.0` staged as a regular `libwasmedge.so.0` |
 | `shim-wasmtime`, `shim-wasmer`, `shim-wasmedge` | Only `shim_wasmtime`, `shim_wasmer` or `shim_wasmedge` respectively | Download the corresponding shim from the thesis repository · [Wasmtime](https://media.githubusercontent.com/media/macko99/continuum_wasm/914e52e634e5bab85fe1f449395b93ebb5dcbc28/resource_manager/kubecontrol/cloud/containerd-shim-wasmtime-v1) · [Wasmer](https://media.githubusercontent.com/media/macko99/continuum_wasm/914e52e634e5bab85fe1f449395b93ebb5dcbc28/resource_manager/kubecontrol/cloud/containerd-shim-wasmer-v1) · [WasmEdge](https://media.githubusercontent.com/media/macko99/continuum_wasm/914e52e634e5bab85fe1f449395b93ebb5dcbc28/resource_manager/kubecontrol/cloud/containerd-shim-wasmedge-v1) |
 | `crun-python` | `crun_python`, `libyajl` | Recovered `crun_exec` |
 | `runc-python` | None | Default runc |
 
-Save the selected shim in a private directory. Compare its size and `sha256sum` with `provenance.recovered_nine` in the [catalog](../../projects/wasm-memory/cases.json) before use. The [Git tree](https://github.com/macko99/continuum_wasm/tree/914e52e634e5bab85fe1f449395b93ebb5dcbc28/resource_manager/kubecontrol/cloud) stores small LFS pointers. The links above serve the binaries. The Wasmer shim reports 4.1.2 and the WasmEdge shim’s native version remains uncertain.
+Save the selected shim under its linked name, for example `containerd-shim-wasmtime-v1`. Compare its size and `sha256sum` with `provenance.recovered_nine` in the [catalog](../../projects/wasm-memory/cases.json) before use. The [Git tree](https://github.com/macko99/continuum_wasm/tree/914e52e634e5bab85fe1f449395b93ebb5dcbc28/resource_manager/kubecontrol/cloud) stores small LFS pointers. The links above serve the binaries. The Wasmer shim reports 4.1.2 and the WasmEdge shim’s native version remains uncertain.
 
 For `crun_exec` and `wamr/libiwasm.so`, request a verified copy from an authorized operator and check the archive members, sizes and hashes in `provenance.companions`. The catalog identifies the original author ZIP. Confirm redistribution rights separately.
 
@@ -52,7 +52,61 @@ private=$(mktemp -d)
 PYTHONPATH=. python3 projects/wasm-memory/crun/build.py --inputs "$inputs" --output "$private/bin"
 ```
 
-Use `$private/bin/crun-<engine>` in the matching profile. Start with clean guests. The [installer](../../modules/software/wasm_runtime/check_runtime.py) checks trusted paths and prevents competing handlers. The current executables look under the guest installation prefix for extra handlers. Earlier builds searched temporary build paths. WAMR runs on a joined thread whose stack can affect memory use. Preserve upstream notices including [libcrun’s LGPL 2.1 or later](../../projects/wasm-memory/crun/COPYING.libcrun) and YAJL’s ISC attribution. Original build contexts and redistribution rights remain unresolved.
+Transfer the verified `$private/bin/crun-<engine>` files to `$runtime_files` on the CLI host. Start with clean guests. The [installer](../../modules/software/wasm_runtime/check_runtime.py) checks trusted paths and prevents competing handlers. The current executables look under the guest installation prefix for extra handlers. Earlier builds searched temporary build paths. WAMR runs on a joined thread whose stack can affect memory use. Preserve upstream notices including [libcrun’s LGPL 2.1 or later](../../projects/wasm-memory/crun/COPYING.libcrun) and YAJL’s ISC attribution. Original build contexts and redistribution rights remain unresolved.
+
+### Create the software profiles
+
+From the repository root, write the nine named profiles once. The example uses [the runtime pins](../../modules/software/wasm_runtime/descriptor.py) and the [stock Metrics Server settings](kube_kata_on_continuum.md#resource-metrics-for-r04). The latter skip kubelet certificate verification. Use them only on an isolated test cluster. The command stops at an existing profile without overwriting it. To generate only the profiles you need, replace the tuple in `for arm` with a list such as `["runc-python", "crun-wamr"]`.
+
+```sh
+umask 077
+python3 - "${runtime_files:?Set the local runtime directory}" <<'PY'
+from pathlib import Path
+import sys
+import yaml
+from modules.software.wasm_runtime.descriptor import ARTIFACTS
+
+profiles = Path.home()/".continuum/configs/profiles/software"
+inputs = Path(sys.argv[1]).resolve(strict=True)
+
+def config(path):
+    return yaml.safe_load(path.read_text())["software"]["modules"][0]["config"]
+
+r03 = config(profiles/"columbo-r03-local.yaml")
+stock = config(Path("configs/profiles/software/kube-kata.yaml"))
+kube = dict(kube_version="v1.27.0", kube_deployment="pod", cache_worker=True,
+            runtime="runc", runtime_filesystem="overlayfs",
+            pod_capacity={"max_pods": 500, "node_cidr_prefix": 22},
+            node_artifact=r03["node_artifact"], resource_metrics=stock["resource_metrics"],
+            image_pins={**r03["image_pins"], "metrics-server": stock["image_pins"]["metrics-server"]})
+
+def module(name, kind, options):
+    return dict(id=name, type=kind, assign_to={"match": {"tier": "cloud"}}, config=options)
+
+for arm in ("runc-python", *ARTIFACTS):
+    case = Path("projects/wasm-memory")/f"r12-{arm}-pods010.yaml"
+    profile = yaml.safe_load(case.read_text())["use"]["software"]
+    modules = [module("maintained-runc", "kube_kata", kube)]
+    if arm in ARTIFACTS:
+        files = {}
+        for key, item in ARTIFACTS[arm].items():
+            name = item.name
+            if name == "crun":
+                name = "crun_exec" if arm == "crun-python" else arm
+            files[key] = dict(path=str(inputs/name), sha256=item.sha256)
+        owner = "wamr" if arm == "crun-wamr" else arm.removeprefix("shim-")
+        modules.append(module(owner, "wasm_runtime", files))
+    document = dict(kind="ContinuumSoftware", schema_version=1, software={"modules": modules})
+    with (profiles/(profile+".yaml")).open("x") as stream:
+        yaml.safe_dump(document, stream, sort_keys=False)
+PY
+```
+
+Plan one case for the generated profile, for example WAMR. Planning checks configuration offline. Execution also verifies the selected runtime files before provisioning.
+
+```sh
+python3 continuum.py projects/wasm-memory/r12-crun-wamr-pods010.yaml --plan
+```
 
 ## Running and reporting Figures 3–10
 
