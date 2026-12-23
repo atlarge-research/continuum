@@ -18,11 +18,20 @@ For a **new default environment** only, use the commands below. The bootstrap de
 
 ```sh
 CONTINUUM_BOOTSTRAP_PYTHON=/usr/bin/python3.12 sh scripts/test/setup_agent_host.sh create-venv
-"$HOME/venvs/continuum/bin/python3" -m pip install -r requirements.txt
-"$HOME/venvs/continuum/bin/ansible-galaxy" collection install -r collections/requirements.yml
+. "$HOME/venvs/continuum/bin/activate"
+python3 -m pip install -r requirements.txt
 ```
 
-Install `requirements-dev.txt` for development tooling. Preserve the matching freeze for historical evidence. Run `sh scripts/test/setup_agent_host.sh verify` with the selected environment. It checks Python 3.12, KVM, libvirt and required host commands without creating a runner workspace or starting guests. The runner’s `check-prereqs` only looks for commands. Guest traffic control and pinned image availability are verified during the actual workflow. Retained result inspection can use the recorded launcher.
+### Install the Ansible collections
+
+For live runs activate your controller environment, including one created in the [walkthrough](developer_walkthrough.md#prepare-python). Install any missing [pinned collections](../../collections/requirements.yml) and check the versions visible to that login.
+
+```sh
+ansible-galaxy collection install -r collections/requirements.yml
+ansible-galaxy collection list
+```
+
+Install `requirements-dev.txt` for development tooling. Preserve the matching freeze for historical evidence. For a nondefault environment export `CONTINUUM_SMOKE_PYTHON="$VIRTUAL_ENV/bin/python3"`. Run `sh scripts/test/setup_agent_host.sh verify` with the selected environment. It checks Python 3.12, KVM, libvirt and required host commands without creating a runner workspace or starting guests. Check the collection versions separately. The runner’s `check-prereqs` only looks for commands. Guest traffic control and pinned image availability are verified during the actual workflow. Retained result inspection can use the recorded launcher.
 
 The controller needs Python 3.12, ansible-core 2.21.6 and both required collections. Local physical inventory uses the current qualified executable, remote physical hosts use `/usr/bin/python3` in Core’s 3.9–3.14 range. Admission binds UID, machine and boot identity, executable and Core bytes, environment, OpenSSL and CA paths and hashes. A normal-user Core command and certificate-verified HTTPS HEAD qualify the configured Ubuntu image origin. Core `get_url` runs in check mode without credentials or body transfer. The final recap must show both tasks succeeded on `physical` with no skips or failures. Recheck under the account guard within 300 seconds and certificate validity before workspace creation. Direct QEMU starts check before keys or staging. Exact-owned cleanup remains available after later failure.
 

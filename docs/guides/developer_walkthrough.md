@@ -14,7 +14,7 @@ python3 continuum.py --help
 
 ## Plan two VMs offline
 
-Inspect the [template](../../configs/experiments/template.yaml) without contacting a host or creating VMs. The resolver combines the experiment with its [environment](../../configs/profiles/environment/local-qemu.yaml) and [software](../../configs/profiles/software/k8s-endpoint-runtime.yaml) profiles. Use the same CLI for private configurations. With `--plan` it validates the input, resolves the requested phases and displays the VM specifications and resume fingerprint. It creates no invocation or result files. Use it separately from `--output-dir` and runner handoffs. Omit `--plan` only when ready to launch.
+Inspect the [template](../../configs/experiments/template.yaml) without contacting a host or creating VMs. The resolver combines the experiment with its [environment](../../configs/profiles/environment/local-qemu.yaml) and [software](../../configs/profiles/software/k8s-endpoint-runtime.yaml) profiles. Use the same CLI for private configurations. With `--plan` it validates the input, resolves the requested phases and displays the VM specifications and resume fingerprint. It creates no invocation or result files. Use it separately from `--output-dir` and runner handoffs. The shipped template lacks operator paths and software pins. For a first launch use the [one-guest setup](#run-one-qemu-guest) below.
 
 ```sh
 python3 continuum.py --plan configs/experiments/template.yaml
@@ -36,13 +36,32 @@ Planning does not check live capacity, runtime support or availability of pinned
 
 ## Run one QEMU guest
 
-Use an authorized Ubuntu 22.04 host with [normal-user setup](smoke_runner_isolation.md#setup-and-verification), including the Ansible collections. Use the [pinned guest Python archive and manifest](smoke_runner_isolation.md#bundle-identity) from the operator or [rebuild them offline](smoke_runner_isolation.md#rebuild-from-local-inputs). Verify both files before launch.
+Use an authorized Ubuntu 22.04 host with [normal-user setup](smoke_runner_isolation.md#setup-and-verification), including [collection installation](smoke_runner_isolation.md#install-the-ansible-collections) in the controller environment. Use the [pinned guest Python archive and manifest](smoke_runner_isolation.md#bundle-identity) from the operator or [rebuild them offline](smoke_runner_isolation.md#rebuild-from-local-inputs). Verify both files before launch.
 
 Keep these three files together in a private directory outside the checkout. Use a separate runtime directory with a path libvirt can traverse.
 
 1. Copy the [one-VM example](../../configs/experiments/smoke/infra_one_vm.yaml) to `experiment.yaml`. Set `use.environment` to `./environment.yaml` and `use.software` to `./software.yaml`.
-2. Copy the [QEMU profile](../../configs/profiles/environment/local-qemu.yaml) to `environment.yaml`. Under `provider.config`, set `guest_release: '22.04'`, `delete_on_exit: true` and the [allocated bridge, gateway and address blocks](configuration_reference.md#configure-the-qemu-environment). Point `base_path` at that empty, owner-controlled runtime directory. Under `provider.config.tools`, set absolute paths for `guest_python_bundle` and `guest_python_manifest`.
+2. Copy the [QEMU profile](../../configs/profiles/environment/local-qemu.yaml) to `environment.yaml`. Update the fields shown below under `provider.config`. Keep the other fields.
 3. Copy the [empty software profile](../../configs/profiles/software/none.yaml) to `software.yaml`.
+
+Replace the example network with your [allocation](configuration_reference.md#configure-the-qemu-environment). Use canonical absolute paths to the empty runtime directory and the two verified files.
+
+```yaml
+base_path: /path/to/runtime
+guest_release: "22.04"
+delete_on_exit: true
+bridge: br0
+gateway: "192.168.0.1"
+ip:
+  prefix: "192.168"
+  middle: 100
+  middle_base: 90
+tools:
+  guest_python_bundle: /path/to/guest-python.tar.gz
+  guest_python_manifest: /path/to/guest-python.json
+```
+
+Reserve `<prefix>.<middle>.2` for the guest and `<prefix>.<middle_base>.2` for its base. Here these are `192.168.100.2` and `192.168.90.2`. Both must be free, on the bridge subnet and in the same `/16` as the gateway. Use the bridge’s own address or its default route’s gateway.
 
 Repeat the offline command with the absolute path to `experiment.yaml` in place of `configs/experiments/template.yaml`. Expect `infrastructure` and `1 'cloud-1' 2 2.0 1.0`.
 
@@ -127,7 +146,7 @@ For a new measurement procedure, follow the [module contract](../architecture/so
 Keep the same checkout revision, account, SSH keys, host, runtime and private results root through three CLI invocations. Each creates its own result directory. Use a fresh allocation and complete [host setup and admission](smoke_runner_isolation.md#setup-and-verification), including local Docker access, the [pinned registry image](../../infrastructure/owned_registry.py) and the software sources.
 
 1. Copy the three [experiment files](../../configs/experiments/benchmark_smoke/) to a private directory. Keep their names and requested phases.
-2. Copy the [retained](../../configs/profiles/environment/local-qemu.yaml) and [teardown](../../configs/profiles/environment/local-qemu-delete-on-exit.yaml) profiles there. Keep the default Ubuntu 20.04 guests. Set the same absolute `base_path`, `bridge`, `gateway`, free `registry_port` and [address blocks](configuration_reference.md#configure-the-qemu-environment) in both. Reserve workload suffixes 2 through 4 and base suffixes 2 and 3. Supply the guest Python pair, `regctl` and `flannel_manifest` under `provider.config.tools`.
+2. Copy the [retained](../../configs/profiles/environment/local-qemu.yaml) and [teardown](../../configs/profiles/environment/local-qemu-delete-on-exit.yaml) profiles there. Keep the default Ubuntu 20.04 guests. Set the same absolute `base_path`, `bridge`, `gateway`, free `registry_port` and [address blocks](configuration_reference.md#configure-the-qemu-environment) in both. Reserve workload suffixes 2 through 4 and base suffixes 2 and 3. Supply the guest Python pair, `regctl` and `flannel_manifest` under `provider.config.tools`. Before 01, save [Flannel v0.28.0](https://github.com/flannel-io/flannel/releases/download/v0.28.0/kube-flannel.yml) or use an operator copy. Run `sha256sum /path/to/kube-flannel.yml` and compare it with the `flannel_manifest_sha256` copied in step 3. Use the verified file’s absolute path.
 3. Copy the [software profile](../../configs/profiles/software/k8s-endpoint-runtime.yaml) as `software.yaml`. Copy only `image_pins` and `flannel_manifest_sha256` from the [pinned profile](../../configs/profiles/software/k8s-observability-endpoint-runtime.yaml) into the matching `k8s-main` config. Set `use.software` to `./software.yaml` in all three experiments. Set `use.environment` to `./local-qemu.yaml` in 01 and 02 and `./local-qemu-delete-on-exit.yaml` in 03.
 4. In 03 set `benchmark.config.image_pins` for `publisher` and `subscriber`. For each compatible Linux/amd64 [MQTT export](../applications/image_classification.md#build-and-verify) supply `source_ref: oci-archive:/absolute/private/image.tar@sha256:<leaf-hex>` and the matching `config_digest` including `sha256:`. Use canonical absolute paths to regular files you own. You must also own each archive’s immediate parent directory and set its mode to `0700`.
 
