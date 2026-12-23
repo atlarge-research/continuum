@@ -30,7 +30,9 @@ Work from the repository root with Python 3.12 and `python3 -m pip install -r re
 | `crun-python` | `crun_python`, `libyajl` | Recovered `crun_exec` |
 | `runc-python` | None | Default runc |
 
-The [catalog provenance](../../projects/wasm-memory/cases.json) lists the author ZIP members, sizes and hashes for the recovered files. The original LFS downloads returned 404. Arrange access to a verified copy. The Wasmer shim reports 4.1.2 and the WasmEdge shim’s native version remains uncertain. Preserve the [pinned workload images](../../modules/benchmarks/wasm_memory/descriptor.py). Only Python controls allow a private `oci-archive:` location with identical leaf and configuration digests.
+The [catalog provenance](../../projects/wasm-memory/cases.json) lists the author ZIP members, sizes and hashes for the recovered files. The original LFS downloads returned 404. Arrange access to a verified copy. The Wasmer shim reports 4.1.2 and the WasmEdge shim’s native version remains uncertain.
+
+[Maciej Kozub’s 2024 thesis](https://www.msjansen.com/assets/pdf/education/2024-mkozub-msc_thesis.pdf#page=70) and the [archived selector](https://github.com/atlarge-research/continuum/blob/2e1d6ed1022b660beb5b859fb8d21e327d8e97c7/application/empty/empty.py#L21-L24) name `macko99vu/wasmrust` and `macko99vu/pythonbase`. The paper describes C. The recovered Wasm image runs a Rust WASI payload whose greetings and configurable sleep match [Listing 4.7](https://www.msjansen.com/assets/pdf/education/2024-mkozub-msc_thesis.pdf#page=40). Use the [pinned images](../../modules/benchmarks/wasm_memory/descriptor.py). Only Python controls allow a private `oci-archive:` location with identical leaf and configuration digests.
 
 Before dense runs check capacity after system workloads, Flannel addresses in the allocated /22, cache isolation, free memory, disk space, inodes and Linux task limits including parent cgroups. At 400 Pods the startup requests alone total six CPUs and 78.125 GiB. The 6,400-task admission floor for `wasm_runtime` cannot guarantee enough threads.
 
@@ -95,7 +97,9 @@ The [memory figures](../../projects/wasm-memory/memory_figures.py) compare embed
 - Kubernetes uses the worker NodeMetrics working set under load minus idle.
 - Linux uses the worker’s `free --bytes` free column at idle minus load.
 
-Both estimates include background activity. PodMetrics is separate. Average loaded readings within each container, then weight containers equally. Figure 10 weights the three densities equally for each worker estimate. A missing density leaves the mean missing.
+Both estimates include background activity. The [thesis](https://www.msjansen.com/assets/pdf/education/2024-mkozub-msc_thesis.pdf#page=45) also measures the worker using `kubectl top node` and `free`. PodMetrics is separate. Average loaded readings within each container, then weight containers equally. Figure 10 weights the three densities equally for each worker estimate. A missing density leaves the mean missing.
+
+The [thesis data](https://github.com/macko99/plots_master/blob/cb02f92e50ba9bbed6c465cbe4799b505c637894/data.py) and the [identical paper data](https://github.com/atlarge-research/2025-wasm-plots/blob/e2dc2ef1f0678703e1c1eb92076f15cf36a03f5d/data.py#L22-L36) record zeros for all three shims at 400 Pods in the Kubernetes series. The [thesis reports unavailable metrics](https://www.msjansen.com/assets/pdf/education/2024-mkozub-msc_thesis.pdf#page=52). The [original Figure 10 calculation](https://github.com/atlarge-research/2025-wasm-plots/blob/e2dc2ef1f0678703e1c1eb92076f15cf36a03f5d/plot12.py#L10-L26) excludes these placeholders, averaging two densities for Kubernetes and three for Linux. Our three-density Kubernetes means for shim/Wasmtime and shim/WasmEdge therefore cover a different set of deployments.
 
 ### Development memory comparisons
 
@@ -103,6 +107,10 @@ The [development series](../rework_kickoff.md#r12-coverage) ran on node2, a 20-c
 
 At `026986ed` the rebuilt engines passed separate ten-Pod startup and memory checks. Additional memory checks covered embedded WAMR and Wasmer at 100 Pods and embedded Wasmer at 400. Keep this subset, the earlier series and any new series separate. The private Metrics Server investigation has ended. Bring concrete failures of the standard methods to the maintainer before proposing further instrumentation.
 
-At ten Pods the crun/WAMR startup interval overlapped seven others. At 400, shim/WasmEdge reached the last Hello in 69.466–69.956 s and crun/WAMR in 75.379–75.866 s, reversing their published order. Both worker memory estimates for crun/WAMR exceeded both Python controls at every density, also reversing the published order. The paper describes Linux 5.4 and C. These guests reported Linux 5.15.0-198-generic and used the recovered Rust WASI payload or Python 3.9.19. One run per point cannot establish a ranking or explain the differences.
+At ten Pods the crun/WAMR startup interval overlapped seven others. At 400, shim/WasmEdge reached the last Hello in 69.466–69.956 s and crun/WAMR in 75.379–75.866 s, reversing their published order.
+
+At every density, both worker memory estimates for crun/WAMR were lower than for the other three embedded Wasm engines, as in the published data, and higher than for both Python controls, reversing the published order. Both estimates exceeded shim/WasmEdge at every density and fell below shim/Wasmer at 10 and 100 Pods. Relative to shim/Wasmtime, crun/WAMR was lower at 10 Pods and higher at 100 and 400.
+
+The published figures label memory in MB. The current reader reports MiB. The guests used Linux 5.15.0-198-generic and Python 3.9.19 for the Python controls. The paper reports Linux 5.4. One run per point cannot establish a ranking or explain the differences.
 
 The [archived Kubernetes collector](https://github.com/atlarge-research/continuum/blob/2e1d6ed1022b660beb5b859fb8d21e327d8e97c7/resource_manager/kubecontrol/cloud/resource_usage.py#L87-L110) restricted Pod readings to `kube-system` and stripped units. The [Linux collector](https://github.com/atlarge-research/continuum/blob/2e1d6ed1022b660beb5b859fb8d21e327d8e97c7/resource_manager/kubecontrol/cloud/resource_usage_os.py#L122-L156) kept used percentage and free memory. Historical normalization, timing and repetitions remain uncertain. Keep [historical CSV analysis](../../projects/wasm-memory/analysis.py) separate from the current figure readers.
