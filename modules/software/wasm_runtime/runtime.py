@@ -34,24 +34,8 @@ def verify_artifacts(options):
     """Read bounded exact bytes before QEMU, registry or software effects."""
     options = descriptor.resolve_options(options, 'wasm_runtime', 'config')
     result = {}
-    if any(key in options for key in ('shim_wasmtime', 'shim_wasmer', 'shim_wasmedge')):
-        key, = options
-        shim = check_runtime.shim_spec('shim-'+key.removeprefix('shim_'))
-        inputs = ((key, shim['bytes']),)
-    elif 'crun_wasmtime' in options:
-        inputs = (('crun_wasmtime', descriptor.WASMTIME_CRUN_BYTES),
-                  ('libwasmtime', descriptor.WASMTIME_LIBRARY_BYTES), ('libyajl', 51528))
-    elif 'crun_wasmer' in options:
-        inputs = (('crun_wasmer', descriptor.WASMER_CRUN_BYTES),
-                  ('libwasmer', descriptor.WASMER_LIBRARY_BYTES), ('libyajl', 51528))
-    elif 'crun_wasmedge' in options:
-        inputs = (('crun_wasmedge', descriptor.WASMEDGE_CRUN_BYTES),
-                  ('libwasmedge', descriptor.WASMEDGE_LIBRARY_BYTES), ('libyajl', 51528))
-    elif 'crun_python' in options:
-        inputs = (('crun_python', descriptor.PYTHON_CRUN_BYTES), ('libyajl', 51528))
-    else:
-        inputs = (('crun', descriptor.CRUN_BYTES), ('libiwasm', 599896), ('libyajl', 51528))
-    for name, expected_size in inputs:
+    for name, artifact in descriptor.ARTIFACTS[descriptor.runtime_arm(options)].items():
+        expected_size = artifact.size
         path = Path(options[name]['path'])
         with path.open('rb') as stream:
             metadata = os.fstat(stream.fileno())
@@ -73,13 +57,7 @@ def preflight(experiment, plan, selection, actions):
     """Bind the one addon to the complete maintained runc provider, in normal order."""
     if 'benchmark' in plan.targets:
         benchmark = experiment.benchmark
-        arm = ('crun-python' if 'crun_python' in selection.config else
-               'crun-wasmedge' if 'crun_wasmedge' in selection.config else
-               'crun-wasmer' if 'crun_wasmer' in selection.config else
-               'crun-wasmtime' if 'crun_wasmtime' in selection.config else
-               'shim-wasmedge' if 'shim_wasmedge' in selection.config else
-               'shim-wasmer' if 'shim_wasmer' in selection.config else
-               'shim-wasmtime' if 'shim_wasmtime' in selection.config else 'crun-wamr')
+        arm = descriptor.runtime_arm(selection.config)
         require(benchmark is not None and benchmark.descriptor.name == 'wasm_memory'
                 and benchmark.config.get('arm') == arm
                 and benchmark.assigned_vm_ids == selection.assigned_vm_ids,
@@ -112,9 +90,8 @@ def preflight(experiment, plan, selection, actions):
             'Wasm addon declares no substitute images')
 
 
-def base_recipe(selection, _registry_authority):
-    """Keep the provider base intact; fail artifact mismatch before base effects."""
-    verify_artifacts(selection.config)
+def base_recipe(_selection, _registry_authority):
+    """Preflight checks the files. Installation runs only on the workload guest."""
     return BaseRecipe((), {})
 
 
@@ -164,27 +141,15 @@ def runtime_class(owner, *, arm='crun-wamr'):
 def prepare(context):
     """Materialize bounded immutable inputs before any software playbook starts."""
     artifacts = verify_artifacts(context.selection.config)
-    shim = next((key for key in ('shim_wasmtime', 'shim_wasmer', 'shim_wasmedge')
-                 if key in context.selection.config), None)
-    arm = ('shim-'+shim.removeprefix('shim_') if shim else
-           'crun-python' if 'crun_python' in context.selection.config else
-           'crun-wasmedge' if 'crun_wasmedge' in context.selection.config else
-           'crun-wasmer' if 'crun_wasmer' in context.selection.config else
-           'crun-wasmtime' if 'crun_wasmtime' in context.selection.config else 'crun-wamr')
+    arm = descriptor.runtime_arm(artifacts)
+    shim = arm.startswith('shim-')
     spec = check_runtime.shim_spec(arm) if shim else None
     crun = check_runtime.crun_spec(arm) if not shim else None
     prefix = spec['prefix'] if shim else crun['prefix']
-    files = (((shim, spec['name']),) if shim else
-             (('crun_python', 'crun'), ('libyajl', 'libyajl.so.2')) if arm == 'crun-python' else
-             (('crun_wasmtime', 'crun'), ('libwasmtime', 'libwasmtime.so'),
-              ('libyajl', 'libyajl.so.2')) if arm == 'crun-wasmtime' else
-             (('crun_wasmer', 'crun'), ('libwasmer', 'libwasmer.so'),
-              ('libyajl', 'libyajl.so.2')) if arm == 'crun-wasmer' else
-             (('crun_wasmedge', 'crun'), ('libwasmedge', 'libwasmedge.so.0'),
-              ('libyajl', 'libyajl.so.2')) if arm == 'crun-wasmedge' else
-             (('crun', 'crun'), ('libiwasm', 'libiwasm.so'), ('libyajl', 'libyajl.so.2')))
-    for key, name in files:
-        write_private_receipt(context.scratch/name, artifacts[key], 'Wasm prepared artifact')
+    files = descriptor.ARTIFACTS[arm]
+    for key, artifact in files.items():
+        write_private_receipt(context.scratch/artifact.name, artifacts[key],
+                              'Wasm prepared artifact')
     owner = 'software.module:'+context.selection.id
     controller, = (guest for resource, guest in context.targets
                    if resource.tags.get('role') == 'controller')
@@ -193,12 +158,10 @@ def prepare(context):
     variables = {'wasm_runtime_source': str(context.scratch), 'wasm_runtime_owner': owner,
                  'wasm_runtime_class': json.dumps(runtime_class(owner, arm=arm)),
                  'wasm_runtime_arm': arm,
-                 'wasm_runtime_files': [{'name': name,
-                     'mode': '0755' if key in (
-                         'crun', 'crun_python', 'crun_wasmtime',
-                         'crun_wasmer', 'crun_wasmedge', shim)
-                             else '0644'}
-                     for key, name in files]}
+                 'wasm_runtime_files': [
+                     {'name': item.name, 'mode': '0755' if shim or item.name == 'crun' else '0644'}
+                     for item in files.values()
+                 ]}
 
     def inventory(guest, group):
         return {'all': {'vars': variables, 'children': {group: {'hosts': {f'vm_{guest.vm_id}': {

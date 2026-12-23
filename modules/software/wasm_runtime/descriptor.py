@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from pathlib import Path
+from typing import NamedTuple
 
 from input.configuration.descriptor_discovery import (
     CapabilityRequirement, ModuleDescriptor, ModuleKind,
@@ -42,38 +43,75 @@ PLAYBOOKS = ('modules/software/wasm_runtime/install.yml',
              'modules/software/wasm_runtime/runtimeclass.yml')
 
 
-def resolve_options(options, _path, _key):
-    """Admit one exact artifact set at explicit private locators."""
+class RuntimeFile(NamedTuple):
+    """One controller input and its name in the worker staging directory."""
+
+    name: str
+    size: int
+    sha256: str
+
+
+_YAJL = RuntimeFile('libyajl.so.2', 51528, YAJL_SHA256)
+ARTIFACTS = {
+    'crun-wamr': {
+        'crun': RuntimeFile('crun', CRUN_BYTES, CRUN_SHA256),
+        'libiwasm': RuntimeFile('libiwasm.so', 599896, LIBRARY_SHA256),
+        'libyajl': _YAJL,
+    },
+    'crun-python': {
+        'crun_python': RuntimeFile('crun', PYTHON_CRUN_BYTES, PYTHON_CRUN_SHA256),
+        'libyajl': _YAJL,
+    },
+    'crun-wasmtime': {
+        'crun_wasmtime': RuntimeFile('crun', WASMTIME_CRUN_BYTES, WASMTIME_CRUN_SHA256),
+        'libwasmtime': RuntimeFile('libwasmtime.so', WASMTIME_LIBRARY_BYTES,
+                                   WASMTIME_LIBRARY_SHA256),
+        'libyajl': _YAJL,
+    },
+    'crun-wasmer': {
+        'crun_wasmer': RuntimeFile('crun', WASMER_CRUN_BYTES, WASMER_CRUN_SHA256),
+        'libwasmer': RuntimeFile('libwasmer.so', WASMER_LIBRARY_BYTES, WASMER_LIBRARY_SHA256),
+        'libyajl': _YAJL,
+    },
+    'crun-wasmedge': {
+        'crun_wasmedge': RuntimeFile('crun', WASMEDGE_CRUN_BYTES, WASMEDGE_CRUN_SHA256),
+        'libwasmedge': RuntimeFile('libwasmedge.so.0', WASMEDGE_LIBRARY_BYTES,
+                                   WASMEDGE_LIBRARY_SHA256),
+        'libyajl': _YAJL,
+    },
+    'shim-wasmtime': {
+        'shim_wasmtime': RuntimeFile('containerd-shim-wasmtime-v1', SHIM_BYTES, SHIM_SHA256),
+    },
+    'shim-wasmer': {
+        'shim_wasmer': RuntimeFile('containerd-shim-wasmer-v1', WASMER_SHIM_BYTES,
+                                  WASMER_SHIM_SHA256),
+    },
+    'shim-wasmedge': {
+        'shim_wasmedge': RuntimeFile('containerd-shim-wasmedge-v1', WASMEDGE_SHIM_BYTES,
+                                    WASMEDGE_SHIM_SHA256),
+    },
+}
+
+
+def runtime_arm(options):
+    """Match the complete input set before selecting a runtime."""
     if not isinstance(options, Mapping):
         raise ValueError('wasm_runtime requires exact artifact records')
-    if set(options) == {'shim_wasmtime'}:
-        pins = (('shim_wasmtime', SHIM_SHA256),)
-    elif set(options) == {'shim_wasmer'}:
-        pins = (('shim_wasmer', WASMER_SHIM_SHA256),)
-    elif set(options) == {'shim_wasmedge'}:
-        pins = (('shim_wasmedge', WASMEDGE_SHIM_SHA256),)
-    elif set(options) == {'crun', 'libiwasm', 'libyajl'}:
-        pins = (('crun', CRUN_SHA256), ('libiwasm', LIBRARY_SHA256), ('libyajl', YAJL_SHA256))
-    elif set(options) == {'crun_wasmtime', 'libwasmtime', 'libyajl'}:
-        pins = (('crun_wasmtime', WASMTIME_CRUN_SHA256),
-                ('libwasmtime', WASMTIME_LIBRARY_SHA256), ('libyajl', YAJL_SHA256))
-    elif set(options) == {'crun_wasmer', 'libwasmer', 'libyajl'}:
-        pins = (('crun_wasmer', WASMER_CRUN_SHA256),
-                ('libwasmer', WASMER_LIBRARY_SHA256), ('libyajl', YAJL_SHA256))
-    elif set(options) == {'crun_wasmedge', 'libwasmedge', 'libyajl'}:
-        pins = (('crun_wasmedge', WASMEDGE_CRUN_SHA256),
-                ('libwasmedge', WASMEDGE_LIBRARY_SHA256), ('libyajl', YAJL_SHA256))
-    elif set(options) == {'crun_python', 'libyajl'}:
-        pins = (('crun_python', PYTHON_CRUN_SHA256), ('libyajl', YAJL_SHA256))
-    else:
-        raise ValueError('wasm_runtime requires exactly one closed crun or shim artifact set')
+    for arm, files in ARTIFACTS.items():
+        if options.keys() == files.keys():
+            return arm
+    raise ValueError('wasm_runtime requires exactly one closed crun or shim artifact set')
+
+
+def resolve_options(options, _path, _key):
+    """Admit one exact artifact set at explicit private locators."""
     result = {}
-    for name, digest in pins:
+    for name, artifact in ARTIFACTS[runtime_arm(options)].items():
         row = options[name]
         # One closed artifact record, with no user-selected executable or engine cohort.
         # pylint: disable-next=too-many-boolean-expressions
         if (not isinstance(row, Mapping) or set(row) != {'path', 'sha256'}
-            or row['sha256'] != digest or not isinstance(row['path'], str)
+            or row['sha256'] != artifact.sha256 or not isinstance(row['path'], str)
             or '\0' in row['path'] or not Path(row['path']).is_absolute()
             or str(Path(row['path'])) != row['path'] or '..' in Path(row['path']).parts):
             raise ValueError('wasm_runtime requires exact pinned absolute artifact locators')

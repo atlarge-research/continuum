@@ -20,6 +20,7 @@ import yaml
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.descriptor_discovery import ModuleKind, discover_modules
 from input.configuration.resolved_lock import prepare_lock
+from modules.pilot_execution import _base_recipes
 from modules.runtime_dispatch import load_benchmark_runtime, load_software_runtimes
 from modules.software.kube_kata import metrics
 from tests.unit.kata_fixtures import kata_context
@@ -625,11 +626,14 @@ class WasmRuntimeTests(unittest.TestCase):
         for engine, old in previous.items():
             with self.subTest(engine=engine):
                 spec = check_runtime.crun_spec('crun-'+engine)
-                prefix = '' if engine == 'wamr' else engine.upper()+'_'
-                self.assertEqual(spec['sha256'], getattr(descriptor, prefix+'CRUN_SHA256'))
-                self.assertEqual(spec['bytes'], getattr(descriptor, prefix+'CRUN_BYTES'))
                 program = 'crun' if engine == 'wamr' else 'crun_'+engine
                 library = spec['library'].split('.')[0]
+                files = descriptor.ARTIFACTS['crun-'+engine]
+                self.assertEqual(files[program], ('crun', spec['bytes'], spec['sha256']))
+                self.assertEqual(files[library], (spec['library'], spec['library_bytes'],
+                                                  spec['library_sha256']))
+                self.assertEqual(files['libyajl'],
+                                 ('libyajl.so.2', 51528, check_runtime.YAJL_SHA256))
                 pins = {program: spec['sha256'], library: spec['library_sha256'],
                         'libyajl': descriptor.YAJL_SHA256}
                 options = {k: {'path': '/private/'+k, 'sha256': v} for k, v in pins.items()}
@@ -731,10 +735,10 @@ class WasmRuntimeTests(unittest.TestCase):
     def test_software_only_shim_resolves_two_owned_actions_and_exact_artifact_size(self):
         from modules.software.wasm_runtime import descriptor, runtime
         from modules.benchmarks.wasm_memory.descriptor import WAMR_PIN
-        for arm, key, size, pin_name in (
-                ('shim-wasmtime', 'shim_wasmtime', 22964168, 'SHIM_SHA256'),
-                ('shim-wasmer', 'shim_wasmer', 26176888, 'WASMER_SHIM_SHA256'),
-                ('shim-wasmedge', 'shim_wasmedge', 108898368, 'WASMEDGE_SHIM_SHA256')):
+        for arm, key, size in (
+                ('shim-wasmtime', 'shim_wasmtime', 22964168),
+                ('shim-wasmer', 'shim_wasmer', 26176888),
+                ('shim-wasmedge', 'shim_wasmedge', 108898368)):
             with self.subTest(arm=arm), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 prepared(root)
@@ -755,8 +759,9 @@ class WasmRuntimeTests(unittest.TestCase):
                 descriptors = discover_modules()
                 namespace = descriptors[(ModuleKind.SOFTWARE,
                                          'wasm_runtime')].resolve_options.__globals__
-                with patch.object(descriptor, pin_name, digest), \
-                        patch.dict(namespace, {pin_name: digest}):
+                files = {key: descriptor.ARTIFACTS[arm][key]._replace(sha256=digest)}
+                with patch.dict(descriptor.ARTIFACTS, {arm: files}), \
+                        patch.dict(namespace, {'ARTIFACTS': descriptor.ARTIFACTS}):
                     locked = prepare_lock(resolve_experiment(root/'experiment.yaml',
                                                              descriptors=descriptors))
                     self.assertEqual(len(load_software_runtimes(
@@ -1032,9 +1037,9 @@ class WasmRuntimeTests(unittest.TestCase):
                 path.write_bytes(raw)
                 digest = hashlib.sha256(raw).hexdigest()
                 pins[name] = {'path': str(path), 'sha256': digest}
-                constant = {'crun': 'CRUN_SHA256', 'libiwasm': 'LIBRARY_SHA256',
-                            'libyajl': 'YAJL_SHA256'}[name]
-                self.enterContext(patch.object(descriptor, constant, digest))
+            files = {key: item._replace(sha256=pins[key]['sha256'])
+                     for key, item in descriptor.ARTIFACTS['crun-wamr'].items()}
+            self.enterContext(patch.dict(descriptor.ARTIFACTS, {'crun-wamr': files}))
             software = yaml.safe_load((root/'software.yaml').read_text())
             software['software']['modules'].append({'id': 'wamr', 'type': 'wasm_runtime',
                 'assign_to': {'match': {'tier': 'cloud'}}, 'config': pins})
@@ -1048,9 +1053,7 @@ class WasmRuntimeTests(unittest.TestCase):
             descriptors = discover_modules()
             namespace = descriptors[(ModuleKind.SOFTWARE,
                                      'wasm_runtime')].resolve_options.__globals__
-            with patch.dict(namespace, {'CRUN_SHA256': descriptor.CRUN_SHA256,
-                                       'LIBRARY_SHA256': descriptor.LIBRARY_SHA256,
-                                       'YAJL_SHA256': descriptor.YAJL_SHA256}):
+            with patch.dict(namespace, {'ARTIFACTS': descriptor.ARTIFACTS}):
                 locked = prepare_lock(resolve_experiment(root/'experiment.yaml',
                                                          descriptors=descriptors))
             runtimes = load_software_runtimes(locked.experiment, locked.plan, repo_root=ROOT)
@@ -1063,9 +1066,9 @@ class WasmRuntimeTests(unittest.TestCase):
             addon = locked.experiment.software[-1]
             (root/'crun').write_bytes(b'y'*descriptor.CRUN_BYTES)
             with self.assertRaisesRegex(ValueError, 'bytes differ'):
-                load_software_runtimes(locked.experiment, locked.plan, repo_root=ROOT)
+                _base_recipes(locked.experiment, locked, None, repo_root=ROOT)
             with self.assertRaisesRegex(ValueError, 'bytes differ'):
-                runtime.base_recipe(addon, '127.0.0.1:5000')
+                runtime.prepare(SimpleNamespace(selection=addon))
             for size in (descriptor.CRUN_BYTES-1, descriptor.CRUN_BYTES+1, 3499664):
                 (root/'crun').write_bytes(b'x'*size)
                 with self.subTest(size=size), self.assertRaisesRegex(ValueError, 'bounded'):
@@ -1129,16 +1132,22 @@ class WasmRuntimeTests(unittest.TestCase):
             self.assertEqual(config.read_bytes(), source)
             self.assertFalse(config.with_name('.continuum-wamr-config.tmp').exists())
 
-    def test_addon_inventories_preserve_shared_transport_admission(self):
+    def _wamr_addon(self):
         from modules.software.wasm_runtime import descriptor, runtime
-        from modules.software.phase_execution import _admit_inventory
-        original, _backend, context = kata_context(self, 'runc', metrics=True)
+        source, _backend, context = kata_context(self, 'runc', metrics=True)
+        config = {key: {'path': '/private/'+key, 'sha256': item.sha256}
+                  for key, item in descriptor.ARTIFACTS['crun-wamr'].items()}
         selection = replace(context.selection, id='wamr', descriptor=descriptor.DESCRIPTOR,
-                            config={})
+                            config=config)
         context = replace(context, selection=selection)
-        with patch.object(runtime, 'verify_artifacts', return_value={'crun': b'fixed',
-                'libiwasm': b'fixed', 'libyajl': b'fixed'}):
-            result = runtime.prepare(context)
+        artifacts = dict.fromkeys(config, b'fixed')
+        with patch.object(runtime, 'verify_artifacts', return_value=artifacts):
+            return source, context, runtime.prepare(context)
+
+    def test_addon_inventories_preserve_shared_transport_admission(self):
+        from modules.software.wasm_runtime import runtime
+        from modules.software.phase_execution import _admit_inventory
+        original, context, result = self._wamr_addon()
         targets = {guest.vm_id: guest for _resource, guest in context.targets}
         for inventory, vm_id in zip(result.inventories, (2, 1)):
             action = SimpleNamespace(vm_ids=(vm_id,))
@@ -1160,13 +1169,7 @@ class WasmRuntimeTests(unittest.TestCase):
 
     def test_actual_after_action_requires_current_private_yajl_hash_and_relocation(self):
         from modules.software.wasm_runtime import descriptor, runtime, check_runtime
-        source, _backend, context = kata_context(self, 'runc', metrics=True)
-        selection = replace(context.selection, id='wamr', descriptor=descriptor.DESCRIPTOR,
-                            config={})
-        context = replace(context, selection=selection)
-        with patch.object(runtime, 'verify_artifacts', return_value={'crun': b'fixed',
-                'libiwasm': b'fixed', 'libyajl': b'fixed'}):
-            prepared_addon = runtime.prepare(context)
+        source, _context, prepared_addon = self._wamr_addon()
         before = (ROOT/'resource_manager/kubernetes/cloud/config.toml').read_bytes()
         after = check_runtime.render(before).decode()
         mode, calls = ['good'], []
