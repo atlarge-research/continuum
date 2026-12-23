@@ -208,7 +208,6 @@ class QemuTierTests(unittest.TestCase):
         login, alias = self.login, self.alias
         runner.run_playbook.assert_called_once_with(
             "playbooks/infrastructure/qemu_create_vms.yml", inventory="machine",
-            env={"ANSIBLE_BECOME": "False"},
             extra_vars={
                 "cloud_vm_nodes_by_host": {
                     "localhost": [f"cloud_controller_{login}"], alias: [],

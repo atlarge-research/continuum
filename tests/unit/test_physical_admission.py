@@ -45,7 +45,9 @@ class PhysicalPythonAdmissionTests(unittest.TestCase):
             stderr.write(error)
             return mock.Mock(returncode=0, **{"poll.return_value": 0})
 
-        clean = b"PLAY RECAP *****\nphysical : ok=2 changed=0 unreachable=0 failed=0\n"
+        header = b"PLAY RECAP *****\n"
+        clean = (header + b"physical : ok=2 changed=0 unreachable=0 failed=0 "
+                 b"skipped=0 rescued=0 ignored=0\n")
         with (
             mock.patch.object(subprocess, "Popen", side_effect=finish),
             mock.patch.object(infrastructure_ansible, "_physical_core_identity",
@@ -58,10 +60,49 @@ class PhysicalPythonAdmissionTests(unittest.TestCase):
             proof = proofs["local"]
             self.assertEqual(proof.native_output, (output + error).decode())
             self.assertEqual(proof.native_sha256, hashlib.sha256(output + error).hexdigest())
-            for output, error in ((clean.replace(b"failed=0", b"failed=1"), b""),
-                                  (clean, clean.replace(b"unreachable=0", b"unreachable=1"))):
+            for output, error in (
+                (clean.replace(b"failed=0", b"failed=1"), b""),
+                (clean, clean.replace(b"unreachable=0", b"unreachable=1")),
+                (b"skipping: no hosts matched\n" + header, b""),
+                (b"", clean),
+                (clean.replace(b"physical", b"vm_1"), b""),
+                (clean.replace(b"ok=2", b"ok=1").replace(b"skipped=0", b"skipped=1"), b""),
+                (clean.replace(b"ignored=0", b"ignored=1"), b""),
+            ):
                 with self.subTest(output=output), self.assertRaisesRegex(ValueError, "Core module"):
                     infrastructure_ansible.admit_physical_python(self.config, (self.machine,))
+
+    def test_worker_probe_uses_operator_trust_before_guest_pins_exist(self):
+        """The prerequisite command runs before any guest SSH options are present."""
+        worker = Machine(f"{self.machine.user}@192.0.2.1", False)
+
+        def finish(command, *, stdout, env, **_kwargs):
+            inventory = pathlib.Path(command[command.index("-i") + 1])
+            host = json.loads(inventory.read_bytes())["all"]["hosts"]["physical"]
+            self.assertEqual(host["ansible_host"], worker.ip)
+            self.assertIs(host["ansible_become"], False)
+            self.assertEqual(env["ANSIBLE_BECOME"], "False")
+            self.assertEqual(env["ANSIBLE_REMOTE_TMP"], "~/.continuum-physical-python/tmp")
+            self.assertEqual(env.get("ANSIBLE_HOST_KEY_CHECKING"), "True")
+            args = shlex.split(env["ANSIBLE_SSH_ARGS"])
+            self.assertIn("StrictHostKeyChecking=yes", args)
+            self.assertIn("ControlMaster=no", args)
+            self.assertIn("ControlPath=none", args)
+            self.assertFalse(any("KnownHostsFile" in arg for arg in args))
+            self.assertNotIn("ANSIBLE_SSH_HOST_KEY_CHECKING", env)
+            stdout.write(b"PLAY RECAP *****\nphysical : ok=2 changed=0 unreachable=0 failed=0 "
+                         b"skipped=0 rescued=0 ignored=0\n")
+            return mock.Mock(returncode=0, **{"poll.return_value": 0})
+
+        with (
+            mock.patch.dict(os.environ, {"ANSIBLE_SSH_HOST_KEY_CHECKING": "False"}),
+            mock.patch.object(subprocess, "Popen", side_effect=finish),
+            mock.patch.object(infrastructure_ansible, "_physical_core_identity",
+                              return_value="core"),
+            mock.patch.object(infrastructure_ansible, "_physical_observe",
+                              return_value=self.observation),
+        ):
+            infrastructure_ansible.admit_physical_python(self.config, (worker,))
 
     def test_scoped_callback_pins_builtin_after_hostile_environment(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {
@@ -97,7 +138,11 @@ class PhysicalPythonAdmissionTests(unittest.TestCase):
                         self.machine, 'process', return_value=[[[], []]],
                     ) as process:
                         options = {'inventory': inventory,
-                                   'env': {'ANSIBLE_SSH_ARGS': '-o StrictHostKeyChecking=no'}}
+                                   'env': {'ANSIBLE_SSH_ARGS': '-o StrictHostKeyChecking=no',
+                                           'ANSIBLE_SSH_EXTRA_ARGS': '-o UserKnownHostsFile=/other',
+                                           'ANSIBLE_SSH_HOST_KEY_CHECKING': 'False',
+                                           'ANSIBLE_CONFIG': '/other.cfg',
+                                           'ANSIBLE_BECOME': 'True'}}
                         if batch:
                             runner.run_playbooks(['fixture.yml'], **options)
                         else:
@@ -112,6 +157,10 @@ class PhysicalPythonAdmissionTests(unittest.TestCase):
                             self.assertIn('UserKnownHostsFile="/private/guest-pins"', arguments)
                             self.assertIn('HostKeyAlgorithms=ssh-ed25519', arguments)
                         else:
+                            self.assertEqual(environment['ANSIBLE_CONFIG'], runner.ansible_config)
+                            self.assertEqual(environment['ANSIBLE_BECOME'], 'False')
+                            self.assertNotIn('ANSIBLE_SSH_EXTRA_ARGS', environment)
+                            self.assertNotIn('ANSIBLE_SSH_HOST_KEY_CHECKING', environment)
                             self.assertFalse(any(option.startswith(('UserKnownHostsFile=',
                                 'GlobalKnownHostsFile=', 'HostKeyAlgorithms='))
                                 for option in arguments))
@@ -483,9 +532,6 @@ class QemuMachinePlaybookEnvTests(unittest.TestCase):
         )
         self.assertIn("ansible_host=worker.example", inventory)
 
-    def test_machine_playbook_env_disables_ansible_become(self):
-        self.assertEqual(qemu_module._machine_playbook_env(), {"ANSIBLE_BECOME": "False"})
-
     def test_ansible_runner_uses_base_path_local_tmp(self):
         with tempfile.TemporaryDirectory() as tempdir:
             machine = mock.Mock()
@@ -544,7 +590,8 @@ class QemuMachinePlaybookEnvTests(unittest.TestCase):
 
             self.assertEqual(runner.ansible_playbook_bin, str(fake_playbook))
 
-    def test_os_image_runs_machine_playbook_without_become(self):
+    def test_os_image_uses_physical_inventory(self):
+        """Image preparation selects the unprivileged physical runner."""
         machine = mock.Mock()
         machine.name = "local"
         machine.process.return_value = [([], ["missing image"])]
@@ -556,10 +603,10 @@ class QemuMachinePlaybookEnvTests(unittest.TestCase):
         runner.run_playbook.assert_called_once_with(
             "playbooks/infrastructure/qemu_prepare_os.yml",
             inventory="machine",
-            env={"ANSIBLE_BECOME": "False"},
         )
 
-    def test_start_vms_uses_machine_playbooks_without_become(self):
+    def test_start_vms_uses_physical_inventory(self):
+        """Cleanup and VM creation use the same physical host policy."""
         runner = mock.Mock()
         runner.run_playbook.return_value = ([], [])
         config = {
@@ -592,7 +639,6 @@ class QemuMachinePlaybookEnvTests(unittest.TestCase):
             mock.call(
                 "playbooks/infrastructure/qemu_cleanup.yml",
                 inventory="machine",
-                env={"ANSIBLE_BECOME": "False"},
             ),
         )
         self.assertEqual(
@@ -601,7 +647,6 @@ class QemuMachinePlaybookEnvTests(unittest.TestCase):
                 "playbooks/infrastructure/qemu_create_vms.yml",
                 inventory="machine",
                 extra_vars=mock.ANY,
-                env={"ANSIBLE_BECOME": "False"},
             ),
         )
 

@@ -64,17 +64,6 @@ def _load_host_cache_helper_source():
 _HOST_CACHE_HELPER_SOURCE = _load_host_cache_helper_source()
 
 
-def _machine_playbook_env():
-    """Return environment overrides for local host-side QEMU playbooks.
-
-    These playbooks operate on the physical QEMU host and should not inherit the
-    global Ansible ``become = True`` default. Host prerequisites are installed
-    explicitly during smoke-host setup instead.
-    """
-
-    return {"ANSIBLE_BECOME": "False"}
-
-
 def _delete_local_path(path):
     """Best-effort local cleanup retained for the OS-image cache path."""
     if os.path.exists(path):
@@ -1962,7 +1951,6 @@ def os_image(config, machines, runner=None):
         runner.run_playbook(
             "playbooks/infrastructure/qemu_prepare_os.yml",
             inventory="machine",
-            env=_machine_playbook_env(),
         )
     else:
         logging.info("OS image is already there")
@@ -1994,7 +1982,7 @@ def _pinned_os_image(config, machines, image, runner):
     if runner is None:
         runner = ansible.AnsibleRunner(config, machines)
     runner.run_playbook("playbooks/infrastructure/qemu_prepare_os.yml", inventory="machine",
-                        extra_vars=image.role_variables(), env=_machine_playbook_env())
+                        extra_vars=image.role_variables())
     for machine in pending:
         actual = _host_cache_operation(machine, config, "fingerprint", [path], (
             {"protocol", "status", "sha256"},
@@ -2254,7 +2242,7 @@ def base_image(config, machines, runner=None, *, base_installer=None):
                for recipe in replay_slots):
             raise ValueError('Canonical replay source preparation requires core-bound cache paths')
         runner.run_playbook('playbooks/infrastructure/qemu_prepare_replay_source.yml',
-                            inventory='machine', extra_vars=inputs, env=_machine_playbook_env())
+                            inventory='machine', extra_vars=inputs)
     if pinned and len(machines) > 1:
         for owner in machines:
             _prepare_base_images(config, (owner,), runner, base_installer=base_installer)
@@ -2307,7 +2295,6 @@ def _prepare_base_images(config, machines, runner, *, base_installer):
                 config["infrastructure"].get("guest_release", "20.04")).qcow2_name}
                if config["infrastructure"].get("guest_release", "20.04") != "20.04" else {}),
         },
-        env=_machine_playbook_env(),
     )
     if pinned:
         for owner in machines:
@@ -2529,7 +2516,6 @@ def start_vms(
         runner.run_playbook(
             "playbooks/infrastructure/qemu_cleanup.yml",
             inventory="machine",
-            env=_machine_playbook_env(),
         )
 
     # Check if os and base image need to be created, and if so do create them
@@ -2571,7 +2557,6 @@ def start_vms(
                 "endpoint_vm_nodes_by_host": endpoint_vm_nodes_by_host,
                 "endpoint_base_image_by_host": endpoint_base_image_by_host,
             },
-            env=_machine_playbook_env(),
         )
         logging.info("qemu_create_vms playbook output:\n%s", "".join(output))
 

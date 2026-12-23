@@ -344,8 +344,7 @@ def _physical_native(config, machine, interpreter, origin):
         host = {"ansible_connection": "local" if machine.is_local else "ssh",
                 "ansible_python_interpreter": interpreter, "ansible_become": False}
         if not machine.is_local:
-            host.update(ansible_host=machine.ip, ansible_user=machine.user,
-                        ansible_ssh_common_args="-o StrictHostKeyChecking=yes -o ControlPath=none")
+            host.update(ansible_host=machine.ip, ansible_user=machine.user)
         (root / ".continuum").mkdir()
         (root / ".continuum/inventory").write_text(
             json.dumps({"all": {"hosts": {"physical": host}}}),
@@ -372,11 +371,10 @@ def _physical_native(config, machine, interpreter, origin):
                     os.environ.pop(key, None)
                 else:
                     os.environ[key] = value
-        environment = runner._env({  # pylint: disable=protected-access
-            "ANSIBLE_BECOME": "False",
-            "ANSIBLE_REMOTE_TMP": str(root / "remote") if machine.is_local
-            else "~/.continuum-physical-python/tmp",
-        }, scoped=True, physical=True)
+        runner.default_env["ANSIBLE_REMOTE_TMP"] = (
+            str(root / "remote") if machine.is_local else "~/.continuum-physical-python/tmp"
+        )
+        environment = runner._env(scoped=True, physical=True)  # pylint: disable=protected-access
         command = runner._build_command(  # pylint: disable=protected-access
             str(root / "probe.json"), inventory="machine",
         )
@@ -396,9 +394,10 @@ def _physical_native(config, machine, interpreter, origin):
                 process.wait()
         streams = [(root / name).read_bytes() for name in ("stdout", "stderr")]
         evidence = b"".join(streams)
+        output, error = (raw.decode(errors="replace").splitlines() for raw in streams)
         if (len(evidence) > 262144 or process.returncode or (root / "no-image").exists()
-                or any(has_failed_hosts(raw.decode(errors="replace").splitlines())
-                       for raw in streams)):
+                or has_failed_hosts(output) or has_failed_hosts(error)
+                or not _scoped_recap(output, ("physical",), row_pattern=_PROBE_HOST)):
             raise ValueError("physical Core module proof failed: "
                              + evidence.decode(errors="replace"))
         return hashlib.sha256(evidence).hexdigest(), evidence.decode(errors="replace")
@@ -613,7 +612,6 @@ class AnsibleRunner:
         environment["ANSIBLE_HOST_KEY_CHECKING"] = "True"
         environment["ANSIBLE_SSH_ARGS"] = shlex.join(scoped_ssh_options(known_hosts))
         self._scoped_callback(environment)
-        environment.update(ANSIBLE_NOCOLOR="1", ANSIBLE_FORCE_COLOR="0", ANSIBLE_NOCOWS="1")
         result = self._executor.process(
             self.config, command, env=environment, report_nonzero=True,
         )[0]
@@ -684,7 +682,8 @@ class AnsibleRunner:
 
     @staticmethod
     def _scoped_callback(environment):
-        environment.update(ANSIBLE_STDOUT_CALLBACK="ansible.builtin.default",
+        environment.update(ANSIBLE_NOCOLOR="1", ANSIBLE_FORCE_COLOR="0", ANSIBLE_NOCOWS="1",
+                           ANSIBLE_STDOUT_CALLBACK="ansible.builtin.default",
                            ANSIBLE_CALLBACK_RESULT_FORMAT="yaml",
                            ANSIBLE_CALLBACK_FORMAT_PRETTY="False")
 
@@ -719,21 +718,24 @@ class AnsibleRunner:
     def _env(self, env=None, *, scoped=False, physical=False):
         if type(scoped) is not bool or type(physical) is not bool:
             raise ValueError("scoped execution marker must be internal boolean")
-        controlled = scoped or self.config.get("ssh_pinned_host_keys") or self._physical_scope()
+        pinned = self.config.get("ssh_pinned_host_keys")
+        controlled = scoped or pinned or self._physical_scope() or physical
         merged = os.environ.copy()
         if controlled:
             merged = {key: value for key, value in merged.items() if not key.startswith("ANSIBLE_")}
         merged.update(self.default_env)
         if env:
-            merged.update(env)
+            merged.update((key, value) for key, value in env.items()
+                          if not physical or not key.startswith("ANSIBLE_"))
         if controlled:
             # Collection/callback search paths are never admitted through caller env either.
             merged = {key: value for key, value in merged.items()
                       if not key.startswith(("ANSIBLE_COLLECTIONS_", "ANSIBLE_CALLBACK_PLUGINS"))}
-        if self.config.get("ssh_pinned_host_keys"):
+        if physical or pinned:
             merged["ANSIBLE_HOST_KEY_CHECKING"] = "True"
             if physical:
-                # Worker trust belongs to the operator's verified physical hosts.
+                # The physical probe runs before guest pins exist. Set the first SSH options.
+                merged["ANSIBLE_BECOME"] = "False"
                 merged['ANSIBLE_SSH_ARGS'] = shlex.join((
                     '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
                     '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
@@ -749,6 +751,11 @@ class AnsibleRunner:
 
 
 _PLAY_RECAP = re.compile(r"PLAY RECAP \*+")
+# The prerequisite play runs exactly a command and a certificate-checked HEAD.
+_PROBE_HOST = re.compile(
+    r"(physical) +: +ok=2 +changed=0 +unreachable=0 +failed=0"
+    r" +skipped=0 +rescued=(0) +ignored=0"
+)
 _RECAP_HOST = re.compile(
     r"(vm_[1-9][0-9]*) +: +ok=[0-9]+ +changed=[0-9]+ +unreachable=0 +failed=0"
     r" +skipped=[0-9]+ +rescued=([0-9]+) +ignored=0"
@@ -771,7 +778,7 @@ def has_failed_hosts(lines, *, expected_hosts=()):
     return failed and not (expected_hosts and _scoped_recap(lines, expected_hosts))
 
 
-def _scoped_recap(output, expected_hosts):
+def _scoped_recap(output, expected_hosts, *, row_pattern=_RECAP_HOST):
     """Return only the native recap after reconciling all admitted hosts and failures."""
     seen_failures = dict.fromkeys(expected_hosts, 0)
     recap = {}
@@ -787,7 +794,7 @@ def _scoped_recap(output, expected_hosts):
                 return ()
             header = line
         elif header:
-            row = _RECAP_HOST.fullmatch(line)
+            row = row_pattern.fullmatch(line)
             if row is None:
                 return ()
             host, rescued = row.groups()
