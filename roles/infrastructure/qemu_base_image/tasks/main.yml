@@ -1,9 +1,10 @@
 ---
-- name: Validate base image name input
+- name: Validate base and backing filenames
   ansible.builtin.assert:
     that:
-      - image_name | length > 0
-    fail_msg: "qemu_base_image role requires image_name to be set."
+      - image_name is regex('[^/\s]+', match_type='fullmatch')
+      - qemu_base_source_name is regex('[A-Za-z0-9._-]+[.]qcow2', match_type='fullmatch')
+    fail_msg: "QEMU requires a local image name and a QCOW2 backing filename in the same directory."
 
 - name: Validate base path input
   ansible.builtin.assert:
@@ -59,11 +60,17 @@
 - name: Prepare new base image disks without changing existing peers
   block:
     - name: Create base qcow2 image
-      ansible.builtin.command: >
-        qemu-img create -f qcow2 -F qcow2
-        -b {{ base_path }}/.continuum/images/{{ qemu_base_source_name }}
-        {{ base_path }}/.continuum/images/{{ image_name }}.qcow2
-      args:
+      ansible.builtin.command:
+        argv:
+          - qemu-img
+          - create
+          - -f
+          - qcow2
+          - -F
+          - qcow2
+          - -b
+          - "{{ qemu_base_source_name }}"
+          - "{{ base_path }}/.continuum/images/{{ image_name }}.qcow2"
         creates: "{{ base_path }}/.continuum/images/{{ image_name }}.qcow2"
       register: qemu_base_image_created
 

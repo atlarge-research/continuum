@@ -191,16 +191,18 @@ class QemuHostWorkspaceTests(unittest.TestCase):
         return images, {**request, 'cache': [source, pinned, [base]]}, native
 
     def test_prepared_source_and_base_are_reused_through_owner_alias(self):
-        with workspace() as (root, _alias, request):
-            backing = str(root / '.continuum/images/ubuntu2204-20261020.qcow2')
-            images, request, native = self._cache_fixture(root, request, backing=backing)
-            identities = {path.name: path.stat().st_ino for path in images.iterdir()}
-            with patch.object(host_workspace.subprocess, 'run', side_effect=native):
-                host_workspace.inspect(request, fresh=True)
-                host_workspace.create(request)
-                host_workspace.inspect(request, fresh=True)
-            self.assertEqual((images.parent / 'tmp').stat().st_mode & 0o777, 0o700)
-            self.assertEqual(identities, {path.name: path.stat().st_ino for path in images.iterdir()})
+        for relative in (True, False):
+            with self.subTest(relative=relative), workspace() as (root, _alias, request):
+                name = 'ubuntu2204-20261020.qcow2'
+                backing = name if relative else str(root / '.continuum/images' / name)
+                images, request, native = self._cache_fixture(root, request, backing=backing)
+                identities = {p.name: p.stat().st_ino for p in images.iterdir()}
+                with patch.object(host_workspace.subprocess, 'run', side_effect=native):
+                    host_workspace.inspect(request, fresh=True)
+                    host_workspace.create(request)
+                    host_workspace.inspect(request, fresh=True)
+                self.assertEqual((images.parent / 'tmp').stat().st_mode & 0o777, 0o700)
+                self.assertEqual(identities, {p.name: p.stat().st_ino for p in images.iterdir()})
 
     def test_focal_source_only_uses_legacy_file_and_resize_marker(self):
         with workspace() as (root, _alias, request):
@@ -209,12 +211,14 @@ class QemuHostWorkspaceTests(unittest.TestCase):
                 host_workspace.inspect(request, fresh=True)
 
     def test_cache_rejects_external_backing_without_creating_temporary_directory(self):
-        with workspace() as (root, _alias, request):
-            images, request, native = self._cache_fixture(root, request, backing='/other/os.qcow2')
-            with patch.object(host_workspace.subprocess, 'run', side_effect=native):
-                with self.assertRaisesRegex(ValueError, 'unexpected backing'):
-                    host_workspace.create(request)
-            self.assertFalse((images.parent / 'tmp').exists())
+        for backing in ('/other/ubuntu2204-20261020.qcow2', '../ubuntu2204-20261020.qcow2',
+                        'ubuntu2004.qcow2'):
+            with self.subTest(backing=backing), workspace() as (root, _alias, request):
+                images, request, native = self._cache_fixture(root, request, backing=backing)
+                with patch.object(host_workspace.subprocess, 'run', side_effect=native):
+                    with self.assertRaisesRegex(ValueError, 'unexpected backing'):
+                        host_workspace.create(request)
+                self.assertFalse((images.parent / 'tmp').exists())
 
     def test_partial_foreign_or_multiply_linked_cache_fails_before_creation(self):
         for defect in ('orphan', 'overlay', 'wrong-slot', 'hard-link', 'symlink', 'foreign-acl'):

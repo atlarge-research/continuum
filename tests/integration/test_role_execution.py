@@ -17,11 +17,12 @@ import yaml
 class QemuBaseImageExecutionTests(unittest.TestCase):
     """Execute the role in a disposable local slot with strict, inert disk tools."""
 
-    def _fixture(self, root, failure=""):
+    def _fixture(self, root, failure="", *, source=None):
         slot = root / "slot"
         images = slot / ".continuum/images"
         images.mkdir(parents=True)
-        (images / "ubuntu2004.qcow2").write_bytes(b"backing")
+        backing = source or "ubuntu2004.qcow2"
+        (images / backing).write_bytes(b"backing")
         (slot / ".continuum/user_data_base.yml").write_bytes(b"user-data")
         binaries = root / "bin"
         binaries.mkdir()
@@ -37,7 +38,7 @@ args = sys.argv[1:]
 images = Path(os.environ["TEST_SLOT"]) / ".continuum/images"
 if tool == "qemu-img":
     assert args == ["create", "-f", "qcow2", "-F", "qcow2", "-b",
-                    str(images / "ubuntu2004.qcow2"), str(images / "base.qcow2")], args
+                    os.environ["TEST_SOURCE"], str(images / "base.qcow2")], args
 elif tool == "cloud-localds":
     assert args == [str(images / "user_data_base.img"),
                     str(images.parent / "user_data_base.yml")], args
@@ -65,10 +66,12 @@ if tool != "setfacl":
             "hosts": "localhost", "connection": "local", "gather_facts": False,
             "become": False,
             "vars": {"base_path": str(slot), "image_name": "base",
-                     "ansible_python_interpreter": sys.executable},
+                     "ansible_python_interpreter": sys.executable,
+                     **({"qemu_base_source_name": source} if source else {})},
             "environment": {
                 "PATH": str(binaries) + os.pathsep + os.environ["PATH"],
                 "TEST_SLOT": str(slot), "TEST_CALLS": str(log), "TEST_FAILURE": failure,
+                "TEST_SOURCE": backing,
             },
             "roles": ["qemu_base_image"],
         }]), encoding="utf-8")
@@ -114,6 +117,28 @@ if tool != "setfacl":
                 after = disk.stat()
                 self.assertEqual((after.st_uid, after.st_gid, after.st_mode),
                                  (metadata.st_uid, metadata.st_gid, metadata.st_mode))
+
+    def test_jammy_base_names_its_same_directory_source(self):
+        """The tool fixture checks the dated OS basename against its exact argv."""
+        with tempfile.TemporaryDirectory() as tempdir:
+            _, log, play, env = self._fixture(Path(tempdir), source="ubuntu2204-20261020.qcow2")
+            result = self._run(play, env)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(json.loads(log.read_text().splitlines()[0])[0], "qemu-img")
+
+    def test_role_rejects_nonlocal_image_names_before_creating_disks(self):
+        """Reject path traversal, absolute paths and QEMU protocols before tool use."""
+        for key, name in (("image_name", "../base"), ("qemu_base_source_name", "/os.qcow2"),
+                          ("qemu_base_source_name", "file:os.qcow2")):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tempdir:
+                _, log, play, env = self._fixture(Path(tempdir))
+                data = yaml.safe_load(play.read_text())
+                data[0]["vars"][key] = name
+                play.write_text(yaml.safe_dump(data))
+                result = self._run(play, env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("QCOW2 backing filename", result.stdout)
+                self.assertFalse(log.exists())
 
     def test_creation_failures_report_original_operation_and_numeric_context(self):
         for failure in ("qemu-img", "cloud-localds"):
