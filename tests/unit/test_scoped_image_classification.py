@@ -614,42 +614,54 @@ class WorkloadLifecycleTests(unittest.TestCase):
         kube.assert_not_called()
 
     def test_readiness_precedes_launch_and_primary_survives_cleanup_failure(self):
+        """Launch only after a live subscription and keep failure evidence during cleanup."""
+        for observation in ("Running", "Succeeded", "Failed", "completed Job"):
+            with self.subTest(observation=observation), tempfile.TemporaryDirectory() as root:
+                self._check_unready(observation, Path(root) / TOKEN)
+
+    def _check_unready(self, observation, invocation):
         # pylint: disable=protected-access
-        root = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, root)
-        invocation = root / TOKEN
         invocation.mkdir()
         endpoints = (SimpleNamespace(vm_id=3), SimpleNamespace(vm_id=4))
-        scope = SimpleNamespace(endpoints=endpoints, options=resource_options())
+        scope = SimpleNamespace(endpoints=endpoints, options={**resource_options(), "duration": 30})
+        job = runtime._job("test", {}, "worker", REF, scope.options, 2)
+        pod = {"spec": job["spec"]["template"]["spec"], "status": {
+            "phase": observation, "containerStatuses": [{"ready": False}]}}
+        if observation == "completed Job":
+            job["status"] = {"succeeded": 1}
+            pod = None
         calls = []
-        with mock.patch.object(runtime, "_scope", return_value=scope), (
+
+        def cleanup(publisher):
+            calls.append(publisher.guest.vm_id)
+            if publisher.guest.vm_id == 4:
+                raise RuntimeError("publisher cleanup refused")
+
+        with (
+            mock.patch.object(runtime, "_scope", return_value=scope),
+            mock.patch.object(runtime.time, "monotonic", side_effect=[0, 0, runtime._READINESS]),
+            mock.patch.object(runtime.time, "sleep") as pause,
+            mock.patch.object(runtime._Run, "current_pod", return_value=pod),
+            mock.patch.object(runtime._Run, "get_job", return_value=job),
             mock.patch.multiple(
                 runtime._Run, prepare=mock.DEFAULT, create_publishers=mock.DEFAULT,
-                ready=mock.DEFAULT, execute=mock.DEFAULT, collect=mock.DEFAULT,
+                execute=mock.DEFAULT, collect=mock.DEFAULT, measurements=mock.DEFAULT,
                 cleanup_publisher=mock.DEFAULT, cleanup_job=mock.DEFAULT,
-            )
-        ) as operations:
+            ) as operations,
+        ):
             for action in ("prepare", "create_publishers", "collect", "cleanup_job"):
                 operations[action].side_effect = lambda action=action: calls.append(action)
-
-            def not_ready():
-                calls.append("ready")
-                raise TimeoutError("model never ready")
-
-            def cleanup(publisher):
-                calls.append(publisher.guest.vm_id)
-                if publisher.guest.vm_id == 4:
-                    raise RuntimeError("publisher cleanup refused")
-
-            operations["ready"].side_effect = not_ready
             operations["cleanup_publisher"].side_effect = cleanup
-            with self.assertRaisesRegex(runtime.BenchmarkFailure, "model never ready") as raised:
-                runtime.run_benchmark(None, None, None, None, (), None, invocation)
+            forwards = mock.Mock(spec=["assert_live"])
+            error = "timed out" if observation == "Running" else "before readiness"
+            with self.assertRaisesRegex(runtime.BenchmarkFailure, error) as raised:
+                runtime.run_benchmark(None, None, None, None, (), forwards, invocation)
             operations["execute"].assert_not_called()
-        self.assertEqual(calls, ["prepare", "create_publishers", "ready", "collect", 4, 3,
-                                 "cleanup_job"])
+        self.assertEqual(pause.call_count, int(observation == "Running"))
+        self.assertEqual(calls, ["prepare", "create_publishers", "collect", 4, 3, "cleanup_job"])
         evidence = raised.exception.evidence
-        self.assertEqual(evidence.status, "readiness_timeout")
+        expected = "readiness_timeout" if observation == "Running" else "execution_failed"
+        self.assertEqual(evidence.status, expected)
         self.assertEqual(evidence.cleanup, "failed")
         self.assertEqual(evidence.cleanup_detail, "publisher cleanup refused")
 
@@ -738,12 +750,25 @@ class ResourceLifecycleTests(unittest.TestCase):
         self.assertEqual(json.loads((self.root / self.run.artifacts[role]).read_bytes()),
                          [self.record])
 
-    def test_foreign_container_never_receives_resource_observation(self):
-        self.record["Id"] = "d" * 64
-        with mock.patch.object(self.run, "docker", return_value=json.dumps([self.record]).encode()):
-            with self.assertRaisesRegex(ValueError, "ownership"):
-                self.run.inspect_publisher(self.publisher, policy=True)
-        self.assertEqual(self.run.artifacts, {})
+    def test_foreign_publisher_cannot_complete_or_supply_resource_observations(self):
+        """A successful exit belongs to the publisher with the exact ID and name."""
+        job = self.run.job
+        job["status"] = {"succeeded": 1, "conditions": [{"type": "Complete", "status": "True"}]}
+        self.record["State"] = {"Status": "exited", "ExitCode": 0}
+        self.run.forwards = mock.Mock(spec=["assert_live"])
+        for change in ({"Id": "d" * 64}, {"Name": self.record["Name"] + "0"}):
+            raw = json.dumps([{**self.record, **change}]).encode()
+            with (
+                self.subTest(change=change),
+                mock.patch.object(self.run, "docker", return_value=raw),
+                mock.patch.object(self.run, "get_job", return_value=job),
+                mock.patch.object(self.run, "current_pod") as pod,
+                mock.patch.object(runtime.time, "monotonic", side_effect=[0, 1]),
+            ):
+                with self.assertRaisesRegex(ValueError, "ownership"):
+                    self.run.wait_complete(1)
+                pod.assert_not_called()
+                self.assertEqual(self.run.artifacts, {})
 
     def test_subscriber_policy_requires_matching_pod_and_cri_identity(self):
         self.run.pod = {"metadata": {"name": "pod-a", "uid": UID}}

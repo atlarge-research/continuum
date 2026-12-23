@@ -884,13 +884,18 @@ class _Run:
             if job is None or job.get("status", {}).get("failed"):
                 raise RuntimeError("Subscriber Job disappeared or failed before readiness")
             self.check_job_resources(job)
+            if job.get("status", {}).get("succeeded"):
+                raise RuntimeError("Subscriber Job completed before readiness")
             pod = self.current_pod()
+            phase = pod["status"]["phase"] if pod is not None else None
             if pod is not None:
                 resource_policy.check_pod_resources(
                     pod["spec"]["containers"][0].get("resources", {}),
                     resource_policy.allocations(self.scope.options)["subscriber"],
                 )
-            if pod is not None and pod["status"]["phase"] == "Running":
+                if phase in {"Succeeded", "Failed"}:
+                    raise RuntimeError(f"Subscriber Pod reached {phase} before readiness")
+            if phase == "Running":
                 statuses = pod["status"].get("containerStatuses", [])
                 if len(statuses) == 1 and statuses[0].get("ready") is True:
                     if self.cri_id is None:
