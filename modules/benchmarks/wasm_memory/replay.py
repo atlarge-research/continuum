@@ -298,39 +298,17 @@ def _workload(inputs, memory_pass=False, *, ten_producer=False):
             'arm': inputs.result['resolved_inputs']['arm'], 'count': inputs.count}
 
 
-def _owner_stamps(inputs, arm):
-    """Supply only diagnostic MONOTONIC readings. RAW timing uses a separate window."""
+def _owner_stamps(inputs):
+    """Supply the polling timestamps for concurrency snapshots. Startup uses RAW time."""
     if inputs.count == 10:
         return []
     snapshots = inputs.document('dense-concurrency.json')['snapshots']
     require(isinstance(snapshots, list) and 1 <= len(snapshots) <= 300,
             'R12 snapshot count differs')
     values = [integer(row['owner_monotonic_ns']) for row in snapshots]
-    if inputs.dense_400 and arm == 'runc-python':
-        attempts = inputs.document('dense-startup-timings.json')['attempts']
-        require(isinstance(attempts, list) and 1 <= len(attempts) <= inputs.count,
-                'R12 binding attempt count differs')
-        names = ('bind_begin_ns', 'capture_begin_ns', 'capture_end_ns',
-                 'post_capture_receipts_end_ns', 'bind_end_ns')
-        values.extend(integer(row[name]) for row in attempts for name in names)
-    require(min(values) > 0 and len(set(values)) == len(values),
-            'R12 owner diagnostic clock differs')
-    return sorted(values, reverse=True)
-
-
-def _worker_stamps(inputs, attempts):
-    previous = 0
-    for attempt in attempts:
-        raw = inputs.document(attempt['receipt']+'.stdout', runtime.DENSE_400_LIST_LIMIT)
-        stamps = raw['worker_monotonic_ns']
-        waves = [f'{phase}-{index}' for index in range((attempt['pods']+3)//4)
-                 for phase in ('native', 'inline')]
-        stages = ['entry', 'cri-info', *waves, 'tasks', 'runtime', 'pre-serialize']
-        require(len(stamps) == len(stages), 'R12 diagnostic wave count differs')
-        for (stage, stamp), expected in zip(stamps, stages, strict=True):
-            require(stage == expected and integer(stamp) > previous,
-                    'R12 worker diagnostic clock differs')
-            previous = stamp
+    require(values[0] > 0 and all(a < b for a, b in zip(values, values[1:])),
+            'R12 snapshot clock differs')
+    return values[::-1]
 
 
 def _memory_bounds(data, duration):
@@ -414,7 +392,7 @@ class _StoredRun(runtime._Run):
         self.legacy_hundred = (self.dense_memory and self.count == 100
                                and self.arm in runtime.DENSE_ARMS
                                and 'native_absence' not in inputs.document('cleanup.json'))
-        self.stamps = [] if self.memory else _owner_stamps(inputs, self.arm)
+        self.stamps = [] if self.memory else _owner_stamps(inputs)
         self.ledger = inputs.read('commands.jsonl', runtime.DENSE_400_LEDGER_LIMIT
                                   if self.dense_400 else runtime.NATIVE_STREAM_LIMIT)
         self.offset = 0
@@ -660,7 +638,6 @@ class _StoredRun(runtime._Run):
         require(set(self.inputs.result['artifacts']) == set(self.artifacts) | producer | {
             'experiment.lock', 'infrastructure.invocation', 'infrastructure.guest_known_hosts'},
             'R12 unexpected or missing evidence')
-        _worker_stamps(self.inputs, self.startup_400_timings)
         return nodes
 
     def bounds(self):

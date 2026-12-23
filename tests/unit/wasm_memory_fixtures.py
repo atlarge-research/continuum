@@ -169,7 +169,7 @@ def _expected_observer(arm, *, grouped, cached, startup_400, memory_start):
     if cached:
         return runtime._CACHED_BIND[arm]
     if startup_400:
-        return {'runc-python': runtime.DENSE_STARTUP_400_TIMED_NATIVE,
+        return {'runc-python': runtime.DENSE_STARTUP_400_NATIVE,
                 'crun-python': runtime.DENSE_CRUN_PYTHON_BIND_NATIVE,
                 'crun-wamr': runtime.DENSE_STARTUP_400_WAMR_NATIVE,
                 'crun-wasmtime': runtime.DENSE_STARTUP_400_WASMTIME_NATIVE}[arm]

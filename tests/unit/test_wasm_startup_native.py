@@ -121,14 +121,6 @@ class WasmStartupNativeTests(unittest.TestCase):
         self.assertEqual(sum(len(base64.b64decode(row[key]))
                              for row in (first, inline) for key in ('stdout', 'stderr')), 32)
 
-    def test_timing_keeps_existing_inline_capture_byte_cap(self):
-        scope = self.wave_scope(remaining=32, program=runtime.DENSE_STARTUP_400_TIMED_NATIVE)
-        with self.assertRaisesRegex(AssertionError, 'byte cap'):
-            scope['observe']("print('x'*32)", {})
-        row, = scope['out']['records']
-        self.assertTrue(row['output_truncated'])
-        self.assertEqual(len(base64.b64decode(row['stdout'])), 32)
-
     def test_wave_stops_stuck_sibling_on_observed_nonzero_exit(self):
         stuck = self.process_args("import time; time.sleep(30)")
         failed = self.process_args("import sys; sys.stderr.write('query error'); sys.exit(7)")
@@ -151,7 +143,7 @@ class WasmStartupNativeTests(unittest.TestCase):
         self.assertIn("q['arm']=='runc-python'", native)
         compile(native,'<python-startup400>','exec')
         for count, memory, action, wanted in (
-                (400, False, 'bind', runtime.DENSE_STARTUP_400_TIMED_NATIVE),
+                (400, False, 'bind', native),
                 (400, False, 'logs', native), (100, False, 'bind', runtime.DENSE_NATIVE),
                 (400, True, 'bind', runtime.DENSE_NATIVE)):
             with self.subTest(count=count,memory=memory,action=action), \
@@ -168,7 +160,8 @@ class WasmStartupNativeTests(unittest.TestCase):
                 with patch.object(run,'command',side_effect=command):
                     run.dense_capture([pod_reply(run)], action)
 
-    def test_worker_stamps_preserve_native_records_and_close_held_prefix(self):
+    def test_worker_preserves_complete_records_and_failure_prefix(self):
+        """An eight-Pod batch retains its observations up to the failed process lookup."""
         stub = """
 def external_wave(calls):
     out['records'].extend(calls)
@@ -182,26 +175,15 @@ def observe(program, request):
         request = {'arm':'runc-python','action':'bind','pods':[
             {'pod_uid': f'a0000000-0000-0000-0000-{number:012d}', 'pod_name': f'pod-{number}',
              'container_id': f'{number:064x}'} for number in range(1,9)]}
-        for failure in (False, True):
-            outputs = []
-            for observer in (runtime.DENSE_STARTUP_400_NATIVE,
-                             runtime.DENSE_STARTUP_400_TIMED_NATIVE):
-                tail = observer.index('\ntry:', observer.index('def observe('))
-                program = observer[:tail]+stub+observer[tail:]
-                stdout = io.StringIO()
-                with patch.object(sys, 'stdin', io.StringIO(json.dumps(request))), \
-                        contextlib.redirect_stdout(stdout):
-                    exec(compile(program,'<timed-startup400>','exec'), {'fail':failure})
-                outputs.append(json.loads(stdout.getvalue()))
-            original, timed = outputs
-            stamps = timed.pop('worker_monotonic_ns')
-            self.assertEqual(timed, original)
-            expected = (['entry', 'cri-info', 'native-0', 'pre-serialize'] if failure else
-                        ['entry', 'cri-info', 'native-0', 'inline-0', 'native-1', 'inline-1',
-                         'tasks', 'runtime', 'pre-serialize'])
-            self.assertEqual([name for name, _ in stamps], expected)
-            self.assertEqual([ns for _, ns in stamps], sorted(ns for _, ns in stamps))
-            self.assertEqual(len(timed['records']), 18 if failure else 59)
+        observer = runtime.DENSE_STARTUP_400_NATIVE
+        tail = observer.index('\ntry:', observer.index('def observe('))
+        program = compile(observer[:tail]+stub+observer[tail:], '<startup400>', 'exec')
+        result = _run_observer(program, request, fail=False)
+        self.assertNotIn('error_type', result)
+        self.assertEqual(len(result['records']), 59)
+        failed = _run_observer(program, request, fail=True)
+        self.assertEqual(failed['error_type'], 'FileNotFoundError')
+        self.assertEqual(failed['records'], result['records'][:18])
 
     def test_mapped_crun_startup400_wave_preserves_mapped_process_operands(self):
         stub = """
@@ -259,6 +241,9 @@ def observe(program, request):
     def test_wasmtime_startup400_has_exact_native_inputs_and_bounded_task_reply(self):
         """Exercise the Wasmtime bind envelope with a representative full task list."""
         observer = runtime.DENSE_STARTUP_400_WASMTIME_NATIVE
+        group = runtime.DENSE_STARTUP_400_WASMTIME_GROUP
+        self.assertEqual(hashlib.sha256(group.encode()).hexdigest(),
+                         '2d12161e3e7a3b5e3eb319e25983eca69700c0321a6901e764e27721e0421c9c')
         self.assertIn("q['arm']=='crun-wasmtime'", observer)
         self.assertIn(repr(runtime.WASMTIME_EXECUTABLE), observer)
         self.assertIn(repr(runtime.DENSE_WASMTIME_PROCESS), observer)
@@ -275,14 +260,8 @@ def observe(program, request):
         self.assertEqual(base64.b64decode(record['stdout']), tasks)
         self.assertGreater(scope['remaining'], 0)
 
-    def test_grouped_python_keeps_every_timed_wave_and_final_census(self):
-        """Stamp up to six waves, preserving the existing small-batch programs."""
-        for observer, expected in (
-                (runtime.DENSE_STARTUP_400_TIMED_NATIVE,
-                 'ca9841a3f57c5de2fd56c98795c17504230bba2cc394eaa36c73226d77cfc4db'),
-                (runtime.DENSE_STARTUP_400_WASMTIME_GROUP,
-                 '2d12161e3e7a3b5e3eb319e25983eca69700c0321a6901e764e27721e0421c9c')):
-            self.assertEqual(hashlib.sha256(observer.encode()).hexdigest(), expected)
+    def test_grouped_python_keeps_every_wave_and_final_census(self):
+        """Check the final task census and stop at the first missing process."""
         observer = runtime.DENSE_STARTUP_400_PYTHON_GROUP
         self.assertIn(repr(runtime.DENSE_GROUP_CENSUS), observer)
         self.assertIn("deadline=time.monotonic()+30;remaining=3*1024*1024", observer)
@@ -300,7 +279,7 @@ def observe(program, request):
         raise FileNotFoundError('held task')
 """
         tail = observer.index('\ntry:', observer.index('def observe('))
-        program = compile(observer[:tail]+stub+observer[tail:], '<timed-group>', 'exec')
+        program = compile(observer[:tail]+stub+observer[tail:], '<python-group>', 'exec')
 
         def observe(width, *, action='bind', arm='runc-python', expired=-1):
             request = {'action': action, 'arm': arm, 'pods': [
@@ -315,16 +294,9 @@ def observe(program, request):
             self.assertEqual(len(rows), 7*width+3)
             self.assertEqual(rows[-2][-2:], ['tasks', 'list'])
             self.assertEqual(rows[-1]['task_pids'], list(range(1, width+1)))
-            stamps = result['worker_monotonic_ns']
-            waves = [f'{phase}-{index}' for index in range((width+3)//4)
-                     for phase in ('native', 'inline')]
-            self.assertEqual([name for name, _ in stamps],
-                             ['entry', 'cri-info', *waves, 'tasks', 'runtime', 'pre-serialize'])
-            self.assertEqual([ns for _, ns in stamps], sorted(ns for _, ns in stamps))
         failed = observe(24, expired=21)
         self.assertEqual(failed['error_type'], 'FileNotFoundError')
-        self.assertEqual([p for p, _ in failed['worker_monotonic_ns'][-2:]],
-                         ['native-5', 'pre-serialize'])
+        self.assertEqual(failed['records'][-1], {'action': 'process', 'pid': 21})
         for options in ({'width': 8}, {'width': 25}, {'width': 9, 'action': 'logs'},
                         {'width': 9, 'arm': 'crun-wasmtime'}):
             with self.subTest(options=options), self.assertRaises(AssertionError):
@@ -795,8 +767,8 @@ def observe(program, request):
                 with self.assertRaisesRegex(ValueError, 'outside selected scope'):
                     run.dense_capture(rows[:width], action)
 
-    def test_owner_preserves_timed_transport_attempt_with_partial_stdout(self):
-        """Keep both timed observers' brackets, raw bytes and transport failure status."""
+    def test_owner_preserves_transport_attempt_with_partial_stdout(self):
+        """Keep partial worker output and failure metadata for both batch sizes."""
         for width in (1, 24):
             for failed in (False, True):
                 with self.subTest(width=width, failed=failed), tempfile.TemporaryDirectory() as tmp:
@@ -806,7 +778,7 @@ def observe(program, request):
         run.count = 400
         raw = b'partial' if failed else b'complete'
         expected = {'stream_limit': runtime.NATIVE_STREAM_LIMIT}
-        observer = runtime.DENSE_STARTUP_400_TIMED_NATIVE
+        observer = runtime.DENSE_STARTUP_400_NATIVE
         if width > 8:
             raw += b'x'*runtime.NATIVE_STREAM_LIMIT
             expected['stdout_limit'] = runtime.DENSE_400_LIST_LIMIT
@@ -814,27 +786,16 @@ def observe(program, request):
         reply = (runtime.execution.CaptureFailure(TimeoutError('elapsed'), raw, b'')
                  if failed else (0, raw, b''))
 
-        def bind(_rows):
-            argv = ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', observer)
-            run.command(run.worker, argv, payload=b'{}', timeout=35 if width > 8 else 20)
-
-        with (patch.object(run, 'dense_bind', side_effect=bind),
-              patch.object(runtime.execution, 'capture', side_effect=[reply]) as capture):
-            rows = [pod_reply(run, i) for i in range(width)]
+        argv = ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', observer)
+        with patch.object(runtime.execution, 'capture', side_effect=[reply]) as capture:
             if failed:
                 with self.assertRaises(runtime.execution.CaptureFailure):
-                    run.timed_startup_bind(rows, 'command-0032')
+                    run.command(run.worker, argv, payload=b'{}', timeout=35 if width > 8 else 20)
             else:
-                run.timed_startup_bind(rows, 'command-0032')
+                run.command(run.worker, argv, payload=b'{}', timeout=35 if width > 8 else 20)
         self.assertEqual(capture.call_args.kwargs, expected)
-        self.assertEqual(len(run.startup_400_timings), 1)
-        timing = run.startup_400_timings[0]
-        self.assertEqual(timing['preceding_pod_list'], 'command-0032')
-        self.assertEqual(timing['receipt'], 'command-0001')
-        self.assertEqual(timing['capture_failure'], failed)
-        self.assertEqual(timing['pods'], width)
         entry = json.loads((run.directory/run.artifacts['commands.jsonl']).read_bytes())
-        self.assertEqual(entry['receipt'], timing['receipt'])
+        self.assertEqual(entry['receipt'], 'command-0001')
         self.assertEqual(entry['argv'][-1], observer)
         if failed:
             self.assertIsNone(entry['returncode'])
@@ -844,9 +805,6 @@ def observe(program, request):
             self.assertEqual(entry['returncode'], 0)
             self.assertNotIn('capture_failure', entry)
         self.assertEqual((run.directory/run.artifacts['command-0001.stdout']).read_bytes(), raw)
-        lifecycle = [timing[key] for key in ('bind_begin_ns', 'capture_begin_ns',
-            'capture_end_ns', 'post_capture_receipts_end_ns', 'bind_end_ns')]
-        self.assertEqual(lifecycle, sorted(lifecycle))
 
 
 class WasmerStartupLogTests(unittest.TestCase):

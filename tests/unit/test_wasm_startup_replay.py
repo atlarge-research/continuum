@@ -540,29 +540,16 @@ class StartupProfileTests(unittest.TestCase):
             run.verify()
         passive.assert_called_once()
 
-    def test_owner_and_worker_diagnostic_timestamps_must_cover_the_exact_waves(self):
-        inputs = Mock(count=400, dense_400=True)
-        snapshots = {'snapshots': [{'owner_monotonic_ns': 1}, {'owner_monotonic_ns': 7}]}
-        attempts = [{'receipt': 'command-0004', 'pods': 5, 'bind_begin_ns': 2,
-                     'capture_begin_ns': 3, 'capture_end_ns': 4,
-                     'post_capture_receipts_end_ns': 5, 'bind_end_ns': 6}]
-        inputs.document.side_effect = [snapshots, {'attempts': attempts}]
-        self.assertEqual(replay._owner_stamps(inputs, 'runc-python'),
-                         list(range(7, 0, -1)))
-        attempts[0]['capture_end_ns'] = 3
-        inputs.document.side_effect = [snapshots, {'attempts': attempts}]
-        with self.assertRaises(ValueError):
-            replay._owner_stamps(inputs, 'runc-python')
-        keys = ['entry', 'cri-info', 'native-0', 'inline-0', 'native-1', 'inline-1',
-                'tasks', 'runtime', 'pre-serialize']
-        stamps = [[key, index] for index, key in enumerate(keys, 1)]
-        inputs.document.side_effect = None
-        inputs.document.return_value = {'worker_monotonic_ns': stamps}
-        replay._worker_stamps(inputs, attempts)
-        for invalid in (['entry', 3], ['native-0', True], ['native-0', 2]):
-            stamps[2] = invalid
-            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                replay._worker_stamps(inputs, attempts)
+    def test_concurrency_snapshots_require_positive_ordered_ticks(self):
+        inputs = Mock(count=400)
+        for ticks in ([], [0], [1, 1], [2, 1], [True]):
+            inputs.document.return_value = {
+                'snapshots': [{'owner_monotonic_ns': ns} for ns in ticks]}
+            with self.subTest(ticks=ticks), self.assertRaises(ValueError):
+                replay._owner_stamps(inputs)
+        inputs.document.return_value = {
+            'snapshots': [{'owner_monotonic_ns': 1}, {'owner_monotonic_ns': 7}]}
+        self.assertEqual(replay._owner_stamps(inputs), [7, 1])
 
     def test_running_container_peak_uses_each_snapshot_even_if_phase_peaks_later(self):
         run = replay._StoredRun(_profile(self.root/'case'))

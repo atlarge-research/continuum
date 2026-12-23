@@ -325,7 +325,7 @@ class WasmDenseStartupTests(WasmRuntimeCase):
             with patch.object(run, 'command', return_value=reply) as command:
                 for width, action, observer in (
                         (24, 'bind', runtime.DENSE_STARTUP_400_PYTHON_GROUP),
-                        (8, 'bind', runtime.DENSE_STARTUP_400_TIMED_NATIVE),
+                        (8, 'bind', runtime.DENSE_STARTUP_400_NATIVE),
                         (8, 'logs', runtime.DENSE_STARTUP_400_NATIVE)):
                     run.dense_capture(rows[:width], action)
                     self.assertEqual(command.call_args.args[1][-1], observer)

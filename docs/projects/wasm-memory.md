@@ -99,7 +99,7 @@ Both estimates include background activity. PodMetrics is separate. Average load
 
 ### Development memory comparisons
 
-The [development series](../rework_kickoff.md#r12-coverage) ran on node2, a 20-core Xeon Silver 4210R host with Ubuntu 22.04. It used the earlier crun builds for 17 timed starts and 26 stock memory runs with 110 seconds under load. All nine 100-Pod functional starts also passed. All 43 plotted runs requested the VM resources above. Live affinity records survived for 19, with the controller on one socket and the worker spanning two. Use `830d9302` only for offline analysis of the earlier series.
+The [development series](../rework_kickoff.md#r12-coverage) ran on node2, a 20-core Xeon Silver 4210R host with Ubuntu 22.04. It used the earlier crun builds for 17 timed starts and 26 stock memory runs with 110 seconds under load. All nine 100-Pod functional starts also passed. All 43 plotted runs requested the VM resources above. Live affinity records survived for 19, with the controller on one socket and the worker spanning two. Use `830d9302` for offline analysis of the earlier series. Its 400-Pod runc/Python observer recorded per-batch diagnostics that the current reader no longer expects.
 
 At `026986ed` the rebuilt engines passed separate ten-Pod startup and memory checks. Additional memory checks covered embedded WAMR and Wasmer at 100 Pods and embedded Wasmer at 400. Keep this subset, the earlier series and any new series separate. The private Metrics Server investigation has ended. Bring concrete failures of the standard methods to the maintainer before proposing further instrumentation.
 
