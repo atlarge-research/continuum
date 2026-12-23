@@ -228,9 +228,9 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                     environment['provider']['config']['tools'] = authority.tools(*tool_names)
                     source = root / 'configs/profiles/software' / (software_name+'.yaml')
                     software = yaml.safe_load(source.read_bytes())
-                    for module in software['software']['modules']:
-                        if module['type'] == 'kubernetes':
-                            module['config']['image_pins'] = pilot_pin_fixture()[0]
+                    if software_name != 'none':
+                        options = software['software']['modules'][0]['config']
+                        options['image_pins'] = pilot_pin_fixture()[0]
                     for name, data in (('environment', environment), ('software', software)):
                         path = private / f'{index}-{name}.yaml'
                         path.write_text(yaml.safe_dump(data))
@@ -280,13 +280,12 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                                 self.assertRaisesRegex(ValueError, 'accepted immutable A3 pair'):
                             test_utils.canonical_case_mapping(str(case), manifest)
                         publisher['config_digest'] = original
-                    else:
-                        if software_name != 'none':
-                            software['software']['modules'][0]['config'].pop('image_pins')
-                            (private / f'{index}-software.yaml').write_text(yaml.safe_dump(software))
-                            with mock.patch.object(yaml_io.Path, 'home', return_value=private), \
-                                    self.assertRaisesRegex(ValueError, 'stock and two Flannel pins'):
-                                test_utils.canonical_case_mapping(str(case), manifest)
+                    elif software_name != 'none':
+                        del options['image_pins'], options['flannel_manifest_sha256']
+                        (private / f'{index}-software.yaml').write_text(yaml.safe_dump(software))
+                        with mock.patch.object(yaml_io.Path, 'home', return_value=private), \
+                                self.assertRaisesRegex(ValueError, 'stock and two Flannel pins'):
+                            test_utils.canonical_case_mapping(str(case), manifest)
                     document['infrastructure']['clusters'][0]['resources']['vms']['spec']['cores'] += 1
                     copy.write_text(yaml.safe_dump(document))
                     with mock.patch.object(yaml_io.Path, 'home', return_value=private), \

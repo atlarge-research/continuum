@@ -10,7 +10,7 @@ from unittest import mock
 
 import yaml
 
-from input.configuration import experiment_lock_writer
+from input.configuration import experiment_lock_writer, resume_contract
 from resource_manager import plans
 
 
@@ -83,6 +83,30 @@ class ExperimentLockWriterTests(unittest.TestCase):
                 },
             },
         }
+
+    def test_contract_hash_changes_on_real_topology_drift(self):
+        """The legacy writer must include the VM count in its resume hash."""
+        config = self._minimal_config(Path("/tmp/workspace"))
+        config["planner_snapshot"] = plans.build_planner_snapshot(config)
+        original = resume_contract.build_persisted_resume_contract(config)["hash"]
+
+        config["normalized"]["infrastructure"]["clusters"][0]["resources"]["vms"]["count"] = 3
+        changed = resume_contract.build_persisted_resume_contract(config)["hash"]
+
+        self.assertNotEqual(original, changed)
+
+    def test_provider_base_path_and_delete_intent_are_excluded(self):
+        """The legacy hash excludes workspace and final teardown settings."""
+        config = self._minimal_config(Path("/tmp/workspace"))
+        config["planner_snapshot"] = plans.build_planner_snapshot(config)
+        original = resume_contract.build_persisted_resume_contract(config)["hash"]
+
+        provider_config = config["normalized"]["provider"]["config"]
+        provider_config["base_path"] = "/tmp/different"
+        provider_config["delete_on_exit"] = not provider_config["delete_on_exit"]
+        changed = resume_contract.build_persisted_resume_contract(config)["hash"]
+
+        self.assertEqual(original, changed)
 
     def test_returns_none_for_non_yaml_config(self):
         self.assertIsNone(experiment_lock_writer.write_experiment_lock({"config_format": "ini"}))

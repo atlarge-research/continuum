@@ -61,8 +61,8 @@ Start `environment.yaml` from the [Jammy profile](../../configs/profiles/environ
 
 | Placement | Prepare `software.yaml` | `benchmark.config.image_pins` |
 | --- | --- | --- |
-| Cloud | In [stock Kubernetes](../../configs/profiles/software/k8s-endpoint-runtime.yaml) copy only `image_pins` and `flannel_manifest_sha256` from the [KubeEdge profile](../../configs/profiles/software/kubeedge-endpoint-runtime.yaml) into `k8s-main.config`. Keep the Kubernetes 1.27 version and endpoint selection. | `publisher`, `subscriber` |
-| Edge | Use that KubeEdge profile unchanged, including the seven Kubernetes pins. It uses KubeEdge 1.22.0. | `publisher`, `subscriber` |
+| Cloud | Use [Kubernetes 1.27.0 with endpoints](../../configs/profiles/software/k8s-endpoint-runtime.yaml) unchanged. | `publisher`, `subscriber` |
+| Edge | Use [KubeEdge 1.22.0 with endpoints](../../configs/profiles/software/kubeedge-endpoint-runtime.yaml) unchanged. | `publisher`, `subscriber` |
 | Mist | In [endpoint runtime](../../configs/profiles/software/endpoint-runtime.yaml) replace the software module’s `assign_to.match` with `{tier: endpoint}`. Keep the benchmark assigned to `processing-endpoints`. | `publisher`, `subscriber` |
 | Local | Use the endpoint runtime profile unchanged. Keep the worker budget placeholders in the input. | `combined` |
 | Knative | Use [Kubernetes 1.35 with Knative](../../configs/profiles/software/k8s-knative135.yaml). The installer also fetches [pinned manifests](../../modules/software/knative/runtime_assets.py) over HTTPS. | `publisher` from the `http_publisher` build, `function` |

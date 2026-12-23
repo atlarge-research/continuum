@@ -58,13 +58,15 @@ class OwnedPlanTests(unittest.TestCase):
             [(item.owner.id, item.action.playbook, item.action.vm_ids)
              for item in software.actions],
             [
+                ("k8s-main", "playbooks/resource_manager/k8s_registry.yml", (1, 2)),
                 ("k8s-main", "playbooks/resource_manager/k8s_cluster.yml", (1, 2)),
                 ("endpoint-runtime", "playbooks/resource_manager/endpoint_install.yml", (3, 4)),
             ],
         )
         self.assertEqual(benchmark.actions[0].owner.id, "classify-images")
         self.assertEqual(benchmark.actions[0].action.vm_ids, (2, 3, 4))
-        self.assertTrue(all("images" not in phase for phase in plan_snapshot(plan)["phases"]))
+        self.assertEqual(["images" in phase for phase in plan_snapshot(plan)["phases"]],
+                         [False, True, False])
 
     def test_wasi_image_callback_preserves_mixed_platform_identity_and_assignment_scope(self):
         """A synthetic descriptor uses the existing API without an installed Wasm module."""
@@ -349,7 +351,7 @@ class OwnedPlanTests(unittest.TestCase):
         config = replace(self.experiment, software=(self.endpoint, alpha, self.k8s))
         actions = build_plan(config).phases[1].actions
         self.assertEqual([entry.owner.id for entry in actions],
-                         ["k8s-main", "alpha", "endpoint-runtime"])
+                         ["k8s-main", "k8s-main", "alpha", "endpoint-runtime"])
         reordered = replace(config, software=tuple(reversed(config.software)))
         self.assertEqual(plan_snapshot(build_plan(config)), plan_snapshot(build_plan(reordered)))
 
@@ -387,7 +389,7 @@ class OwnedPlanTests(unittest.TestCase):
                          capability_bindings=self.experiment.capability_bindings + (binding,))
         self.assertEqual(
             [entry.owner.id for entry in build_plan(config).phases[1].actions],
-            ["endpoint-runtime", "k8s-main"],
+            ["endpoint-runtime", "k8s-main", "k8s-main"],
         )
 
     def test_software_action_cannot_target_vm_outside_assignment(self):

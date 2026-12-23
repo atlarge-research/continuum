@@ -34,18 +34,13 @@ def _prepare(path, home):
 
 def _pinned_mqtt(experiment, home):
     """Supply private image roles and opt into fresh benchmark teardown."""
-    case, environment, software = (yaml_io.load_yaml_source(item.path)[0]
-                                   for item in experiment.sources)
-    kube, mqtt = pilot_pin_fixture()
-    selected = software['software']['modules'][0]
-    if selected['type'] == 'kubernetes':
-        selected['config']['image_pins'] = kube
+    case, _ = yaml_io.load_yaml_source(experiment.sources[0].path)
+    environment, _ = yaml_io.load_yaml_source(experiment.sources[1].path)
     environment['provider']['config']['delete_on_exit'] = True
-    case['benchmark']['config']['image_pins'] = mqtt
-    for role, doc in (('environment', environment), ('software', software)):
-        profile = home / f'{role}.yaml'
-        profile.write_text(yaml.safe_dump(doc))
-        case['use'][role] = str(profile)
+    profile = home / 'environment.yaml'
+    profile.write_text(yaml.safe_dump(environment))
+    case['use']['environment'] = str(profile)
+    case['benchmark']['config']['image_pins'] = pilot_pin_fixture()[1]
     private = home / 'experiment.yaml'
     private.write_text(yaml.safe_dump(case))
     return _prepare(private, home)
@@ -229,17 +224,48 @@ class ExampleConfigTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'combined image requires exactly one'):
                     _prepare(copy, home)
 
+    def _check_stock_pins(self, module):
+        stock, _ = yaml_io.load_yaml_source(
+            PROFILES / 'software/k8s-observability-endpoint-runtime.yaml')
+        reference = stock['software']['modules'][0]['config']
+        for key in ('image_pins', 'flannel_manifest_sha256'):
+            self.assertEqual(module.config[key], reference[key])
+
+    def test_stock_kubernetes_profiles(self):
+        cases = {'smoke/software_k8s_two_vm.yaml': 'k8s',
+                 'template.yaml': 'k8s-endpoint-runtime'}
+        for name, profile in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
+                prepared = _prepare(CASES / name, Path(directory))
+                experiment = prepared.experiment
+                self.assertEqual(experiment.sources[2].path, PROFILES / f'software/{profile}.yaml')
+                self.assertEqual(len(prepared.plan.phases[1].images), 9)
+                self._check_stock_pins(experiment.software[0])
+                load_software_runtimes(experiment, prepared.plan, repo_root=ROOT)
+
+    def test_unpinned_kubernetes_profile_refused_at_preflight(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            case, _ = yaml_io.load_yaml_source(CASES / 'template.yaml')
+            software, _ = yaml_io.load_yaml_source(PROFILES / 'software/k8s-endpoint-runtime.yaml')
+            options = software['software']['modules'][0]['config']
+            del options['image_pins'], options['flannel_manifest_sha256']
+            profile = home / 'software.yaml'
+            profile.write_text(yaml.safe_dump(software))
+            case['use']['software'] = str(profile)
+            private = home / 'experiment.yaml'
+            private.write_text(yaml.safe_dump(case))
+            prepared = _prepare(private, home)
+            with self.assertRaisesRegex(ValueError, 'stock and Flannel inputs'):
+                load_software_runtimes(prepared.experiment, prepared.plan, repo_root=ROOT)
+
     def _check_edge(self, prepared, managed, endpoints):
         experiment = prepared.experiment
         self.assertEqual(experiment.provider.config['guest_release'], '22.04')
         edge = experiment.software[0]
         self.assertEqual(edge.assigned_vm_ids, managed)
         self.assertEqual(edge.descriptor.name, 'kubeedge')
-        stock, _ = yaml_io.load_yaml_source(
-            PROFILES / 'software/k8s-observability-endpoint-runtime.yaml')
-        reference = stock['software']['modules'][0]['config']
-        for key in ('image_pins', 'flannel_manifest_sha256'):
-            self.assertEqual(edge.config[key], reference[key])
+        self._check_stock_pins(edge)
         self.assertEqual(len(prepared.plan.phases[1].images), 13)
         runtimes = load_software_runtimes(experiment, prepared.plan, repo_root=ROOT)
         self.assertCountEqual([runtime.module_type for runtime in runtimes.values()],
@@ -293,8 +319,6 @@ class ExampleConfigTests(unittest.TestCase):
                 self.assertEqual(experiment.infrastructure.network.wireless_preset, '4g')
                 if cloud:
                     self.assertEqual((env['ip']['middle'], env['ip']['middle_base']), (101, 91))
-                    with self.assertRaisesRegex(ValueError, 'stock and Flannel inputs'):
-                        load_software_runtimes(experiment, public.plan, repo_root=ROOT)
                 pinned = _pinned_mqtt(experiment, home)
                 self.assertTrue(pinned.experiment.provider.config['delete_on_exit'])
                 load_software_runtimes(pinned.experiment, pinned.plan, repo_root=ROOT)

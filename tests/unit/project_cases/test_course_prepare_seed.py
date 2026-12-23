@@ -17,7 +17,6 @@ import yaml
 from input.configuration.runtime_receipt import canonical_json
 from modules.infrastructure.qemu.placement import HostCapacity
 from projects.course import prepare_seed as seed
-from tests.unit.workload_fixtures import pilot_pin_fixture
 
 
 _ROOT = Path(__file__).resolve().parents[3]
@@ -332,7 +331,6 @@ class CoursePrepareSeedTests(unittest.TestCase):
                                      .read_bytes())
         environment['provider']['config']['base_path'] = str(self.workspace)
         software = yaml.safe_load((_ROOT/'configs/profiles/software/k8s.yaml').read_bytes())
-        software['software']['modules'][0]['config']['image_pins'] = pilot_pin_fixture()[0]
         experiment = {'schema_version': 1, 'kind': 'ContinuumExperiment',
                       'use': {'environment': str(self.root/'environment.yaml'),
                               'software': str(self.root/'software.yaml')},

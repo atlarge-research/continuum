@@ -36,7 +36,7 @@ From the repository root, prepare three files in `/absolute/private`, replacing 
 
 1. Copy the [two-VM case](../../configs/experiments/smoke/software_k8s_two_vm.yaml) to `experiment.yaml`. Set `cores: 4` and `memory_gb: 16` in the VM spec. Keep both targets. Set `use.environment` to `./environment.yaml` and `use.software` to `./software.yaml`.
 2. Copy the [Focal environment](../../configs/profiles/environment/local-qemu.yaml) to `environment.yaml`. Under `provider.config` keep `delete_on_exit: false`. Set [your host and network inputs](../guides/configuration_reference.md#configure-the-qemu-environment), including absolute paths to both guest Python files, `regctl` and `flannel_manifest`. Use an empty workspace under a writable parent on the same filesystem.
-3. Copy the [stock Kubernetes profile](../../configs/profiles/software/k8s.yaml) to `software.yaml`. Add only `image_pins` and `flannel_manifest_sha256` from the [KubeEdge profile](../../configs/profiles/software/kubeedge-endpoint-runtime.yaml) to the `config` of `k8s-main`. Keep Kubernetes 1.27.0.
+3. Copy the [stock Kubernetes 1.27.0 profile](../../configs/profiles/software/k8s.yaml) unchanged to `software.yaml`.
 
 The [optional importer](../../projects/course/prepare_seed.py) accepts the sealed schema 2 donor from `360b2dca` under seed policy 3. It requires the baked registry `127.0.0.1:5000` and timezone `/usr/share/zoneinfo/Etc/UTC`. Set `provider.config.registry_port` to `5000` only when free and serialize registry use across accounts. If the baked inputs differ, skip import and build cold on an available port. Use a fresh workspace if a previous attempt left files.
 
