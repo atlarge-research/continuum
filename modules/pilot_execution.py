@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
 from dataclasses import asdict, dataclass, field, replace
@@ -16,6 +17,7 @@ import shlex
 import stat
 import sys
 import tempfile
+from types import MappingProxyType
 from uuid import UUID, uuid4
 
 from infrastructure.ansible import AnsibleRunner, check_output, scoped_ssh_options
@@ -92,6 +94,7 @@ class PilotAdmission:
     flannel_manifest: Path | None
     guest_python_bundle: Path
     guest_python_manifest: Path
+    base_recipes: Mapping[str, BaseRecipe]
     physical_hosts: tuple[qemu_runtime.OwnerAdmission, ...] = ()
     local_host: qemu_runtime.OwnerAdmission | None = None
     python_launcher: Path | None = None
@@ -273,7 +276,7 @@ def prepare_invocation(experiment, *, output_dir=None, repo_root, prepared=None)
     account = pwd.getpwuid(os.geteuid())
     evidence = output_root(experiment, output_dir)
     paths = consumed_tools(experiment, prepared)
-    recipes = _base_recipes(experiment, prepared, None, repo_root=repo_root)
+    recipes = MappingProxyType(_base_recipes(experiment, prepared, repo_root=repo_root))
     rows = qemu_runtime.observe_owners(experiment)
     expected = ('local', *options['external_physical_machines'])
     if tuple(row.owner_id for row in rows) != expected:
@@ -289,7 +292,7 @@ def prepare_invocation(experiment, *, output_dir=None, repo_root, prepared=None)
         (), local.libvirt_uid, options.get('registry_port', _REGISTRY_PORT),
         _MAX_DECLARED_BLOB_BYTES,
         paths.get('regctl'), paths.get('flannel_manifest'), paths['guest_python_bundle'],
-        paths['guest_python_manifest'], tuple(remote), local,
+        paths['guest_python_manifest'], recipes, tuple(remote), local,
         Path(sys.executable).absolute(), executable_sha,
         registry_namespace=options.get('registry_namespace'),
     )
@@ -322,11 +325,15 @@ def validate_workspace(experiment, *, fresh=False):
     return base
 
 
-def _invocation(admission, *, retained=False):
+def _invocation(admission, experiment, *, retained=False):
     """Recheck prepared invocation inputs immediately before a phase route starts."""
     if not isinstance(admission, PilotAdmission):
         raise ValueError('Canonical execution requires prepared invocation inputs')
     _validate_host(admission)
+    options = experiment.provider.config
+    if (admission.registry_namespace != options.get('registry_namespace')
+        or admission.registry_port != options.get('registry_port', _REGISTRY_PORT)):
+        raise ValueError('Admitted registry differs from resolved configuration')
     base = admission.base_path
     if not retained:
         host_workspace.fresh_layout(base)
@@ -422,13 +429,11 @@ def _validate_stock_topology(experiment):
     return controllers, workers, endpoints
 
 
-def _base_recipes(experiment, prepared, admission, *, repo_root):
+def _base_recipes(experiment, prepared, *, repo_root):
     """Admit full software intent and collect module-owned recipes before host effects."""
     if prepared.experiment is not experiment:
         raise ValueError("base recipes require the exact prepared experiment")
     port = experiment.provider.config.get('registry_port', _REGISTRY_PORT)
-    if admission is not None and admission.registry_port != port:
-        raise ValueError('Admitted registry port differs from resolved configuration')
     runtimes = load_software_runtimes(experiment, prepared.plan, repo_root=repo_root)
     authority = f"127.0.0.1:{port}"
     selections = {module.id: module for module in experiment.software}
@@ -456,11 +461,7 @@ def _base_recipes(experiment, prepared, admission, *, repo_root):
 
 
 def _shared_registry(admission, prepared):
-    options = prepared.experiment.provider.config
-    namespace = options.get('registry_namespace')
-    if (admission.registry_namespace != namespace
-        or admission.registry_port != options.get('registry_port', _REGISTRY_PORT)):
-        raise ValueError('Admitted registry differs from resolved configuration')
+    namespace = admission.registry_namespace
     if namespace is None:
         return None
     software = tuple(image for phase in prepared.plan.phases if phase.phase == 'software'
@@ -1060,7 +1061,7 @@ def _run_fresh_phase_experiment(
     run_benchmark=None, finalize_result=None, benchmark_success_type=None,
 ):
     """Admit and execute the selected phases of a fresh QEMU deployment."""
-    admission = _invocation(admission)
+    admission = _invocation(admission, experiment)
     _validate_pilot(experiment, prepared, admission)
     bundle = python_bootstrap.prepare_bundle(
         admission.guest_python_bundle, admission.guest_python_manifest,
@@ -1071,7 +1072,7 @@ def _run_fresh_phase_experiment(
     if benchmark and (not isinstance(benchmark_success_type, type)
                       or benchmark_success_type.__module__ == "builtins"):
         raise ValueError("pilot requires a concrete benchmark success result type")
-    recipes = _base_recipes(experiment, prepared, admission, repo_root=repo_root)
+    recipes = admission.base_recipes
     qemu_runtime.validate_request(experiment, base_recipes=recipes, repo_root=repo_root)
     declarations = tuple(image for phase in prepared.plan.phases
                          if phase.phase in prepared.plan.targets for image in phase.images)
@@ -1294,14 +1295,14 @@ def _resume_software(
 def _run_retained_experiment(experiment, prepared, admission, *, repo_root, attest_sshd,
                              run_id=None, expected_state_sha256=None):
     """Consume the same resolved experiment and prepared lock used by admission routing."""
-    admission = _invocation(admission, retained=experiment.run.targets == ("software",))
+    admission = _invocation(admission, experiment, retained=experiment.run.targets == ("software",))
     producer, declarations = _retained_plan(experiment, prepared, admission)
     bundle = python_bootstrap.prepare_bundle(
         admission.guest_python_bundle, admission.guest_python_manifest,
     )
     scoped_ssh_options(admission.base_path / ".continuum/ssh/known_hosts")
     flannel = _software_flannel(experiment, admission)
-    recipes = _base_recipes(experiment, prepared, admission, repo_root=repo_root)
+    recipes = admission.base_recipes
     if producer:
         qemu_runtime.validate_request(experiment, base_recipes=recipes, repo_root=repo_root)
     progress = _Progress()
@@ -1610,7 +1611,7 @@ def _run_retained_benchmark(experiment, prepared, admission, *, repo_root, attes
         benchmark_success_type = BenchmarkExecution
     if not isinstance(benchmark_success_type, type) or benchmark_success_type.__module__ == "builtins":
         raise ValueError("pilot requires a concrete benchmark success result type")
-    admission = _invocation(admission, retained=True)
+    admission = _invocation(admission, experiment, retained=True)
     qemu_runtime._validate_local_scope(experiment)
     if (experiment.run.prepare_for_resume or experiment.run.required_prior_phase != "software"
         or Path(experiment.provider.config["base_path"]) != admission.base_path

@@ -73,8 +73,7 @@ def resolved(root):
 
 
 def launch_plan(lock):
-    recipes = pilot._base_recipes(lock.experiment, lock,
-                                  SimpleNamespace(registry_port=5000), repo_root=ROOT)
+    recipes = pilot._base_recipes(lock.experiment, lock, repo_root=ROOT)
     return qemu.plan(lock.experiment, (HostCapacity('local', tuple(range(20))),
         HostCapacity(WORKER, tuple(range(6)))), repo_root=ROOT,
         username='operator', base_recipes=recipes)
@@ -102,6 +101,7 @@ def produce_inert_software_leg(lock, plan, deployment):
     evidence.mkdir(mode=0o700)
     admission = SimpleNamespace(base_path=base, evidence_root=evidence, uid=os.geteuid(),
         registry_port=5000, registry_namespace=None, regctl=base/'regctl',
+        base_recipes=pilot._base_recipes(lock.experiment, lock, repo_root=ROOT),
         guest_python_bundle=base/'guest.tar.gz',
         guest_python_manifest=base/'guest.json', flannel_manifest=base/'flannel.yaml',
         max_declared_blob_bytes=8*1024**3, reserved_ips=tuple(sorted(plan.addresses)),

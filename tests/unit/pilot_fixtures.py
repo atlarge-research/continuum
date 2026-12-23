@@ -38,7 +38,7 @@ from modules.infrastructure.qemu.deployment_state import (
 )
 from modules.infrastructure.qemu.placement import HostCapacity
 from modules.infrastructure.qemu.runtime import Deployment
-from modules.pilot_execution import PilotAdmission, run_pilot
+from modules.pilot_execution import PilotAdmission, _base_recipes, run_pilot
 from modules.runtime_dispatch import load_benchmark_runtime
 from tests.unit.scoped_software_fixtures import (
     flannel_fixture as _flannel_fixture, kubernetes_pods, node, python_proof,
@@ -123,6 +123,7 @@ class PilotCase(unittest.TestCase):
             reserved_ips=tuple(sorted(self.reserved)), libvirt_uid=1001, registry_port=5000,
             max_declared_blob_bytes=1000, regctl=self.regctl, flannel_manifest=self.manifest,
             guest_python_bundle=self.python_bundle, guest_python_manifest=self.python_manifest,
+            base_recipes={},
         )
         # The managed sandbox maps root-owned ancestors to nobody.
         ancestor_check = patch("modules.pilot_execution._trusted_ancestors")
@@ -243,6 +244,11 @@ class PilotCase(unittest.TestCase):
             "playbooks/infrastructure/common_base_install.yml",
         ), dict(python_bootstrap.cache_identity())) for module in self.experiment.software}
 
+    def admitted(self, experiment, *, prepared, repo_root, **_options):
+        """Stand in for host observation while keeping the selected base recipes."""
+        recipes = pilot_execution._base_recipes(experiment, prepared, repo_root=repo_root)
+        return replace(self.admission, base_recipes=recipes)
+
     def invoke(self, *, fail=None, installed_runtime=False, source=None, cli=False,
                real_flannel=False):
         """Run the selected coordinator route with recorded host effects."""
@@ -250,7 +256,6 @@ class PilotCase(unittest.TestCase):
             self.experiment.run.targets) and not self.experiment.run.prepare_for_resume
         self.staged, self.forward_context = (), None
         actual_software = pilot_execution.execute_software
-        actual_recipes = pilot_execution._base_recipes
 
         @contextmanager
         def deploy(_launch, **kwargs):
@@ -395,7 +400,7 @@ class PilotCase(unittest.TestCase):
             prefix = "modules.pilot_execution."
             effects = {
                 "resolve_experiment": Mock(return_value=self.experiment),
-                "prepare_invocation": Mock(return_value=self.admission),
+                "prepare_invocation": self.admitted,
                 "qemu_runtime.prepare": Mock(return_value=self.launch),
                 "qemu_runtime.deploy": deploy,
                 "RegctlTransport": Mock(return_value=transport_scope()
@@ -410,7 +415,7 @@ class PilotCase(unittest.TestCase):
                 "_read_flannel": Mock(return_value=b"test fixture"),
                 "_base_installer": Mock(return_value=Mock()),
                 "_base_recipes": Mock(side_effect=ValueError("base preflight"))
-                if fail == "base preflight" else actual_recipes if phase_only
+                if fail == "base preflight" else _base_recipes if phase_only
                 else Mock(return_value=self.recipes()),
                 "AnsibleRunner": Mock(),
                 "write_state": save,
@@ -809,7 +814,7 @@ class PilotCase(unittest.TestCase):
                     'libvirt_uid': self.admission.libvirt_uid}))
             else:
                 stack.enter_context(patch.object(pilot_execution, 'prepare_invocation',
-                    side_effect=lambda *_args, **_kwargs: self.admission))
+                                                 self.admitted))
             for target, effect in {
                 "modules.runtime_dispatch.load_benchmark_runtime": load,
                 "modules.pilot_execution.RegctlTransport": lambda _path: resource("regctl", object()),
@@ -853,8 +858,8 @@ class PilotCase(unittest.TestCase):
                 producer_launch = qemu_runtime.plan(
                     producer_experiment, capacities, repo_root=Path(__file__).resolve().parents[2],
                     username=owner,
-                    base_recipes=pilot_execution._base_recipes(producer_experiment,
-                        prepare_lock(producer_experiment), self.admission,
+                    base_recipes=_base_recipes(
+                        producer_experiment, prepare_lock(producer_experiment),
                         repo_root=Path(__file__).resolve().parents[2]),
                 )
 

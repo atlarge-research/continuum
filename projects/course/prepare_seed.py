@@ -196,7 +196,7 @@ def _destination(config, output_dir, repo_root):
     launch = runtime.plan(
         experiment, pilot._admitted_capacities(experiment, admission), repo_root=repo_root,
         username=pwd.getpwuid(os.geteuid()).pw_name,
-        base_recipes=pilot._base_recipes(experiment, prepared, admission, repo_root=repo_root))
+        base_recipes=admission.base_recipes)
     if launch.workers or not launch.owner.is_local or len(launch.owner.base_names) != 1:
         raise ValueError('Course import requires exactly one local owner and one cache slot')
     launch = replace(launch, local_admission=admission.local_host)
@@ -242,7 +242,7 @@ def import_seed(config, *, receipt, receipt_sha256, os_image, base_image, ready_
     compatible_metadata(original, expected)
     base = admission.base_path
     with runtime._owner_guards(launch) as check:
-        pilot._invocation(admission)
+        pilot._invocation(admission, prepared.experiment)
         if any(base.iterdir()):
             raise ValueError('Course destination workspace must be empty')
         directory = admission.evidence_root / uuid.uuid4().hex

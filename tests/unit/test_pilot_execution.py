@@ -34,6 +34,7 @@ from modules.infrastructure.qemu.placement import HostCapacity
 from modules.pilot_execution import (
     _base_installer,
     _base_recipes,
+    _invocation,
     _trusted_ancestors,
     run_pilot,
 )
@@ -989,7 +990,7 @@ class PilotExecutionTests(PilotCase):
             prefix = "modules.pilot_execution."
             for name, effect in {
                 "resolve_experiment": Mock(return_value=experiment),
-                "prepare_invocation": Mock(return_value=self.admission),
+                "prepare_invocation": self.admitted,
                 "qemu_runtime.prepare": Mock(return_value=self.launch),
                 "qemu_runtime.deploy": deploy,
                 "qemu_runtime.admit_retained": retained,
@@ -1093,8 +1094,7 @@ class PilotExecutionTests(PilotCase):
                              return_value={owner: module}),
                 self.assertRaisesRegex(ValueError, "reserved guest Python"),
             ):
-                _base_recipes(self.experiment, prepared, self.admission,
-                              repo_root=self.root)
+                _base_recipes(self.experiment, prepared, repo_root=self.root)
 
     def test_retained_partial_verification_retains_success_without_starting_attempt(self):
         verify = self.verify_python.side_effect
@@ -1561,6 +1561,7 @@ class PilotExecutionTests(PilotCase):
     def test_success_finalizes_only_after_forward_registry_and_guest_cleanup(self):
         result = self.invoke()
         self.runtime_load.assert_called_once()
+        self.effects['_base_recipes'].assert_called_once()
         self.assertEqual(
             self.events,
             ["preflight", "budget", "registry preflight", "guard", "deploy",
@@ -1750,18 +1751,12 @@ class PilotExecutionTests(PilotCase):
                     admission = pilot_execution.prepare_invocation(
                         experiment, repo_root=Path(__file__).resolve().parents[2])
                 self.assertEqual(admission.registry_port, expected)
-                before = plan.call_args.kwargs['base_recipes']
-                after = _base_recipes(experiment, prepare_lock(experiment), admission,
-                                      repo_root=Path(__file__).resolve().parents[2])
-                self.assertEqual(before, after)
-                self.assertEqual(before['k8s-main'].variables['registry_ip'],
+                recipes = admission.base_recipes
+                self.assertIs(plan.call_args.kwargs['base_recipes'], recipes)
+                with self.assertRaises(TypeError):
+                    recipes['k8s-main'] = recipes['endpoint-runtime']
+                self.assertEqual(recipes['k8s-main'].variables['registry_ip'],
                                  f'127.0.0.1:{expected}')
-
-    def test_base_recipe_rejects_registry_port_different_from_resolved_configuration(self):
-        admission = replace(self.admission, registry_port=51193)
-        with self.assertRaisesRegex(ValueError, 'registry port.*configuration'):
-            _base_recipes(self.experiment, prepare_lock(self.experiment), admission,
-                          repo_root=Path(__file__).resolve().parents[2])
 
     def test_shared_registry_uses_original_software_images_without_a_daemon_lifecycle(self):
         namespace = 'continuum/course'
@@ -1788,7 +1783,7 @@ class PilotExecutionTests(PilotCase):
         owned_preflight.assert_not_called()
         owned.assert_not_called()
         with self.assertRaisesRegex(ValueError, 'registry differs'):
-            pilot_execution._shared_registry(replace(admission, registry_namespace=None), prepared)
+            _invocation(replace(admission, registry_namespace=None), experiment)
 
     def test_cold_budget_counts_unique_aliases_but_not_unique_source_images(self):
         declaration = prepare_lock(self.experiment).plan.phases[1].images[0]
@@ -1839,7 +1834,7 @@ class PilotExecutionTests(PilotCase):
             as load,
             self.assertRaisesRegex(ValueError, "typed QEMU base recipe"),
         ):
-            _base_recipes(self.experiment, prepared, admission, repo_root=self.root)
+            _base_recipes(self.experiment, prepared, repo_root=self.root)
         load.assert_called_once_with(self.experiment, prepared.plan, repo_root=self.root)
         runtime.base_recipe.assert_called_once_with(
             selection, f"127.0.0.1:{admission.registry_port}",
@@ -1862,9 +1857,7 @@ class PilotExecutionTests(PilotCase):
             pilot_execution, "load_software_runtimes",
             wraps=pilot_execution.load_software_runtimes,
         ) as load:
-            recipes = _base_recipes(
-                self.experiment, prepared, self.admission, repo_root=root,
-            )
+            recipes = _base_recipes(self.experiment, prepared, repo_root=root)
         load.assert_called_once_with(self.experiment, prepared.plan, repo_root=root)
         key = "continuum_k8s_package_version"
         self.assertEqual(recipes["k8s-main"].variables[key], "1.27.0-2.1")

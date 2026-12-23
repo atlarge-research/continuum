@@ -162,6 +162,19 @@ class CanonicalInvocationTests(unittest.TestCase):
             self.assertEqual(plan.call_args.kwargs["owner_admissions"], (worker, peer))
             probe.assert_called_once()
 
+    def test_invalid_software_is_rejected_before_observing_owners(self):
+        """Check recipe admission before inspecting even the first physical host."""
+        fixture = pilot_case(self)
+        fixture.fresh_case(software=True)
+        with (
+            patch.object(pilot_execution, "load_software_runtimes",
+                         side_effect=ValueError("invalid software")),
+            patch.object(runtime, "observe_owners") as observe,
+            self.assertRaisesRegex(ValueError, "invalid software"),
+        ):
+            pilot_execution.prepare_invocation(fixture.experiment, repo_root=ROOT)
+        observe.assert_not_called()
+
     def test_invocation_rechecks_machine_python_and_private_output_before_effects(self):
         """Detect drift between preparation and entry to an execution route."""
         fixture = pilot_case(self)
@@ -181,17 +194,18 @@ class CanonicalInvocationTests(unittest.TestCase):
             (replace(admission, uid=0), "numeric UID"),
             (replace(admission, python_launcher=fixture.root / "other"), "invocation path"),
             (replace(admission, python_sha256="0" * 64), "executable bytes"),
+            (replace(admission, registry_port=51193), "registry differs"),
         ):
             with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
-                _invocation(changed)
+                _invocation(changed, fixture.experiment)
 
         fixture.evidence.chmod(0o755)
         with self.assertRaisesRegex(ValueError, "owner-private"):
-            _invocation(admission)
+            _invocation(admission, fixture.experiment)
         fixture.evidence.rmdir()
         fixture.evidence.symlink_to(fixture.root, target_is_directory=True)
         with self.assertRaisesRegex(ValueError, "separate canonical"):
-            _invocation(admission)
+            _invocation(admission, fixture.experiment)
         for overlap in (fixture.base, fixture.base / "nested", fixture.root):
             with self.subTest(overlap=overlap), self.assertRaisesRegex(ValueError, "separate"):
                 pilot_execution.output_root(fixture.experiment, overlap)

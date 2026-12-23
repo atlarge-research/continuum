@@ -2083,7 +2083,7 @@ def _fixture_seed_files(launch, names):
 @contextmanager
 def _installed_base_fixture():
     """Install a descriptor/runtime and literal source closure outside the core catalog."""
-    from modules import pilot_execution
+    from modules.pilot_execution import _base_recipes
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         package = root / "modules/software/edge_stack"
@@ -2160,9 +2160,7 @@ def _installed_base_fixture():
                           for index in range(3)),
         )
         prepared = prepare_lock(experiment)
-        recipes = pilot_execution._base_recipes(
-            experiment, prepared, Mock(registry_port=5000), repo_root=root,
-        )
+        recipes = _base_recipes(experiment, prepared, repo_root=root)
         yield root, experiment, prepared, recipes
 
 

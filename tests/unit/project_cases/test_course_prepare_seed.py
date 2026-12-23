@@ -135,7 +135,7 @@ class CoursePrepareSeedTests(unittest.TestCase):
             guest = SimpleNamespace(placement=SimpleNamespace(resource=resource))
             launch = SimpleNamespace(owner=SimpleNamespace(), config={}, guests=(guest,))
             stack.enter_context(patch.object(seed, '_destination', return_value=(
-                SimpleNamespace(serialized=b'normal lock'), admission, launch,
+                SimpleNamespace(serialized=b'normal lock', experiment=None), admission, launch,
                 'base', self.expected)))
             stack.enter_context(patch.object(seed.runtime, '_owner_guards', _guard))
             stack.enter_context(patch.object(seed.pilot, '_invocation'))
@@ -345,8 +345,11 @@ class CoursePrepareSeedTests(unittest.TestCase):
         for name, value in (('environment', environment), ('software', software),
                             ('experiment', experiment)):
             (self.root/(name+'.yaml')).write_text(yaml.safe_dump(value))
-        admission = SimpleNamespace(registry_port=5000, local_host=None, physical_hosts=())
-        with patch.object(seed.pilot, 'prepare_invocation', return_value=admission), \
+        def admit(experiment, *, prepared, repo_root, **_options):
+            recipes = seed.pilot._base_recipes(experiment, prepared, repo_root=repo_root)
+            return SimpleNamespace(base_recipes=recipes, local_host=None, physical_hosts=())
+
+        with patch.object(seed.pilot, 'prepare_invocation', side_effect=admit), \
                 patch.object(seed.pilot, '_admitted_capacities',
                              return_value=(HostCapacity('local', tuple(range(8))),)):
             prepared, _admission, launch, name, marker = seed._destination(

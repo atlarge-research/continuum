@@ -1066,7 +1066,7 @@ class WasmRuntimeTests(unittest.TestCase):
             addon = locked.experiment.software[-1]
             (root/'crun').write_bytes(b'y'*descriptor.CRUN_BYTES)
             with self.assertRaisesRegex(ValueError, 'bytes differ'):
-                _base_recipes(locked.experiment, locked, None, repo_root=ROOT)
+                _base_recipes(locked.experiment, locked, repo_root=ROOT)
             with self.assertRaisesRegex(ValueError, 'bytes differ'):
                 runtime.prepare(SimpleNamespace(selection=addon))
             for size in (descriptor.CRUN_BYTES-1, descriptor.CRUN_BYTES+1, 3499664):
