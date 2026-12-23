@@ -47,7 +47,7 @@ def prepare_canonical_case(prepared, run_id, *, output_dir=None, base_path=None,
                                     repo_root=_ROOT)
     if os.path.lexists(admission.evidence_root/run_id):
         raise ValueError('canonical runner invocation evidence already exists')
-    context = {'prepared': prepared, 'invocation': admission, 'run_id': run_id,
+    context = {'prepared': prepared, 'evidence_root': admission.evidence_root, 'run_id': run_id,
                'lock_sha256': 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest()}
     if experiment.run.required_prior_phase is not None:
         # The runtime compares these same bytes again inside its retained guest guard.
@@ -98,7 +98,7 @@ def read_canonical_outcome(stdout, stderr, exit_code, context):
     if (prepared.experiment.run.prepare_for_resume
         or prepared.experiment.run.targets == ('software',)):
         basename = 'retained_leg.json'
-    expected = context['invocation'].evidence_root/context['run_id']/basename
+    expected = context['evidence_root']/context['run_id']/basename
     binding = {'execution_contract': 'canonical-v3', 'run_id': context['run_id'],
                'lock_sha256': context['lock_sha256'], 'receipt_path': str(expected)}
     try:

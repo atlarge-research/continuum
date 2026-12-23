@@ -399,8 +399,7 @@ def _run_single_test(
         canonical['success_detection'] = criteria
         result.update(execution_contract='canonical-v3', run_id=canonical['run_id'],
                       lock_sha256=canonical['lock_sha256'],
-                      invocation_directory=str(canonical['invocation'].evidence_root
-                                               / canonical['run_id']))
+                      invocation_directory=str(canonical['evidence_root'] / canonical['run_id']))
         result["parameter_overrides"] = {
             "base_path": base_path_override,
             "middleIP": middle_ip_override,
@@ -418,7 +417,7 @@ def _run_single_test(
     try:
         cmd = [
             sys.executable, str(PROJECT_ROOT / "continuum.py"), mapping['experiment'],
-            "--output-dir", str(canonical["invocation"].evidence_root),
+            "--output-dir", str(canonical["evidence_root"]),
         ]
         child_environment = {
             **os.environ,

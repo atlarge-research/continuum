@@ -160,7 +160,7 @@ def _process_context(*_args, **_kwargs):
     """Process-lifecycle tests isolate parsing and result semantics at their boundary."""
     return {'prepared': SimpleNamespace(plan=SimpleNamespace(targets=('software',)),
                 experiment=SimpleNamespace(run=SimpleNamespace(required_prior_phase=None))),
-            'invocation': SimpleNamespace(evidence_root=Path('/tmp/process-test-results')),
+            'evidence_root': Path('/tmp/process-test-results'),
             'run_id': 'a0000000000040008000000000000001', 'lock_sha256': 'sha256:'+'a'*64}
 
 
@@ -838,6 +838,10 @@ class RunSingleTestTests(unittest.TestCase):
                 run_tests_module.main()
             self.assertEqual(stopped.exception.code, 0)
             self.assertEqual(children, list(fixtures))
+            for fixture in fixtures.values():
+                self.assertCountEqual(
+                    fixture.python_events, [guest.name for guest in fixture.deployment.bindings],
+                )
             report, = (root / 'reports').glob('test_results_*.json')
             results = json.loads(report.read_bytes())
             self.assertEqual((results['total_tests'], results['passed']), (3, 3))

@@ -179,6 +179,7 @@ class PilotExecutionTests(PilotCase):
                 if producer == "retained":
                     phases.insert(0, "infrastructure")
                 self.assertEqual(list(case.cli_paths), phases)
+                self.assertEqual(case.prepare_python.call_count, len(phases))
                 receipt = load_result_bundle(case.cli_paths["benchmark"])
                 self.assertTrue(receipt["acceptance"]["passed"])
                 events, root, _, _ = case.continuation
@@ -1030,10 +1031,15 @@ class PilotExecutionTests(PilotCase):
                          len(self.deployment.bindings))
 
     def test_python_bundle_rejection_precedes_transport_and_evidence(self):
+        source = self.fresh_case()
         self.prepare_python.side_effect = ValueError("unadmitted Python bundle")
-        with self.assertRaisesRegex(ValueError, "unadmitted Python bundle"):
-            self.invoke()
-        self.assertEqual(self.events, [])
+        with (
+            patch.object(qemu_runtime, "observe_owners") as observe,
+            self.assertRaisesRegex(ValueError, "unadmitted Python bundle"),
+        ):
+            run_pilot(source, repo_root=Path(__file__).resolve().parents[2], attest_sshd=Mock())
+        observe.assert_not_called()
+        self.assertEqual(list(self.base.iterdir()), [])
         self.assertEqual(list(self.evidence.iterdir()), [])
 
     def test_retained_python_verification_failure_creates_no_attempt_or_state_change(self):
@@ -1739,9 +1745,7 @@ class PilotExecutionTests(PilotCase):
                 with (
                     patch.object(pilot_execution, 'validate_workspace', return_value=self.base),
                     patch.object(pilot_execution, 'output_root', return_value=self.evidence),
-                    patch.object(pilot_execution, 'consumed_tools', return_value={
-                        'guest_python_bundle': self.python_bundle,
-                        'guest_python_manifest': self.python_manifest}),
+                    patch.object(pilot_execution, '_prepare_tools', return_value=({}, self.bundle)),
                     patch.object(pilot_execution, '_validate_host'),
                     patch.object(pilot_execution, '_admitted_capacities', return_value=()),
                     patch.object(qemu_runtime, 'observe_owners', return_value=(local,)),

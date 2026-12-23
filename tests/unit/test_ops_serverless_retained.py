@@ -102,8 +102,7 @@ def produce_inert_software_leg(lock, plan, deployment):
     admission = SimpleNamespace(base_path=base, evidence_root=evidence, uid=os.geteuid(),
         registry_port=5000, registry_namespace=None, regctl=base/'regctl',
         base_recipes=pilot._base_recipes(lock.experiment, lock, repo_root=ROOT),
-        guest_python_bundle=base/'guest.tar.gz',
-        guest_python_manifest=base/'guest.json', flannel_manifest=base/'flannel.yaml',
+        python_bundle=object(), flannel_manifest=base/'flannel.yaml',
         max_declared_blob_bytes=8*1024**3, reserved_ips=tuple(sorted(plan.addresses)),
         bridge='fixture', gateway='192.0.2.1', libvirt_uid=64055, local_host=None,
         physical_hosts=(qemu.OwnerAdmission(WORKER, 1004, 'a'*32, base, 64055),))
@@ -130,8 +129,6 @@ def produce_inert_software_leg(lock, plan, deployment):
     with ExitStack() as stack:
         for name, replacement in replacements.items():
             stack.enter_context(patch.object(pilot, name, replacement))
-        stack.enter_context(patch.object(pilot.python_bootstrap, 'prepare_bundle',
-                                        return_value=object()))
         stack.enter_context(patch.object(pilot.qemu_runtime, 'prepare', return_value=plan))
         stack.enter_context(patch.object(pilot.qemu_runtime, 'deploy', side_effect=deployed))
         result = pilot._run_fresh_phase_experiment(lock.experiment, lock, admission,

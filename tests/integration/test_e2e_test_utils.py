@@ -401,7 +401,7 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
             return raw
 
         context = {'prepared': prepared, 'run_id': path.parent.name,
-                   'invocation': SimpleNamespace(evidence_root=path.parent.parent),
+                   'evidence_root': path.parent.parent,
                    'lock_sha256': 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest()}
         with mock.patch('modules.infrastructure.qemu.phase_attempt._private_bytes',
                         replace_after_read):
@@ -444,7 +444,7 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
         source = fixture.fresh_case(software=False, delete=True)
         prepared = prepare_lock(resolve_experiment(source))
         completed = fixture.invoke(installed_runtime=True, source=source)
-        context = {'prepared': prepared, 'invocation': SimpleNamespace(evidence_root=fixture.evidence),
+        context = {'prepared': prepared, 'evidence_root': fixture.evidence,
                    'run_id': completed.directory.name,
                    'lock_sha256': 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest()}
         return completed.directory / 'phase_leg.json', context
@@ -457,7 +457,7 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
         self.assertEqual(binding['receipt_sha256'],
                          'sha256:'+hashlib.sha256(path.read_bytes()).hexdigest())
         nonce = 'a0000000000040008000000000000001'
-        copied = context["invocation"].evidence_root / nonce
+        copied = context["evidence_root"] / nonce
         shutil.copytree(path.parent, copied)
         for output, changed in ((str(path)+'\n', {**context, 'run_id': nonce}),
                                 (str(copied/'phase_leg.json')+'\n', {**context, 'run_id': nonce}),
@@ -536,7 +536,7 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
             result['deployment_teardown'] = {'requested': False, 'status': 'not_requested',
                                                'detail': None}
             paths = {'experiment.lock': 'experiment_lock.json', 'native.log': 'native.log'}
-            context = {'prepared': prepared, 'invocation': SimpleNamespace(evidence_root=root),
+            context = {'prepared': prepared, 'evidence_root': root,
                        'run_id': nonce, 'lock_sha256': result['lock_sha256']}
             path = write_result_bundle(directory, result=result,
                                        expected_artifact_roles=tuple(paths), artifact_paths=paths)

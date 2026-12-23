@@ -101,7 +101,7 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
         context = {
             "prepared": prepared,
             "run_id": completed.directory.name,
-            "invocation": SimpleNamespace(evidence_root=fixture.evidence),
+            "evidence_root": fixture.evidence,
             "lock_sha256": "sha256:" + hashlib.sha256(prepared.serialized).hexdigest(),
         }
         stdout = str(completed.directory / "phase_leg.json") + "\n"
@@ -948,7 +948,7 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                 if substitute:
                     self.assertTrue(load_result_bundle(directory)["acceptance"]["passed"])
                     context = {
-                        "prepared": prepared, "invocation": SimpleNamespace(evidence_root=root),
+                        "prepared": prepared, "evidence_root": root,
                         "run_id": directory.name, "lock_sha256": result["lock_sha256"],
                     }
                     success, reason, _ = e2e_utils.detect_canonical_success(

@@ -116,14 +116,14 @@ class PilotCase(unittest.TestCase):
         self.python_manifest = self.root / "guest-python.json"
         self.python_bundle.write_bytes(b"fixture bundle")
         self.python_manifest.write_bytes(b"fixture manifest")
+        self.bundle = object()
         self.admission = PilotAdmission(
             uid=os.geteuid(), machine_id=Path("/etc/machine-id").read_text(encoding="utf-8").strip(),
             python=Path(sys.executable).resolve(), base_path=self.base,
             evidence_root=self.evidence, bridge="virbr0", gateway="192.168.100.1",
             reserved_ips=tuple(sorted(self.reserved)), libvirt_uid=1001, registry_port=5000,
             max_declared_blob_bytes=1000, regctl=self.regctl, flannel_manifest=self.manifest,
-            guest_python_bundle=self.python_bundle, guest_python_manifest=self.python_manifest,
-            base_recipes={},
+            python_bundle=self.bundle, base_recipes={},
         )
         # The managed sandbox maps root-owned ancestors to nobody.
         ancestor_check = patch("modules.pilot_execution._trusted_ancestors")
@@ -131,7 +131,6 @@ class PilotCase(unittest.TestCase):
         self.addCleanup(ancestor_check.stop)
         self.events = []
         self.registry = OwnedRegistry("127.0.0.1:5000", "127.0.0.1:5000", "a" * 64, True, "b" * 32)
-        self.bundle = object()
         self.prepare_python = self.enterContext(patch.object(
             python_bootstrap, "prepare_bundle", return_value=self.bundle,
         ))
@@ -153,7 +152,12 @@ class PilotCase(unittest.TestCase):
 
     def tools(self, *names):
         """Return the requested file locations for a composed environment."""
-        return {name: str(getattr(self.admission, name)) for name in names}
+        paths = {
+            'guest_python_bundle': self.python_bundle,
+            'guest_python_manifest': self.python_manifest,
+            'regctl': self.regctl, 'flannel_manifest': self.manifest,
+        }
+        return {name: str(paths[name]) for name in names}
 
     def fresh_case(self, *, software=False, delete=True, network=False, replay=False):
         """Resolve actual positional YAML without a benchmark or legacy configuration."""
@@ -401,6 +405,7 @@ class PilotCase(unittest.TestCase):
             effects = {
                 "resolve_experiment": Mock(return_value=self.experiment),
                 "prepare_invocation": self.admitted,
+                "python_bootstrap.bootstrap_guest": self.bootstrap_python,
                 "qemu_runtime.prepare": Mock(return_value=self.launch),
                 "qemu_runtime.deploy": deploy,
                 "RegctlTransport": Mock(return_value=transport_scope()

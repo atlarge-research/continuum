@@ -140,7 +140,7 @@ def _read_canonical_result(root, result):
     context = {
         "prepared": prepared,
         "run_id": result["run_id"],
-        "invocation": SimpleNamespace(evidence_root=directory.parent),
+        "evidence_root": directory.parent,
         "lock_sha256": result["lock_sha256"],
         "success_detection": {**criteria, "canonical_network_validation": True},
     }

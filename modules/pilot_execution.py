@@ -92,8 +92,7 @@ class PilotAdmission:
     max_declared_blob_bytes: int
     regctl: Path | None
     flannel_manifest: Path | None
-    guest_python_bundle: Path
-    guest_python_manifest: Path
+    python_bundle: python_bootstrap.PreparedPythonBundle = field(repr=False)
     base_recipes: Mapping[str, BaseRecipe]
     physical_hosts: tuple[qemu_runtime.OwnerAdmission, ...] = ()
     local_host: qemu_runtime.OwnerAdmission | None = None
@@ -240,7 +239,13 @@ def _validate_output(base, path):
 
 
 def consumed_tools(experiment, prepared=None):
-    """Verify exactly the locally supplied inputs consumed by selected phases."""
+    """Return the verified tool paths for the selected phases."""
+    paths, _ = _prepare_tools(experiment, prepared)
+    return paths
+
+
+def _prepare_tools(experiment, prepared):
+    """Keep the verified Python inputs for this invocation only."""
     prepared = prepared or prepare_lock(experiment)
     tools = experiment.provider.config.get('tools', {})
     names = {'guest_python_bundle', 'guest_python_manifest'}
@@ -257,13 +262,15 @@ def consumed_tools(experiment, prepared=None):
         paths[name] = _canonical_path(tools[name], name)
         if not paths[name].is_file():
             raise ValueError(f'provider.config.tools.{name} must name a regular file')
-    python_bootstrap.prepare_bundle(paths['guest_python_bundle'], paths['guest_python_manifest'])
+    bundle = python_bootstrap.prepare_bundle(
+        paths['guest_python_bundle'], paths['guest_python_manifest'],
+    )
     if 'regctl' in paths:
         with RegctlTransport(paths['regctl']):
             pass
     if 'flannel_manifest' in paths:
         _read_flannel(paths['flannel_manifest'])
-    return paths
+    return paths, bundle
 
 
 def prepare_invocation(experiment, *, output_dir=None, repo_root, prepared=None):
@@ -275,7 +282,7 @@ def prepare_invocation(experiment, *, output_dir=None, repo_root, prepared=None)
     base = validate_workspace(experiment, fresh=experiment.run.required_prior_phase is None)
     account = pwd.getpwuid(os.geteuid())
     evidence = output_root(experiment, output_dir)
-    paths = consumed_tools(experiment, prepared)
+    paths, bundle = _prepare_tools(experiment, prepared)
     recipes = MappingProxyType(_base_recipes(experiment, prepared, repo_root=repo_root))
     rows = qemu_runtime.observe_owners(experiment)
     expected = ('local', *options['external_physical_machines'])
@@ -291,8 +298,7 @@ def prepare_invocation(experiment, *, output_dir=None, repo_root, prepared=None)
                                                     str(options['ip']['middle'])+'.1'),
         (), local.libvirt_uid, options.get('registry_port', _REGISTRY_PORT),
         _MAX_DECLARED_BLOB_BYTES,
-        paths.get('regctl'), paths.get('flannel_manifest'), paths['guest_python_bundle'],
-        paths['guest_python_manifest'], recipes, tuple(remote), local,
+        paths.get('regctl'), paths.get('flannel_manifest'), bundle, recipes, tuple(remote), local,
         Path(sys.executable).absolute(), executable_sha,
         registry_namespace=options.get('registry_namespace'),
     )
@@ -1063,9 +1069,7 @@ def _run_fresh_phase_experiment(
     """Admit and execute the selected phases of a fresh QEMU deployment."""
     admission = _invocation(admission, experiment)
     _validate_pilot(experiment, prepared, admission)
-    bundle = python_bootstrap.prepare_bundle(
-        admission.guest_python_bundle, admission.guest_python_manifest,
-    )
+    bundle = admission.python_bundle
     scoped_ssh_options(admission.base_path / ".continuum/ssh/known_hosts")
     flannel = _software_flannel(experiment, admission)
     benchmark = experiment.run.targets == _PHASES
@@ -1297,9 +1301,7 @@ def _run_retained_experiment(experiment, prepared, admission, *, repo_root, atte
     """Consume the same resolved experiment and prepared lock used by admission routing."""
     admission = _invocation(admission, experiment, retained=experiment.run.targets == ("software",))
     producer, declarations = _retained_plan(experiment, prepared, admission)
-    bundle = python_bootstrap.prepare_bundle(
-        admission.guest_python_bundle, admission.guest_python_manifest,
-    )
+    bundle = admission.python_bundle
     scoped_ssh_options(admission.base_path / ".continuum/ssh/known_hosts")
     flannel = _software_flannel(experiment, admission)
     recipes = admission.base_recipes
@@ -1617,7 +1619,6 @@ def _run_retained_benchmark(experiment, prepared, admission, *, repo_root, attes
         or Path(experiment.provider.config["base_path"]) != admission.base_path
         or prepared.experiment is not experiment or prepared.plan.targets != ("benchmark",)):
         raise ValueError("benchmark continuation requires exact retained software")
-    bundle = python_bootstrap.prepare_bundle(admission.guest_python_bundle, admission.guest_python_manifest)
     flannel = _software_flannel(experiment, admission)
     progress, run_id, directory = _Progress(), run_id or uuid4(), None
     delete = experiment.provider.config["delete_on_exit"]
@@ -1688,7 +1689,9 @@ def _run_retained_benchmark(experiment, prepared, admission, *, repo_root, attes
                                               directory / "retained_network_validation.json")
                         network_capture = _private_bytes(
                             directory / "retained_network_validation.json")
-                    _workload_python(bundle, deployment, directory, progress, verify_only=True)
+                    _workload_python(
+                        admission.python_bundle, deployment, directory, progress, verify_only=True,
+                    )
                     config = {"base": str(repo_root), "username": deployment.owners[0].login,
                               "infrastructure": {"base_path": str(admission.base_path)},
                               "ssh_pinned_host_keys": True,
