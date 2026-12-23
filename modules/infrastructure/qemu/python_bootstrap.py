@@ -8,7 +8,7 @@ mutating attempt require explicit recovery authority.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 from ipaddress import IPv4Address
 import json
@@ -71,14 +71,25 @@ class PythonTarget:
             raise ValueError("Python target requires a canonical assigned IPv4 address")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PreparedPythonBundle:
     """Content-verified immutable source bytes, independent of their original files."""
 
-    archive_bytes: bytes
-    manifest_bytes: bytes
+    archive_bytes: bytes = field(repr=False)
+    manifest_bytes: bytes = field(repr=False)
     artifact_sha256: str
     manifest_sha256: str
+    file_digests: MappingProxyType[str, str] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self):
+        _require_bundle(self)
+        for data, pin in ((self.archive_bytes, self.artifact_sha256),
+                          (self.manifest_bytes, self.manifest_sha256)):
+            # Keep the verified content immutable, including how the manifest is decoded.
+            # pylint: disable-next=unidiomatic-typecheck
+            if type(data) is not bytes or hashlib.sha256(data).hexdigest() != pin:
+                raise ValueError("admitted Python bundle or member manifest digest mismatch")
+        object.__setattr__(self, "file_digests", _manifest(self.manifest_bytes))
 
 
 @dataclass(frozen=True)
@@ -231,7 +242,8 @@ def _manifest(raw):
                 raise ValueError("bundle symlink cycle")
             visited.add(path)
             path = links[path]
-    return members
+    return MappingProxyType({path: row["sha256"] for path, row in members.items()
+                             if row["kind"] == "file"})
 
 
 def _read_source(path, limit):
@@ -250,13 +262,6 @@ def prepare_bundle(archive_path: Path, manifest_path: Path) -> PreparedPythonBun
     """Verify the one admitted locally supplied bundle before any guest effects."""
     archive = _read_source(archive_path, _ARCHIVE_LIMIT)
     manifest = _read_source(manifest_path, _MANIFEST_LIMIT)
-    if (
-        hashlib.sha256(archive).hexdigest() != _ARTIFACT_SHA256
-        or hashlib.sha256(manifest).hexdigest() != _MANIFEST_SHA256
-    ):
-        raise ValueError("Python bundle or member manifest digest mismatch")
-    # Both files have fixed pins. Check paths and bounds here, members at guest extraction.
-    _manifest(manifest)
     return PreparedPythonBundle(archive, manifest, _ARTIFACT_SHA256, _MANIFEST_SHA256)
 
 
@@ -590,12 +595,12 @@ if __name__ == "__main__":
 
 
 def _require_bundle(bundle):
+    # Subclasses can override bundle construction or pin comparison.
+    # pylint: disable=unidiomatic-typecheck
     if (
-        not isinstance(bundle, PreparedPythonBundle)
-        or bundle.artifact_sha256 != _ARTIFACT_SHA256
-        or bundle.manifest_sha256 != _MANIFEST_SHA256
-        or hashlib.sha256(bundle.archive_bytes).hexdigest() != _ARTIFACT_SHA256
-        or hashlib.sha256(bundle.manifest_bytes).hexdigest() != _MANIFEST_SHA256
+        type(bundle) is not PreparedPythonBundle
+        or type(bundle.artifact_sha256) is not str or bundle.artifact_sha256 != _ARTIFACT_SHA256
+        or type(bundle.manifest_sha256) is not str or bundle.manifest_sha256 != _MANIFEST_SHA256
     ):
         raise ValueError("guest bootstrap requires the admitted prepared bundle")
 
@@ -682,7 +687,6 @@ def _installation(bundle, target, result):
     mapped = observation["mapped_files"]
     if not isinstance(mapped, dict) or not mapped or len(mapped) > 128:
         raise ValueError("invalid guest mapped-file evidence")
-    members = _manifest(bundle.manifest_bytes)
     for path, digest in mapped.items():
         if (
             not isinstance(path, str) or not path.startswith("/")
@@ -691,8 +695,7 @@ def _installation(bundle, target, result):
         ):
             raise ValueError("invalid guest mapped-file identity")
         if path.startswith(prefix + "/"):
-            expected = members.get(path[len(prefix) + 1:])
-            if expected is None or expected.get("sha256") != digest:
+            if bundle.file_digests.get(path[len(prefix) + 1:]) != digest:
                 raise ValueError("guest mapped bytes differ from admitted bundle")
         elif any(word in PurePosixPath(path).name for word in (
             "libapt-pkg", "apt_pkg", "apt_inst", "libpython",

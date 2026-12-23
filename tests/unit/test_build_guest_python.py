@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -138,7 +139,7 @@ class BuildGuestPythonTests(unittest.TestCase):
 
     def test_only_frozen_verified_bytes_reach_private_output(self):
         """The verifier returns immutable bytes independent of the build workspace."""
-        verified = python_bootstrap.PreparedPythonBundle(b"frozen", b"members", "a", "b")
+        verified = SimpleNamespace(archive_bytes=b"frozen", manifest_bytes=b"members")
         with (
             patch.object(builder, "_stage"),
             patch.object(builder, "_compile"),

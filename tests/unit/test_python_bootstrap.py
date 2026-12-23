@@ -319,15 +319,35 @@ class PythonBootstrapTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cycle"):
             bootstrap._manifest(json.dumps(rows).encode())
 
-    def test_foreign_prepared_bytes_fail_before_ssh_and_source_mutations(self):
+    def test_prepared_bundle_rejects_replaced_or_mutable_inputs(self):
+        """Replacing a field must repeat admission before reusing the file digests."""
         bundle = self.prepare()
-        with patch.object(bootstrap, "_ssh") as ssh:
-            with self.assertRaisesRegex(ValueError, "admitted"):
-                bootstrap.bootstrap_guest(
-                    replace(bundle, archive_bytes=b"foreign"), self.target,
-                    ssh_key=self.root / "key", known_hosts=self.root / "trust",
-                    invocation_dir=self.root,
-                )
+        for damage in (
+            {"archive_bytes": b"foreign"}, {"manifest_bytes": b"foreign"},
+            {"archive_bytes": bytearray(self.archive)},
+            {"manifest_bytes": bytearray(self.manifest)},
+            {"artifact_sha256": "0" * 64}, {"manifest_sha256": "0" * 64},
+        ):
+            with self.subTest(field=next(iter(damage))), self.assertRaises(ValueError):
+                replace(bundle, **damage)
+        with self.assertRaises(TypeError):
+            bundle.file_digests["python/bin/python3.12"] = "0" * 64
+
+    def test_foreign_bundle_or_changed_pin_fails_before_either_ssh_route(self):
+        """A changed local pin invalidates even a previously admitted bundle."""
+        bundle = self.prepare()
+        options = {"ssh_key": self.root / "key", "known_hosts": self.root / "trust"}
+        with (
+            patch.object(bootstrap, "_ssh") as ssh,
+            patch.object(bootstrap, "_ARTIFACT_SHA256", "0" * 64),
+        ):
+            for invalid in (object(), bundle):
+                with self.assertRaisesRegex(ValueError, "admitted"):
+                    bootstrap.bootstrap_guest(
+                        invalid, self.target, invocation_dir=self.root, **options
+                    )
+                with self.assertRaisesRegex(ValueError, "admitted"):
+                    bootstrap.verify_guest(invalid, self.target, **options)
         ssh.assert_not_called()
 
     def test_system_dependency_bytes_can_differ_while_private_runtime_cannot(self):
