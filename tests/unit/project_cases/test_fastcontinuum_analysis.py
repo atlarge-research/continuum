@@ -653,7 +653,7 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
             self.assertIn("incompatible_workload_input_cohort", record["reasons"])
 
     def test_exact_catalog_includes_selected_knative_grid(self):
-        """All selected cases have maintained inputs and explicit qualification limits."""
+        """All selected cases have maintained inputs and the Knative grid keeps its protocol."""
         catalog = self.analysis.catalog()
         self.assertEqual(len(catalog["cases"]), 80)
         self.assertEqual({f: sum(c["figure"] == f for c in catalog["cases"])
@@ -661,8 +661,6 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
         project = ROOT / 'projects/fastcontinuum-2023'
         installed = {case['case'] for case in catalog['cases'] if case['figure'] in (4, 5)}
         self.assertEqual({path.stem for path in project.glob('r01-*.yaml')}, installed)
-        for case in catalog["cases"]:
-            self.assertFalse(case["runtime_ready"])
 
         cells = [case for case in catalog['cases'] if case['figure'] == 7]
         for case in cells:

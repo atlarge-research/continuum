@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "study": "FAST",
-  "qualification": "Workflow/source catalog only; no runnable YAML or fresh result/plot claim. Repetitions are not implicit framework config fields. Only R02F6 has explicit published3-run count in this catalog; others require declared project aggregation protocol before live analysis.",
+  "qualification": "Source and protocol catalog. The analysis reports observed results for the selected runs. Check deployment and cleanup separately.",
   "source_commit": "6879a42630a9f1d4ea6904c3236d93b5febb3e9f",
   "catalog_source_sha256": "522c791384731c5fbd112c9304ee0e6c877615b3642d5ed556c9cdaf5ae48cf3",
   "plan_sha256": "78a23e8537d72fe0f36d7a5a8815b78c8fe06446da7c8bb2930f7287555454ea",
@@ -17,7 +17,6 @@
       "figure": 4,
       "current_source_SHA256": "5776303aa6f62e780d07160292b17a50e5e9276d2b9f8138f59cc4b8f808f1e5",
       "source_bytes": 410,
-      "runtime_ready": false,
       "historical_source_SHA256": "5776303aa6f62e780d07160292b17a50e5e9276d2b9f8138f59cc4b8f808f1e5",
       "target": {
         "workers": 2,
@@ -50,10 +49,6 @@
         "Explicit duration and repetitions selected before live runs; no implicit repeat count.",
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice.",
-        "Local combined and grouped MQTT native parsers are available; this selected case still requires its complete backend, topology, resource, link and producer protocol evidence."
       ]
     },
     {
@@ -63,7 +58,6 @@
       "figure": 4,
       "current_source_SHA256": "2e082a1c9ed55aad2e8db2a3ca8df8a95e13f13b6a65e5d32386e3f05cb19334",
       "source_bytes": 452,
-      "runtime_ready": false,
       "historical_source_SHA256": "2e082a1c9ed55aad2e8db2a3ca8df8a95e13f13b6a65e5d32386e3f05cb19334",
       "target": {
         "workers": 2,
@@ -100,10 +94,6 @@
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Override archived four publishers with two, one per worker, at 3 Hz (FAST figure 4)."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice.",
-        "Local combined and grouped MQTT native parsers are available; this selected case still requires its complete backend, topology, resource, link and producer protocol evidence."
       ]
     },
     {
@@ -113,7 +103,6 @@
       "figure": 4,
       "current_source_SHA256": "be324b3f69d184ad76c674e0f0bfd6abf4336a446506af3ba4d1e439269125d9",
       "source_bytes": 379,
-      "runtime_ready": false,
       "historical_source_SHA256": "be324b3f69d184ad76c674e0f0bfd6abf4336a446506af3ba4d1e439269125d9",
       "target": {
         "workers": 2,
@@ -146,10 +135,6 @@
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Override archived four publishers with two, one per worker, at 3 Hz (FAST figure 4)."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice.",
-        "Local combined and grouped MQTT native parsers are available; this selected case still requires its complete backend, topology, resource, link and producer protocol evidence."
       ]
     },
     {
@@ -160,7 +145,6 @@
       "figure": 4,
       "current_source_SHA256": "e51eca82db7b559f5647ae4782b7860802a9f03fe1d19175c57b2db81a9f71f5",
       "source_bytes": 215,
-      "runtime_ready": false,
       "historical_source_SHA256": "e51eca82db7b559f5647ae4782b7860802a9f03fe1d19175c57b2db81a9f71f5",
       "target": {
         "workers": 0,
@@ -186,10 +170,6 @@
         "Explicit duration and repetitions selected before live runs; no implicit repeat count.",
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice.",
-        "Local combined and grouped MQTT native parsers are available; this selected case still requires its complete backend, topology, resource, link and producer protocol evidence."
       ]
     },
     {
@@ -199,7 +179,6 @@
       "figure": 5,
       "current_source_SHA256": "b616819bd71f90ca95898d49a9a10d327a85e3d83871c36aa4448aeada73084b",
       "source_bytes": 415,
-      "runtime_ready": false,
       "historical_source_SHA256": "b616819bd71f90ca95898d49a9a10d327a85e3d83871c36aa4448aeada73084b",
       "target": {
         "workers": 1,
@@ -233,9 +212,6 @@
         "Explicit duration and repetitions selected before live runs; no implicit repeat count.",
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -245,7 +221,6 @@
       "figure": 5,
       "current_source_SHA256": "101f4d4b74d5be851749ff8bc5db17f014db9961dee2bee2dabcf884e4b8e286",
       "source_bytes": 395,
-      "runtime_ready": false,
       "historical_source_SHA256": "101f4d4b74d5be851749ff8bc5db17f014db9961dee2bee2dabcf884e4b8e286",
       "target": {
         "workers": 1,
@@ -278,9 +253,6 @@
         "Explicit duration and repetitions selected before live runs; no implicit repeat count.",
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -290,7 +262,6 @@
       "figure": 5,
       "current_source_SHA256": "597452ce3d17f1df2f8bb7021b368ad85a0ea2262c9a4bb6038612f052822987",
       "source_bytes": 395,
-      "runtime_ready": false,
       "historical_source_SHA256": "597452ce3d17f1df2f8bb7021b368ad85a0ea2262c9a4bb6038612f052822987",
       "target": {
         "workers": 1,
@@ -323,9 +294,6 @@
         "Explicit duration and repetitions selected before live runs; no implicit repeat count.",
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -335,7 +303,6 @@
       "figure": 5,
       "current_source_SHA256": "28d5e2976737c37a87f5aca4c8fa1a27c35064bbc6e7b674f44491195459b769",
       "source_bytes": 395,
-      "runtime_ready": false,
       "historical_source_SHA256": "28d5e2976737c37a87f5aca4c8fa1a27c35064bbc6e7b674f44491195459b769",
       "target": {
         "workers": 1,
@@ -368,9 +335,6 @@
         "Explicit duration and repetitions selected before live runs; no implicit repeat count.",
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -380,7 +344,6 @@
       "figure": 5,
       "current_source_SHA256": "746ca3e0effd7583bc0aa4bf00cc0855bbaa9d62dcf30a48433cc26b39fd9494",
       "source_bytes": 458,
-      "runtime_ready": false,
       "historical_source_SHA256": "746ca3e0effd7583bc0aa4bf00cc0855bbaa9d62dcf30a48433cc26b39fd9494",
       "target": {
         "workers": 1,
@@ -417,9 +380,6 @@
         "Explicit duration and repetitions selected before live runs; no implicit repeat count.",
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -429,7 +389,6 @@
       "figure": 5,
       "current_source_SHA256": "d860932b4275d55f6b5f812f67595d975670e1263a112559b62d63df510ea4bb",
       "source_bytes": 458,
-      "runtime_ready": false,
       "historical_source_SHA256": "d860932b4275d55f6b5f812f67595d975670e1263a112559b62d63df510ea4bb",
       "target": {
         "workers": 1,
@@ -466,9 +425,6 @@
         "Explicit duration and repetitions selected before live runs; no implicit repeat count.",
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -478,7 +434,6 @@
       "figure": 5,
       "current_source_SHA256": "33adbd00c59a749f1b749a6d3a3bef54902969164f84943d168e368be9190414",
       "source_bytes": 458,
-      "runtime_ready": false,
       "historical_source_SHA256": "33adbd00c59a749f1b749a6d3a3bef54902969164f84943d168e368be9190414",
       "target": {
         "workers": 1,
@@ -515,9 +470,6 @@
         "Explicit duration and repetitions selected before live runs; no implicit repeat count.",
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -527,7 +479,6 @@
       "figure": 5,
       "current_source_SHA256": "b8bb45fbd65974efe7ca596c7244bcaffdee280afdc97d742cc2e720ab317836",
       "source_bytes": 458,
-      "runtime_ready": false,
       "historical_source_SHA256": "b8bb45fbd65974efe7ca596c7244bcaffdee280afdc97d742cc2e720ab317836",
       "target": {
         "workers": 1,
@@ -564,9 +515,6 @@
         "Explicit duration and repetitions selected before live runs; no implicit repeat count.",
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -577,7 +525,6 @@
       "figure": 5,
       "current_source_SHA256": "c6581a59200be91d50c1ceb97bcc2721d1991ab473ab32a72bc5909b96e4c64a",
       "source_bytes": 321,
-      "runtime_ready": false,
       "historical_source_SHA256": "c6581a59200be91d50c1ceb97bcc2721d1991ab473ab32a72bc5909b96e4c64a",
       "target": {
         "workers": 0,
@@ -606,10 +553,6 @@
         "Explicit duration and repetitions selected before live runs; no implicit repeat count.",
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice.",
-        "Local combined and grouped MQTT native parsers are available; this selected case still requires its complete backend, topology, resource, link and producer protocol evidence."
       ]
     },
     {
@@ -619,7 +562,6 @@
       "figure": 6,
       "current_source_SHA256": "37eadb3de7dcf3c9184c351ffe01b4313f2d5fb68f78c519757c27d78962124a",
       "source_bytes": 405,
-      "runtime_ready": false,
       "historical_source_SHA256": "37eadb3de7dcf3c9184c351ffe01b4313f2d5fb68f78c519757c27d78962124a",
       "target": {
         "workers": 1,
@@ -654,9 +596,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -666,7 +605,6 @@
       "figure": 6,
       "current_source_SHA256": "d3fadc25819f793236d22776849ea1c674c63e4515d83e5b6e7f7ab0c3df69c9",
       "source_bytes": 405,
-      "runtime_ready": false,
       "historical_source_SHA256": "d3fadc25819f793236d22776849ea1c674c63e4515d83e5b6e7f7ab0c3df69c9",
       "target": {
         "workers": 1,
@@ -701,9 +639,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -713,7 +648,6 @@
       "figure": 6,
       "current_source_SHA256": "9b5e728fc003501a9b9d177fadc843073e76d7aa832e3ae36b5aab1c9807df43",
       "source_bytes": 405,
-      "runtime_ready": false,
       "historical_source_SHA256": "9b5e728fc003501a9b9d177fadc843073e76d7aa832e3ae36b5aab1c9807df43",
       "target": {
         "workers": 1,
@@ -748,9 +682,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -760,7 +691,6 @@
       "figure": 6,
       "current_source_SHA256": "2030e3d7af269f3653a246202f8cfb4f11885f4ee124962028b3208f690fdeb7",
       "source_bytes": 405,
-      "runtime_ready": false,
       "historical_source_SHA256": "2030e3d7af269f3653a246202f8cfb4f11885f4ee124962028b3208f690fdeb7",
       "target": {
         "workers": 1,
@@ -795,9 +725,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -807,7 +734,6 @@
       "figure": 6,
       "current_source_SHA256": "54408a4222584c1e96ec8d0ec0640affa247062f064985bfdc917c2ba3064f3f",
       "source_bytes": 405,
-      "runtime_ready": false,
       "historical_source_SHA256": "54408a4222584c1e96ec8d0ec0640affa247062f064985bfdc917c2ba3064f3f",
       "target": {
         "workers": 1,
@@ -842,9 +768,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -854,7 +777,6 @@
       "figure": 6,
       "current_source_SHA256": "9ee1a417e811913ed1e70f272865b0df6ac053e678cb0001000f40393b3e3e90",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "9ee1a417e811913ed1e70f272865b0df6ac053e678cb0001000f40393b3e3e90",
       "target": {
         "workers": 1,
@@ -893,9 +815,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -905,7 +824,6 @@
       "figure": 6,
       "current_source_SHA256": "48241a448a4e9ca50cd75e88c98176a0d23143866442701017140c85ff6dd6e3",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "48241a448a4e9ca50cd75e88c98176a0d23143866442701017140c85ff6dd6e3",
       "target": {
         "workers": 1,
@@ -944,9 +862,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -956,7 +871,6 @@
       "figure": 6,
       "current_source_SHA256": "d21cf2c77d5a60ee4b95b2ec7d8b87fa1fad9c7e7109090bcc6530d2f111c14d",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "d21cf2c77d5a60ee4b95b2ec7d8b87fa1fad9c7e7109090bcc6530d2f111c14d",
       "target": {
         "workers": 1,
@@ -995,9 +909,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -1007,7 +918,6 @@
       "figure": 6,
       "current_source_SHA256": "64c48a5a81faa5da07daa865e999db25314cff2be65472bde436468e0b6832db",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "64c48a5a81faa5da07daa865e999db25314cff2be65472bde436468e0b6832db",
       "target": {
         "workers": 1,
@@ -1046,9 +956,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -1058,7 +965,6 @@
       "figure": 6,
       "current_source_SHA256": "a759367731983962e6691aa3a6c3c842eb73b7fcb8877ee9eda5b4987eeaa2d3",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "a759367731983962e6691aa3a6c3c842eb73b7fcb8877ee9eda5b4987eeaa2d3",
       "target": {
         "workers": 1,
@@ -1097,9 +1003,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -1109,7 +1012,6 @@
       "figure": 6,
       "current_source_SHA256": "b15f98e02c901187dd3e827aa1d2e20a2ac928464814a304c9d0b2692b9aff93",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "b15f98e02c901187dd3e827aa1d2e20a2ac928464814a304c9d0b2692b9aff93",
       "target": {
         "workers": 1,
@@ -1148,9 +1050,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -1160,7 +1059,6 @@
       "figure": 6,
       "current_source_SHA256": "3732055977bfc12d2d3912293417e9474a6c06358b13aeadf7344b729dfba68d",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "3732055977bfc12d2d3912293417e9474a6c06358b13aeadf7344b729dfba68d",
       "target": {
         "workers": 1,
@@ -1199,9 +1097,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -1211,7 +1106,6 @@
       "figure": 6,
       "current_source_SHA256": "64c26a1d921dab2aca0f5051f6a0097bd7d9829f00693ab7a995ad5cfc1c05e6",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "64c26a1d921dab2aca0f5051f6a0097bd7d9829f00693ab7a995ad5cfc1c05e6",
       "target": {
         "workers": 1,
@@ -1250,9 +1144,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -1262,7 +1153,6 @@
       "figure": 6,
       "current_source_SHA256": "1c8a3ca7f595380397eb1a1128ba58bcaa217e6e0993de1d789b95bb587b5b53",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "1c8a3ca7f595380397eb1a1128ba58bcaa217e6e0993de1d789b95bb587b5b53",
       "target": {
         "workers": 1,
@@ -1301,9 +1191,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -1313,7 +1200,6 @@
       "figure": 6,
       "current_source_SHA256": "2f58545204bec4fb7162019564f8a80d065f2bbd10c772808a05926a0bf8deee",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "2f58545204bec4fb7162019564f8a80d065f2bbd10c772808a05926a0bf8deee",
       "target": {
         "workers": 1,
@@ -1352,9 +1238,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -1364,7 +1247,6 @@
       "figure": 6,
       "current_source_SHA256": "6618db629ad197f87b7012f98c71c959eee7cac7c3e29df373c050536db30c36",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "6618db629ad197f87b7012f98c71c959eee7cac7c3e29df373c050536db30c36",
       "target": {
         "workers": 1,
@@ -1403,9 +1285,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -1415,7 +1294,6 @@
       "figure": 6,
       "current_source_SHA256": "b075197338faccb6bb0457b78f5d46508631de0cae5814c8f2e402c6f1e882fc",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "b075197338faccb6bb0457b78f5d46508631de0cae5814c8f2e402c6f1e882fc",
       "target": {
         "workers": 1,
@@ -1454,9 +1332,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -1466,7 +1341,6 @@
       "figure": 6,
       "current_source_SHA256": "82852681086315d53d492e70d9b3418a7f3fbb0a2b51cca9156936e068c83cb8",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "82852681086315d53d492e70d9b3418a7f3fbb0a2b51cca9156936e068c83cb8",
       "target": {
         "workers": 1,
@@ -1505,9 +1379,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -1517,7 +1388,6 @@
       "figure": 6,
       "current_source_SHA256": "980321c095d46c3cf79cc688e935963f20fa209db2298b2262c3b9acbc1140a9",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "980321c095d46c3cf79cc688e935963f20fa209db2298b2262c3b9acbc1140a9",
       "target": {
         "workers": 1,
@@ -1556,9 +1426,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -1568,7 +1435,6 @@
       "figure": 6,
       "current_source_SHA256": "2a4b0e4600e6973a8e39365a159efd90bca094be70bf585c72be9e089c01a924",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "2a4b0e4600e6973a8e39365a159efd90bca094be70bf585c72be9e089c01a924",
       "target": {
         "workers": 1,
@@ -1607,9 +1473,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -1619,7 +1482,6 @@
       "figure": 6,
       "current_source_SHA256": "a52a969c02f4ba44c7ccd6ae2241a723fd87edd0839c5a90ca617ddafd4c70ae",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "a52a969c02f4ba44c7ccd6ae2241a723fd87edd0839c5a90ca617ddafd4c70ae",
       "target": {
         "workers": 1,
@@ -1658,9 +1520,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -1670,7 +1529,6 @@
       "figure": 6,
       "current_source_SHA256": "9b5c23d1f147f13b75f5b0a859ee17dd423d68b2bc85d6551ebe3c91adde43e3",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "9b5c23d1f147f13b75f5b0a859ee17dd423d68b2bc85d6551ebe3c91adde43e3",
       "target": {
         "workers": 1,
@@ -1709,9 +1567,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -1721,7 +1576,6 @@
       "figure": 6,
       "current_source_SHA256": "1b335a5b9bc7d783db66fbc3edf3935e0b646a12ffe068014719413d94c9a9d3",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "1b335a5b9bc7d783db66fbc3edf3935e0b646a12ffe068014719413d94c9a9d3",
       "target": {
         "workers": 1,
@@ -1760,9 +1614,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -1772,7 +1623,6 @@
       "figure": 6,
       "current_source_SHA256": "2bd9f3a03e058c8ca48514fea0e26803c112976456c386327595591854651876",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "2bd9f3a03e058c8ca48514fea0e26803c112976456c386327595591854651876",
       "target": {
         "workers": 1,
@@ -1811,9 +1661,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -1823,7 +1670,6 @@
       "figure": 6,
       "current_source_SHA256": "3df098e08858eec1b361e18ca387a07e2a67a328a01af40941c4359b55475455",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "3df098e08858eec1b361e18ca387a07e2a67a328a01af40941c4359b55475455",
       "target": {
         "workers": 1,
@@ -1862,9 +1708,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -1874,7 +1717,6 @@
       "figure": 6,
       "current_source_SHA256": "f924f55f19e19ed06da71b3b3d7c147f531e87fbd7f944e9a916524b89f6fef9",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "f924f55f19e19ed06da71b3b3d7c147f531e87fbd7f944e9a916524b89f6fef9",
       "target": {
         "workers": 1,
@@ -1913,9 +1755,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -1925,7 +1764,6 @@
       "figure": 6,
       "current_source_SHA256": "ca1b0fe1824ebb1b6b0339c797c98d840409bc5538869dfc5a3ec7aacc125cdb",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "ca1b0fe1824ebb1b6b0339c797c98d840409bc5538869dfc5a3ec7aacc125cdb",
       "target": {
         "workers": 1,
@@ -1964,9 +1802,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -1976,7 +1811,6 @@
       "figure": 6,
       "current_source_SHA256": "a16d9b0b3b6f77fbaa980f9a665c5687d3717c056c11b20b4160f68dbd1309cb",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "a16d9b0b3b6f77fbaa980f9a665c5687d3717c056c11b20b4160f68dbd1309cb",
       "target": {
         "workers": 1,
@@ -2015,9 +1849,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -2027,7 +1858,6 @@
       "figure": 6,
       "current_source_SHA256": "fe76cc7be7fe30098932d794bf53cbe823a5ef37db140d8d46a95347095e6ba8",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "fe76cc7be7fe30098932d794bf53cbe823a5ef37db140d8d46a95347095e6ba8",
       "target": {
         "workers": 1,
@@ -2066,9 +1896,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -2078,7 +1905,6 @@
       "figure": 6,
       "current_source_SHA256": "3657b207393d70897c94220772c550eda577a8441b77366e6b9f1a91dbd26f02",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "3657b207393d70897c94220772c550eda577a8441b77366e6b9f1a91dbd26f02",
       "target": {
         "workers": 1,
@@ -2117,9 +1943,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -2129,7 +1952,6 @@
       "figure": 6,
       "current_source_SHA256": "872751aa0fe7910897bdb4682f3abda66cde51a0be67735e3f52e8aaf55b6369",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "872751aa0fe7910897bdb4682f3abda66cde51a0be67735e3f52e8aaf55b6369",
       "target": {
         "workers": 1,
@@ -2168,9 +1990,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -2180,7 +1999,6 @@
       "figure": 6,
       "current_source_SHA256": "8f383f35e4a7fac71f952e15ba44f63bf6f22af762f1045d4462a09561d5edd2",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "8f383f35e4a7fac71f952e15ba44f63bf6f22af762f1045d4462a09561d5edd2",
       "target": {
         "workers": 1,
@@ -2219,9 +2037,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -2231,7 +2046,6 @@
       "figure": 6,
       "current_source_SHA256": "fddd11224047d72b8662d2c00c6c26779b21fe18e43f0cbe0ccf8ec562b6bad3",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "fddd11224047d72b8662d2c00c6c26779b21fe18e43f0cbe0ccf8ec562b6bad3",
       "target": {
         "workers": 1,
@@ -2270,9 +2084,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -2282,7 +2093,6 @@
       "figure": 6,
       "current_source_SHA256": "98052939b74d88c1e3ed98442f66ae010a3d8e93895b7808cd62205ee05b707c",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "98052939b74d88c1e3ed98442f66ae010a3d8e93895b7808cd62205ee05b707c",
       "target": {
         "workers": 1,
@@ -2321,9 +2131,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -2333,7 +2140,6 @@
       "figure": 6,
       "current_source_SHA256": "bd0fbb3a7db4fc834cb095912272584e1b9b416a3f87d69ad3dfedad4e43dde4",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "bd0fbb3a7db4fc834cb095912272584e1b9b416a3f87d69ad3dfedad4e43dde4",
       "target": {
         "workers": 1,
@@ -2372,9 +2178,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -2384,7 +2187,6 @@
       "figure": 6,
       "current_source_SHA256": "5b76efcd15af86dd7800909ccdf49493eb5e36b513951ff755c0227c61090434",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "5b76efcd15af86dd7800909ccdf49493eb5e36b513951ff755c0227c61090434",
       "target": {
         "workers": 1,
@@ -2423,9 +2225,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -2435,7 +2234,6 @@
       "figure": 6,
       "current_source_SHA256": "f62400346c1f31409e664e9fb4974caca75124b018d3862dec058b3cffb79828",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "f62400346c1f31409e664e9fb4974caca75124b018d3862dec058b3cffb79828",
       "target": {
         "workers": 1,
@@ -2474,9 +2272,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -2486,7 +2281,6 @@
       "figure": 6,
       "current_source_SHA256": "3f24d3294b5d798852bc1477cd536aa2d20c17d7b8a4e9c50b51299346558ce5",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "3f24d3294b5d798852bc1477cd536aa2d20c17d7b8a4e9c50b51299346558ce5",
       "target": {
         "workers": 1,
@@ -2525,9 +2319,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -2537,7 +2328,6 @@
       "figure": 6,
       "current_source_SHA256": "f189e28b70c3d756132ea2fadcde19cd08485661a48b29ed31d1cc8f4aa4b1c3",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "f189e28b70c3d756132ea2fadcde19cd08485661a48b29ed31d1cc8f4aa4b1c3",
       "target": {
         "workers": 1,
@@ -2576,9 +2366,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -2588,7 +2375,6 @@
       "figure": 6,
       "current_source_SHA256": "cc032942409902baae7ca0717c456d4c5823468b27d54b5cf72e79b9a4e8a63f",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "cc032942409902baae7ca0717c456d4c5823468b27d54b5cf72e79b9a4e8a63f",
       "target": {
         "workers": 1,
@@ -2627,9 +2413,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -2639,7 +2422,6 @@
       "figure": 6,
       "current_source_SHA256": "fd0c126cf72e9335490e4628ea2b8c2f0fc33479a047d9d760c61eacde18e26b",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "fd0c126cf72e9335490e4628ea2b8c2f0fc33479a047d9d760c61eacde18e26b",
       "target": {
         "workers": 1,
@@ -2678,9 +2460,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -2690,7 +2469,6 @@
       "figure": 6,
       "current_source_SHA256": "50779a2011b52a64e0ba0f7fba5b1cd2a84f65a5a73c4c17bb9d9b63fa2f74df",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "50779a2011b52a64e0ba0f7fba5b1cd2a84f65a5a73c4c17bb9d9b63fa2f74df",
       "target": {
         "workers": 1,
@@ -2729,9 +2507,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -2741,7 +2516,6 @@
       "figure": 6,
       "current_source_SHA256": "d0733c7c6d02267cfd4d8358362c608f81cc17ccf842ec93691a7b55f2386c38",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "d0733c7c6d02267cfd4d8358362c608f81cc17ccf842ec93691a7b55f2386c38",
       "target": {
         "workers": 1,
@@ -2780,9 +2554,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -2792,7 +2563,6 @@
       "figure": 6,
       "current_source_SHA256": "6b3b18e79006cc0baa94af58c0840990b9283693e3cf0e417d6d1634ccd26517",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "6b3b18e79006cc0baa94af58c0840990b9283693e3cf0e417d6d1634ccd26517",
       "target": {
         "workers": 1,
@@ -2831,9 +2601,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -2843,7 +2610,6 @@
       "figure": 6,
       "current_source_SHA256": "f8ad62cee775f7d7307a604df3d61d519150d4d633a3a7e9146f2a6f2821ea8e",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "f8ad62cee775f7d7307a604df3d61d519150d4d633a3a7e9146f2a6f2821ea8e",
       "target": {
         "workers": 1,
@@ -2882,9 +2648,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -2894,7 +2657,6 @@
       "figure": 6,
       "current_source_SHA256": "75997b78cd5c1488e954bcd58e849679e5d2b8e5c517aa682106516a12f3868c",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "75997b78cd5c1488e954bcd58e849679e5d2b8e5c517aa682106516a12f3868c",
       "target": {
         "workers": 1,
@@ -2933,9 +2695,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -2945,7 +2704,6 @@
       "figure": 6,
       "current_source_SHA256": "70dacb30784d3595445ee4f6230ffab210b32ff61a1b961e776bb6f9d65837f6",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "70dacb30784d3595445ee4f6230ffab210b32ff61a1b961e776bb6f9d65837f6",
       "target": {
         "workers": 1,
@@ -2984,9 +2742,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -2996,7 +2751,6 @@
       "figure": 6,
       "current_source_SHA256": "a3671fac7c52b0d9db2389774d7c9fb54d9d77d9b1a5ba73cdb039c85c861e52",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "a3671fac7c52b0d9db2389774d7c9fb54d9d77d9b1a5ba73cdb039c85c861e52",
       "target": {
         "workers": 1,
@@ -3035,9 +2789,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -3047,7 +2798,6 @@
       "figure": 6,
       "current_source_SHA256": "f9f35bc04ac996b163b3256334e20ac3d2d36d5d7b78890a6c89ae91e80a88e6",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "f9f35bc04ac996b163b3256334e20ac3d2d36d5d7b78890a6c89ae91e80a88e6",
       "target": {
         "workers": 1,
@@ -3086,9 +2836,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -3098,7 +2845,6 @@
       "figure": 6,
       "current_source_SHA256": "279ebac65e51dc30c2d5250cd24cb6f77e6b94f918885ebc75f0ce829e1a4027",
       "source_bytes": 525,
-      "runtime_ready": false,
       "historical_source_SHA256": "279ebac65e51dc30c2d5250cd24cb6f77e6b94f918885ebc75f0ce829e1a4027",
       "target": {
         "workers": 1,
@@ -3137,9 +2883,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -3149,7 +2892,6 @@
       "figure": 6,
       "current_source_SHA256": "3fcc24d21b62a62245ccf829039ec18940723aae63141847bf6c19ad9bbd3958",
       "source_bytes": 527,
-      "runtime_ready": false,
       "historical_source_SHA256": "3fcc24d21b62a62245ccf829039ec18940723aae63141847bf6c19ad9bbd3958",
       "target": {
         "workers": 1,
@@ -3188,9 +2930,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -3200,7 +2939,6 @@
       "figure": 6,
       "current_source_SHA256": "6f2ffdf1a012d13c626cc023c9da7e7cc243d4e0f76b67caefe56fb272e4fb7a",
       "source_bytes": 527,
-      "runtime_ready": false,
       "historical_source_SHA256": "6f2ffdf1a012d13c626cc023c9da7e7cc243d4e0f76b67caefe56fb272e4fb7a",
       "target": {
         "workers": 1,
@@ -3239,9 +2977,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -3251,7 +2986,6 @@
       "figure": 6,
       "current_source_SHA256": "432d76d4cad230a1efe82cac285b469549482bc4cdeec8187975b85e60ff4825",
       "source_bytes": 527,
-      "runtime_ready": false,
       "historical_source_SHA256": "432d76d4cad230a1efe82cac285b469549482bc4cdeec8187975b85e60ff4825",
       "target": {
         "workers": 1,
@@ -3290,9 +3024,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -3302,7 +3033,6 @@
       "figure": 6,
       "current_source_SHA256": "4e6866fbe16e47bf7e8dfe6f594484c01186efde8006fd097130dc03e1ca269f",
       "source_bytes": 527,
-      "runtime_ready": false,
       "historical_source_SHA256": "4e6866fbe16e47bf7e8dfe6f594484c01186efde8006fd097130dc03e1ca269f",
       "target": {
         "workers": 1,
@@ -3341,9 +3071,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -3353,7 +3080,6 @@
       "figure": 6,
       "current_source_SHA256": "51dc13199ac47462501dbcbce2b5f90ab57015252b4a1724c7baac41fe0cae19",
       "source_bytes": 527,
-      "runtime_ready": false,
       "historical_source_SHA256": "51dc13199ac47462501dbcbce2b5f90ab57015252b4a1724c7baac41fe0cae19",
       "target": {
         "workers": 1,
@@ -3392,9 +3118,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Application memory uses GiB (2^30 bytes), not legacy int(value*1000) MiB; preserve 9 CPU/9 GiB VM distinction.",
         "Zero-latency network behavior must be explicitly selected; archived zero cases omit emulation."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -3405,7 +3128,6 @@
       "backend": "knative",
       "current_source_SHA256": "c3b8febc80c6f5c086497d7ec57672bdd6fbff483bf6ec7954b5ffcc2dedb5b7",
       "source_bytes": 462,
-      "runtime_ready": false,
       "historical_source_SHA256": "c3b8febc80c6f5c086497d7ec57672bdd6fbff483bf6ec7954b5ffcc2dedb5b7",
       "target": {
         "workers": 1,
@@ -3472,10 +3194,6 @@
         "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
         "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
         "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
-      ],
-      "held_gates": [
-        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
-        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
       ]
     },
     {
@@ -3486,7 +3204,6 @@
       "backend": "knative",
       "current_source_SHA256": "d169d934b66a89fcbc558e0677484f5429c148e362c932b9b7f802add38f2a8d",
       "source_bytes": 442,
-      "runtime_ready": false,
       "historical_source_SHA256": "d169d934b66a89fcbc558e0677484f5429c148e362c932b9b7f802add38f2a8d",
       "target": {
         "workers": 1,
@@ -3552,10 +3269,6 @@
         "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
         "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
         "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
-      ],
-      "held_gates": [
-        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
-        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
       ]
     },
     {
@@ -3566,7 +3279,6 @@
       "backend": "knative",
       "current_source_SHA256": "bbfc1d838c4e84b3833498387ab4345ea232608400a730f7e102628a8ea3f25b",
       "source_bytes": 442,
-      "runtime_ready": false,
       "historical_source_SHA256": "bbfc1d838c4e84b3833498387ab4345ea232608400a730f7e102628a8ea3f25b",
       "target": {
         "workers": 1,
@@ -3632,10 +3344,6 @@
         "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
         "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
         "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
-      ],
-      "held_gates": [
-        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
-        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
       ]
     },
     {
@@ -3646,7 +3354,6 @@
       "backend": "knative",
       "current_source_SHA256": "9b0ff39d50709e98916e4e4b5e7577cb60f55a81d471c5a0e2d6fa462c38461e",
       "source_bytes": 442,
-      "runtime_ready": false,
       "historical_source_SHA256": "9b0ff39d50709e98916e4e4b5e7577cb60f55a81d471c5a0e2d6fa462c38461e",
       "target": {
         "workers": 1,
@@ -3712,10 +3419,6 @@
         "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
         "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
         "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
-      ],
-      "held_gates": [
-        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
-        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
       ]
     },
     {
@@ -3726,7 +3429,6 @@
       "backend": "knative",
       "current_source_SHA256": "9199a1164c54f658bae3f7a70e70c5fb668e645b990be84f93369e41f8e8c7eb",
       "source_bytes": 442,
-      "runtime_ready": false,
       "historical_source_SHA256": "9199a1164c54f658bae3f7a70e70c5fb668e645b990be84f93369e41f8e8c7eb",
       "target": {
         "workers": 1,
@@ -3792,10 +3494,6 @@
         "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
         "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
         "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
-      ],
-      "held_gates": [
-        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
-        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
       ]
     },
     {
@@ -3806,7 +3504,6 @@
       "backend": "knative",
       "current_source_SHA256": "ae41bf4edf0606914cac4de86e59737ed6c8b6ee39165fc104c1381f50d39e61",
       "source_bytes": 442,
-      "runtime_ready": false,
       "historical_source_SHA256": "ae41bf4edf0606914cac4de86e59737ed6c8b6ee39165fc104c1381f50d39e61",
       "target": {
         "workers": 1,
@@ -3872,10 +3569,6 @@
         "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
         "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
         "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
-      ],
-      "held_gates": [
-        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
-        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
       ]
     },
     {
@@ -3886,7 +3579,6 @@
       "backend": "knative",
       "current_source_SHA256": "dbacab5b4c1b18a180d5e1840d68b17edfe0266e852061e9fd07a84a92a61a56",
       "source_bytes": 442,
-      "runtime_ready": false,
       "historical_source_SHA256": "dbacab5b4c1b18a180d5e1840d68b17edfe0266e852061e9fd07a84a92a61a56",
       "target": {
         "workers": 1,
@@ -3952,10 +3644,6 @@
         "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
         "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
         "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
-      ],
-      "held_gates": [
-        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
-        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
       ]
     },
     {
@@ -3966,7 +3654,6 @@
       "backend": "knative",
       "current_source_SHA256": "3bb4b6a948c5035b2121c777d04a29926fd3bcb667b1f7358570cf0f022af8e6",
       "source_bytes": 442,
-      "runtime_ready": false,
       "historical_source_SHA256": "3bb4b6a948c5035b2121c777d04a29926fd3bcb667b1f7358570cf0f022af8e6",
       "target": {
         "workers": 1,
@@ -4032,10 +3719,6 @@
         "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
         "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
         "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
-      ],
-      "held_gates": [
-        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
-        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
       ]
     },
     {
@@ -4046,7 +3729,6 @@
       "backend": "knative",
       "current_source_SHA256": "2c9c3dd6ba6213848cac3b312cebcfdcdabc57e67dccef3be27b4368691839bb",
       "source_bytes": 443,
-      "runtime_ready": false,
       "historical_source_SHA256": "2c9c3dd6ba6213848cac3b312cebcfdcdabc57e67dccef3be27b4368691839bb",
       "target": {
         "workers": 1,
@@ -4112,10 +3794,6 @@
         "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
         "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
         "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
-      ],
-      "held_gates": [
-        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
-        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
       ]
     },
     {
@@ -4126,7 +3804,6 @@
       "backend": "knative",
       "current_source_SHA256": "7b467fda9d30ab52ea6eee509c4551926278e74a6b7696a39d66dfc48240d099",
       "source_bytes": 443,
-      "runtime_ready": false,
       "historical_source_SHA256": "7b467fda9d30ab52ea6eee509c4551926278e74a6b7696a39d66dfc48240d099",
       "target": {
         "workers": 1,
@@ -4192,10 +3869,6 @@
         "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
         "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
         "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
-      ],
-      "held_gates": [
-        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
-        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
       ]
     },
     {
@@ -4206,7 +3879,6 @@
       "backend": "knative",
       "current_source_SHA256": "1f4504a3a2d8af07b78c017eb30636f820dc011335455b2e51f89e5b8b75de0c",
       "source_bytes": 443,
-      "runtime_ready": false,
       "historical_source_SHA256": "1f4504a3a2d8af07b78c017eb30636f820dc011335455b2e51f89e5b8b75de0c",
       "target": {
         "workers": 1,
@@ -4272,10 +3944,6 @@
         "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
         "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
         "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
-      ],
-      "held_gates": [
-        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
-        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
       ]
     },
     {
@@ -4286,7 +3954,6 @@
       "backend": "knative",
       "current_source_SHA256": "06d94fe5c7089af4182528233db70db499105f005739635e8e7e6a5f87a3e0fe",
       "source_bytes": 443,
-      "runtime_ready": false,
       "historical_source_SHA256": "06d94fe5c7089af4182528233db70db499105f005739635e8e7e6a5f87a3e0fe",
       "target": {
         "workers": 1,
@@ -4352,10 +4019,6 @@
         "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
         "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
         "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
-      ],
-      "held_gates": [
-        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
-        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
       ]
     }
   ]

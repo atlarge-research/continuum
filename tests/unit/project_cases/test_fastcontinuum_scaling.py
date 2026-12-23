@@ -344,8 +344,8 @@ class Figure7RenderTests(unittest.TestCase):
         with mock.patch.object(self.analysis, '_run', side_effect=self.observed):
             return self.analysis.analyze(self.selection, Path('/unused'))
 
-    def test_grid_pdf_table_and_catalog_gates(self):
-        """Complete observations retain the original sources and catalog gates."""
+    def test_grid_pdf_table_and_provenance(self):
+        """Each point identifies the original input and selected run protocol."""
         # pylint: disable=import-outside-toplevel
         from matplotlib.figure import Figure
         report = self.report()
@@ -377,7 +377,12 @@ class Figure7RenderTests(unittest.TestCase):
                 self.assertEqual(row['http_round_trip_ms'], row['endpoints_per_worker'] * 10)
                 self.assertEqual(row['analysis']['status'], 'complete')
                 self.assertEqual(row['analysis']['selected_runs'][0]['run_id'], row['case'])
-                self.assertTrue(row['held_gates'])
+                chosen = self.selection['cases'][row['case']]
+                self.assertEqual(row['analysis']['protocol_sha256'], chosen['protocol_sha256'])
+                self.assertEqual(row['current_source_SHA256'], chosen['protocol']['source_sha256'])
+                self.assertEqual(row['required_decisions'], chosen['protocol']['decisions'])
+                self.assertEqual(row['analysis']['between_run_variance'],
+                                 row['selected_protocol']['between_run_variance'])
                 self.assertNotIn('native_series', row['analysis'])
                 self.assertNotIn('recorder_windows', row['analysis'])
             with self.assertRaises(FileExistsError):
@@ -531,8 +536,6 @@ class ScalingInputTests(unittest.TestCase):
         for case in cases:
             with self.subTest(case=case['case']), tempfile.TemporaryDirectory() as temporary:
                 latency, cpu = grid[case['case']]
-                self.assertFalse(case['runtime_ready'])
-                self.assertTrue(case['held_gates'])
                 experiment = yaml.safe_load(analysis.experiment_bytes(case['case']))
                 self.assertEqual(experiment['benchmark']['id'], case['case'])
                 self.assertEqual(experiment['benchmark']['assign_to'],

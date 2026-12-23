@@ -81,14 +81,13 @@
     "plan_sha256": "efa44794a20dc8340a0ea1ec44d8337fe779f1e4445b7d42f772be529565d24f",
     "protocol": "r03-correlated-v1",
     "runtime_ready": false,
-    "scope": "Offline source patch and parser fixtures only. Historical source/images remain separately attributed. Source-to-build, actual process/container/Node/boot identities, complete raw collection and clock discipline qualification remain open."
+    "scope": "These flags describe the patch and parser checks before the derivative was built. See docs/projects/columbo_on_continuum.md for the separate build and acquisition records."
   },
   "holds": [
     "Recovered Job/Pod markers contain names rather than UIDs and do not establish per-event attribution.",
     "Anonymous API markers remain auxiliary observations without chronological joining.",
     "Current Job/Pod/container owner chain, event/attempt association and node/boot/source identity require explicit independent evidence.",
     "Cross-node clock observations and their uncertainty/window remain required.",
-    "COL-ART artifact/source/build/input qualification and fresh clean-cache normal runtime evidence remain open.",
     "No wider sweep, scientific figure, statistical calibration or prediction is provided."
   ],
   "legacy_configuration": "configuration/experiment_control/microbenchmark/qemu/deployment/call_1.cfg",
@@ -120,17 +119,15 @@
   "plan_review_sha256": "d56cb3369768a082aba060593fec4cbfb9557d4ca7b747aa77fcb102fbb6e823",
   "plan_sha256": "2169a5851ea82651bb3efea314d8cf3d8f9504f8e1cc58d32257a37ba1988a3c",
   "project": "Columbo",
-  "qualification": "Offline parser foundation only. Historical functional evidence does not qualify this source or the recovered instrumentation for current trace attribution.",
   "recovered_inputs": {
     "historical_personal_node_archive_sha256": "bbae85b5c1c7a5bc288adcc0289d13b2a8923b000031dfac0e0e65e5b487786d",
     "instrumented_source_commit": "1b4ffff113e941f5197a7161b86e04f85ce40795",
     "repackaged_node_sha256": "0f72f196e1475aca08f37eb7381156a695c6ecb571d685bcdd309ea265bbd60c",
     "repackaged_source_sha256": "b6ecd323b66ba38335cf44d6c8b604fde81563da0a5e4ae99280d5de514e5ca4",
-    "scope": "Source/node content packaging only. Component-image builds, acquisition, strict current execution, clock calibration and separate Kata qualification remain open.",
+    "scope": "Historical source and node packages only. The current R03 deployment uses the derived node archive and matching component images from configs/profiles/software/kubecontrol.yaml.",
     "source_input_sha256": "93f1150fadee760f32d020f2af11c13f612d6c65d55120e535f490f762f0fee9",
     "toolchain": "Go 1.20.3"
   },
-  "runtime_ready": false,
   "schema_version": 1,
   "shape": {
     "CPU_pinning": true,

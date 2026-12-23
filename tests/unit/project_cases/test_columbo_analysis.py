@@ -96,7 +96,6 @@ class ColumboAnalysisTests(unittest.TestCase):
     def test_catalog_preserves_the_exact_six_case_meanings(self):
         catalog = json.loads((ROOT / "projects/columbo/cases.json").read_bytes())
         self.assertEqual(catalog["case"], "r03-call-1")
-        self.assertFalse(catalog["runtime_ready"])
         self.assertEqual([(x["marker"], x["column"]) for x in catalog["timings"]],
                          [(code, field) for code, field, _component in analysis.FIELDS])
         self.assertEqual(catalog["shape"]["cloud_nodes"], 2)

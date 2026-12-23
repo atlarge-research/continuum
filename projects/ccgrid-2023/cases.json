@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "study": "CCGRID",
-  "qualification": "Workflow/source catalog only; no runnable YAML or fresh result/plot claim. Repetitions are not implicit framework config fields. Only R02F6 has explicit published3-run count in this catalog; others require declared project aggregation protocol before live analysis.",
+  "qualification": "Source and protocol catalog. The analysis reports observed results for the selected runs. Check deployment and cleanup separately.",
   "source_commit": "6879a42630a9f1d4ea6904c3236d93b5febb3e9f",
   "catalog_source_sha256": "522c791384731c5fbd112c9304ee0e6c877615b3642d5ed556c9cdaf5ae48cf3",
   "plan_sha256": "78a23e8537d72fe0f36d7a5a8815b78c8fe06446da7c8bb2930f7287555454ea",
@@ -17,7 +17,6 @@
       "figure": 7,
       "current_source_SHA256": "b616819bd71f90ca95898d49a9a10d327a85e3d83871c36aa4448aeada73084b",
       "source_bytes": 415,
-      "runtime_ready": false,
       "historical_source_SHA256": "b616819bd71f90ca95898d49a9a10d327a85e3d83871c36aa4448aeada73084b",
       "target": {
         "workers": 1,
@@ -51,9 +50,6 @@
         "Explicit duration and repetitions selected before live runs; no implicit repeat count.",
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -63,7 +59,6 @@
       "figure": 7,
       "current_source_SHA256": "101f4d4b74d5be851749ff8bc5db17f014db9961dee2bee2dabcf884e4b8e286",
       "source_bytes": 395,
-      "runtime_ready": false,
       "historical_source_SHA256": "101f4d4b74d5be851749ff8bc5db17f014db9961dee2bee2dabcf884e4b8e286",
       "target": {
         "workers": 1,
@@ -96,9 +91,6 @@
         "Explicit duration and repetitions selected before live runs; no implicit repeat count.",
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -108,7 +100,6 @@
       "figure": 7,
       "current_source_SHA256": "597452ce3d17f1df2f8bb7021b368ad85a0ea2262c9a4bb6038612f052822987",
       "source_bytes": 395,
-      "runtime_ready": false,
       "historical_source_SHA256": "597452ce3d17f1df2f8bb7021b368ad85a0ea2262c9a4bb6038612f052822987",
       "target": {
         "workers": 1,
@@ -141,9 +132,6 @@
         "Explicit duration and repetitions selected before live runs; no implicit repeat count.",
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -153,7 +141,6 @@
       "figure": 7,
       "current_source_SHA256": "28d5e2976737c37a87f5aca4c8fa1a27c35064bbc6e7b674f44491195459b769",
       "source_bytes": 395,
-      "runtime_ready": false,
       "historical_source_SHA256": "28d5e2976737c37a87f5aca4c8fa1a27c35064bbc6e7b674f44491195459b769",
       "target": {
         "workers": 1,
@@ -186,9 +173,6 @@
         "Explicit duration and repetitions selected before live runs; no implicit repeat count.",
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -198,7 +182,6 @@
       "figure": 7,
       "current_source_SHA256": "746ca3e0effd7583bc0aa4bf00cc0855bbaa9d62dcf30a48433cc26b39fd9494",
       "source_bytes": 458,
-      "runtime_ready": false,
       "historical_source_SHA256": "746ca3e0effd7583bc0aa4bf00cc0855bbaa9d62dcf30a48433cc26b39fd9494",
       "target": {
         "workers": 1,
@@ -235,9 +218,6 @@
         "Explicit duration and repetitions selected before live runs; no implicit repeat count.",
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -247,7 +227,6 @@
       "figure": 7,
       "current_source_SHA256": "d860932b4275d55f6b5f812f67595d975670e1263a112559b62d63df510ea4bb",
       "source_bytes": 458,
-      "runtime_ready": false,
       "historical_source_SHA256": "d860932b4275d55f6b5f812f67595d975670e1263a112559b62d63df510ea4bb",
       "target": {
         "workers": 1,
@@ -284,9 +263,6 @@
         "Explicit duration and repetitions selected before live runs; no implicit repeat count.",
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -296,7 +272,6 @@
       "figure": 7,
       "current_source_SHA256": "33adbd00c59a749f1b749a6d3a3bef54902969164f84943d168e368be9190414",
       "source_bytes": 458,
-      "runtime_ready": false,
       "historical_source_SHA256": "33adbd00c59a749f1b749a6d3a3bef54902969164f84943d168e368be9190414",
       "target": {
         "workers": 1,
@@ -333,9 +308,6 @@
         "Explicit duration and repetitions selected before live runs; no implicit repeat count.",
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -345,7 +317,6 @@
       "figure": 7,
       "current_source_SHA256": "b8bb45fbd65974efe7ca596c7244bcaffdee280afdc97d742cc2e720ab317836",
       "source_bytes": 458,
-      "runtime_ready": false,
       "historical_source_SHA256": "b8bb45fbd65974efe7ca596c7244bcaffdee280afdc97d742cc2e720ab317836",
       "target": {
         "workers": 1,
@@ -382,9 +353,6 @@
         "Explicit duration and repetitions selected before live runs; no implicit repeat count.",
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -395,7 +363,6 @@
       "figure": 7,
       "current_source_SHA256": "c6581a59200be91d50c1ceb97bcc2721d1991ab473ab32a72bc5909b96e4c64a",
       "source_bytes": 321,
-      "runtime_ready": false,
       "historical_source_SHA256": "c6581a59200be91d50c1ceb97bcc2721d1991ab473ab32a72bc5909b96e4c64a",
       "target": {
         "workers": 0,
@@ -424,10 +391,6 @@
         "Explicit duration and repetitions selected before live runs; no implicit repeat count.",
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice.",
-        "Local combined and grouped MQTT native parsers are available; this selected case still requires its complete backend, topology, resource, link and producer protocol evidence."
       ]
     },
     {
@@ -438,7 +401,6 @@
       "published_runs": 3,
       "current_source_SHA256": "01cf2492c8b95b32110bafafd3a8389affa8f8fd2c2a7d74a8ec6b25436bcb90",
       "source_bytes": 493,
-      "runtime_ready": false,
       "historical_source_SHA256": "01cf2492c8b95b32110bafafd3a8389affa8f8fd2c2a7d74a8ec6b25436bcb90",
       "target": {
         "workers": 10,
@@ -476,10 +438,6 @@
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Use Table III worker cores/quotas: cloud 4/1, edge-large 4/1, edge-small 2/0.75, mist 2/0.5; exactly three distinct runs."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice.",
-        "Local combined and grouped MQTT native parsers are available; this selected case still requires its complete backend, topology, resource, link and producer protocol evidence."
       ]
     },
     {
@@ -490,7 +448,6 @@
       "published_runs": 3,
       "current_source_SHA256": "3083da0d9c37063f17c90ff61798f7ccacdc3e25fc8be811db3b6eeaa75b358a",
       "source_bytes": 584,
-      "runtime_ready": false,
       "historical_source_SHA256": "3083da0d9c37063f17c90ff61798f7ccacdc3e25fc8be811db3b6eeaa75b358a",
       "target": {
         "workers": 10,
@@ -531,10 +488,6 @@
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Use Table III worker cores/quotas: cloud 4/1, edge-large 4/1, edge-small 2/0.75, mist 2/0.5; exactly three distinct runs."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice.",
-        "Local combined and grouped MQTT native parsers are available; this selected case still requires its complete backend, topology, resource, link and producer protocol evidence."
       ]
     },
     {
@@ -545,7 +498,6 @@
       "published_runs": 3,
       "current_source_SHA256": "91e04bc08742578971b0c0c343e136afc954c37861fe4099a0e6049e72fa87ef",
       "source_bytes": 491,
-      "runtime_ready": false,
       "historical_source_SHA256": "91e04bc08742578971b0c0c343e136afc954c37861fe4099a0e6049e72fa87ef",
       "target": {
         "workers": 10,
@@ -583,10 +535,6 @@
         "Image/source/model/data set bound to producer receipts; unsorted photo order remains unobserved.",
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Use Table III worker cores/quotas: cloud 4/1, edge-large 4/1, edge-small 2/0.75, mist 2/0.5; exactly three distinct runs."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice.",
-        "Local combined and grouped MQTT native parsers are available; this selected case still requires its complete backend, topology, resource, link and producer protocol evidence."
       ]
     },
     {
@@ -597,7 +545,6 @@
       "published_runs": 3,
       "current_source_SHA256": "14aba0d865bd977c465f1243cfa2dfce6cb44c0743709ad0b2dcda3be205d209",
       "source_bytes": 487,
-      "runtime_ready": false,
       "historical_source_SHA256": "14aba0d865bd977c465f1243cfa2dfce6cb44c0743709ad0b2dcda3be205d209",
       "target": {
         "workers": 10,
@@ -636,10 +583,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Override archived edge-worker shape with agreed ten endpoint worker/sender pairs, no resource manager; worker 2 cores quota 0.5.",
         "Use Table III worker cores/quotas: cloud 4/1, edge-large 4/1, edge-small 2/0.75, mist 2/0.5; exactly three distinct runs."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice.",
-        "Local combined and grouped MQTT native parsers are available; this selected case still requires its complete backend, topology, resource, link and producer protocol evidence."
       ]
     },
     {
@@ -650,7 +593,6 @@
       "figure": 8,
       "current_source_SHA256": "0128cbb778f42cd7b3e265e85add1b03379b4638f05a9172f7913dc15551a707",
       "source_bytes": 366,
-      "runtime_ready": false,
       "historical_source_SHA256": "0128cbb778f42cd7b3e265e85add1b03379b4638f05a9172f7913dc15551a707",
       "target": {
         "workers": 0,
@@ -687,10 +629,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Model coefficients require source-bound full-quota normalization; offload bandwidth 8 decimal Mbps, not scaling preset.",
         "Paper viability uses <=; retained strict-< script differs at equality; preference cutoffs are explicitly selected."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice.",
-        "Local combined and grouped MQTT native parsers are available; this selected case still requires its complete backend, topology, resource, link and producer protocol evidence."
       ]
     },
     {
@@ -701,7 +639,6 @@
       "figure": 8,
       "current_source_SHA256": "07b18be01aa92d96fc397c297eba9f1e898125c030f4aab4794a2d6a7d9e598c",
       "source_bytes": 365,
-      "runtime_ready": false,
       "historical_source_SHA256": "07b18be01aa92d96fc397c297eba9f1e898125c030f4aab4794a2d6a7d9e598c",
       "target": {
         "workers": 0,
@@ -738,10 +675,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Model coefficients require source-bound full-quota normalization; offload bandwidth 8 decimal Mbps, not scaling preset.",
         "Paper viability uses <=; retained strict-< script differs at equality; preference cutoffs are explicitly selected."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice.",
-        "Local combined and grouped MQTT native parsers are available; this selected case still requires its complete backend, topology, resource, link and producer protocol evidence."
       ]
     },
     {
@@ -751,7 +684,6 @@
       "figure": 8,
       "current_source_SHA256": "87f91ddfc92017f16182e66dc81be267d4ef25c2b80aea817188692430aa3184",
       "source_bytes": 459,
-      "runtime_ready": false,
       "historical_source_SHA256": "87f91ddfc92017f16182e66dc81be267d4ef25c2b80aea817188692430aa3184",
       "target": {
         "workers": 1,
@@ -791,9 +723,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Model coefficients require source-bound full-quota normalization; offload bandwidth 8 decimal Mbps, not scaling preset.",
         "Paper viability uses <=; retained strict-< script differs at equality; preference cutoffs are explicitly selected."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     },
     {
@@ -803,7 +732,6 @@
       "figure": 8,
       "current_source_SHA256": "8ad9328e5e0296259277ccec6e970ed0abc2866b26a15f2923c91aa8d09c4abd",
       "source_bytes": 399,
-      "runtime_ready": false,
       "historical_source_SHA256": "8ad9328e5e0296259277ccec6e970ed0abc2866b26a15f2923c91aa8d09c4abd",
       "target": {
         "workers": 1,
@@ -841,9 +769,6 @@
         "Directed link and VM/application policies require independent effective kernel evidence.",
         "Model coefficients require source-bound full-quota normalization; offload bandwidth 8 decimal Mbps, not scaling preset.",
         "Paper viability uses <=; retained strict-< script differs at equality; preference cutoffs are explicitly selected."
-      ],
-      "held_gates": [
-        "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
     }
   ]

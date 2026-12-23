@@ -2,7 +2,7 @@
 
 [Source and YAML](../../projects/fastcontinuum-2023) · [Paper](https://atlarge-research.com/pdfs/2023-fastcontinuum-continuum.pdf) · [Citation](README.md#citation) · [Study requirements](../development/reproduction_inventory.md) · [Progress](../rework_kickoff.md) · [Development evidence](../development/rework_release_handoff.md#fast-and-ccgrid)
 
-The [catalog](../../projects/fastcontinuum-2023/cases.json) binds the paper PDF, measurement plan, source catalog and 80 workflows to historical (`6879a42630a9f1d4ea6904c3236d93b5febb3e9f`) and maintained configuration bytes. Recover a literal input with `git show 6879a42630a9f1d4ea6904c3236d93b5febb3e9f:configuration/experiment_provider/qemu_cloud.cfg`, substituting the case’s `source`. Original 2023 binary, image and output provenance remains open. The YAML files are operator templates. The catalog’s `runtime_ready: false` and `held_gates` record limits on physical qualification.
+The [catalog](../../projects/fastcontinuum-2023/cases.json) binds the paper PDF, measurement plan, source catalog and 80 workflows to historical (`6879a42630a9f1d4ea6904c3236d93b5febb3e9f`) and maintained configuration bytes. Recover a literal input with `git show 6879a42630a9f1d4ea6904c3236d93b5febb3e9f:configuration/experiment_provider/qemu_cloud.cfg`, substituting the case’s `source`. Original 2023 binary, image and output provenance remains open. The YAML files are operator templates. The analysis reports complete, incomplete and missing observations for the runs you select.
 
 ## Run the offline reader
 
@@ -171,6 +171,6 @@ Use one interpreter allocation per invocation, worker affinity and 1–5 replica
 PYTHONPATH=. python3 -B projects/fastcontinuum-2023/analysis.py selection.json report.json --figure7-dir /path/to/fresh/figure7
 ```
 
-Require all twelve complete HTTP observations including `http_round_trip_ms` and one compatible cohort. `figure7.pdf` plots log2 endpoint counts against latency by worker size. `figure7-values.json` preserves source, input, run, protocol and evidence bindings and the outstanding qualification gates.
+Require all twelve complete HTTP observations including `http_round_trip_ms` and one compatible cohort. `figure7.pdf` plots log2 endpoint counts against latency by worker size. `figure7-values.json` preserves source, input, run, protocol and evidence bindings. Check effective resources, directed links, the serving backend, image provenance and cleanup against each deployment separately.
 
 In the [single-publisher example](../rework_kickoff.md#independent-development-runs) on node1 (20 cores, Ubuntu 22.04), the smallest controller and worker served 150/150 requests. All 13 replica observations showed one Ready replica, zero pending and zero terminating. With one request in flight the publisher achieved 1.92 Hz at a target of 5 Hz. The controller measured 1.77 Hz for the group. The trimmed means were 487.31 ms round trip and 63.42 ms service. This one deployment cannot establish a scaling trend.

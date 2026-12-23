@@ -66,8 +66,6 @@ class FastContinuumInputTests(unittest.TestCase):
         for case in cases:
             with self.subTest(case=case['case']), tempfile.TemporaryDirectory() as temporary:
                 endpoints, cpu = grid[case['case']]
-                self.assertFalse(case['runtime_ready'])
-                self.assertTrue(case['held_gates'])
                 target = case['target']
                 experiment = yaml.safe_load(analysis.experiment_bytes(case['case']))
                 benchmark = experiment['benchmark']

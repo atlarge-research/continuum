@@ -1312,7 +1312,7 @@ def render_figure6(report, output_dir):
 
 
 def render_figure7(report, output_dir):
-    """Render complete HTTP numerical observations without changing qualification gates."""
+    """Render the twelve HTTP observations with their sources and selected runs."""
     expected = {f'r01-f07-knative-ep{ep}-cpu{cpu}': (ep, cpu)
                 for cpu in (2, 4, 8) for ep in (1, 2, 4, 8)}
     records = [row for row in report['cases'] if row['figure'] == 7]
@@ -1347,7 +1347,6 @@ def render_figure7(report, output_dir):
                      'historical_source_SHA256': source['historical_source_SHA256'],
                      'current_source_SHA256': source['current_source_SHA256'],
                      'target': source['target'], 'selected_protocol': source['selected_protocol'],
-                     'held_gates': source['held_gates'],
                      'required_decisions': source['required_decisions']})
     qualification = ('Knative replaces OpenFaaS and flower60 replaces historical ImageNet inputs. '
                      'One deployment per cell leaves between-run uncertainty unavailable.')

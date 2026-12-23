@@ -1758,7 +1758,6 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
             'sha256': '1a734f22934af2f9682acfb67846b7f3c9546dc12b795fb8dad81c79727fbf1c'})
         self.assertEqual(catalog['configuration_pins']['historical_structured_configuration'][
             'sha256'], '45a26297e9efe621aa63c9d949a24993b7ba5a727fdae7a8b873c9573a6939e6')
-        self.assertFalse(catalog['runtime_ready'])
 
     def test_shipped_case_refuses_missing_private_profiles_or_mandatory_inputs(self):
         with tempfile.TemporaryDirectory() as temporary:
