@@ -30,7 +30,7 @@ Use **three distinct complete deployments per case**. Allocate each deployment s
 | Edge-small | 44 | 31 | 9 / 7 | 550 | 1.5, 1,500 MiB, 1 |
 | Mist | 30 | 20 | 4 / 3 | 20 | 1.5, 1.5 GiB, 2 |
 
-The offline calculation used 20 cores per host. Each large case needs 64 quota-equivalent CPUs, exceeding three hosts. Including node4 would leave 16 before overhead with a maximum 16.5 on one host. The placement receipt reserves no addresses. Check [maintenance, capacity and admission](../development/rework_release_handoff.md#fast-and-ccgrid) before launch. Allow for policy setup and readback. The edge-small pilot exposed SSH key exchange pressure and a large sample file. Keep workload completion separate from packaging failures.
+With four 20-core owners in the same order, the unpinned QEMU planner assigns 12, 12, 12 and 15 guests for both 51-guest cases. Each host supplies 21 GiB and 21 nominal vCPUs. The CPU quotas total 16.5, 16.5, 16.5 and 14.5 core equivalents respectively. Three such owners fall short of the 64 required even before overhead. Keep hardware and placement comparable across runs. Allow for SSH and policy setup, sample size and host overhead. Recheck [capacity and address allocation](../guides/smoke_runner_isolation.md#canonical-multi-host-admission) before launch.
 
 Group publishers contiguously by VM order, four per cloud or edge-large worker and two per edge-small worker. That gives 6,000 or 3,000 nominal images per worker. Edge-large overrides edge–endpoint links to 30 ±5 ms at 7.21 Mbit/s. Cloud and edge-small keep the preset.
 
