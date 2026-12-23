@@ -34,6 +34,8 @@ The [catalog provenance](../../projects/wasm-memory/cases.json) lists the author
 
 [Maciej Kozub’s 2024 thesis](https://www.msjansen.com/assets/pdf/education/2024-mkozub-msc_thesis.pdf#page=70) and the [archived selector](https://github.com/atlarge-research/continuum/blob/2e1d6ed1022b660beb5b859fb8d21e327d8e97c7/application/empty/empty.py#L21-L24) name `macko99vu/wasmrust` and `macko99vu/pythonbase`. The paper describes C. The recovered Wasm image runs a Rust WASI payload whose greetings and configurable sleep match [Listing 4.7](https://www.msjansen.com/assets/pdf/education/2024-mkozub-msc_thesis.pdf#page=40). Use the [pinned images](../../modules/benchmarks/wasm_memory/descriptor.py). Only Python controls allow a private `oci-archive:` location with identical leaf and configuration digests.
 
+For the recovered Python control, the BuildKit index for `python:3.9-slim` selects `docker.io/library/python@sha256:2e1f1541f093ecfd3bda3388cedeb5034e73cfe0d36a124d55744ae926fa6be0` on Linux/amd64. Its five layers match the first five of the seven workload layers. The catalog records the payload hashes for `/app/app.py` and `/main.wasm`. The original build contexts and redistribution rights remain unresolved.
+
 Before dense runs check capacity after system workloads, Flannel addresses in the allocated /22, cache isolation, free memory, disk space, inodes and Linux task limits including parent cgroups. At 400 Pods the startup requests alone total six CPUs and 78.125 GiB. The 6,400-task admission floor for `wasm_runtime` cannot guarantee enough threads.
 
 ### Rebuild embedded crun

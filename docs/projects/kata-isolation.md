@@ -169,6 +169,8 @@ The [thesis](https://atlarge-research.com/pdfs/2023-asklavos-msc_thesis.pdf#page
 
 For strong scaling use eight Pods total. For weak scaling use eight Pods per worker. The [template](../../projects/kata-isolation/r07-cpu-runc-w1-p8.yaml) pins the Linux/AMD64 image recovered from `ansk/empty:stress` for Figure 5.7. It runs `sh -c 'stress-ng --cpu 1 --timeout $TIMEOUT'` without resource requests or limits. The recovered Alpine package is stress-ng 0.14.00-r0. The historical tag may have changed.
 
+The first layer matches the [Kata sleep image’s Alpine 3.18.4 layer](../applications/empty_kata.md). The [stress recipe](../../application/stress/src/Dockerfile) matches the command but leaves the package version unpinned. Use the template digest for the measurements. The Job overrides the image’s 30-second default.
+
 The [procedure](../../modules/benchmarks/stress/runtime.py) pre-pulls on each worker, warms one Pod per worker for ten seconds and settles ten seconds after warmup cleanup. Time the 60-second workload from Job submission through observed completion of the Job and its Pods. Check that each worker received the same number of measured Pods. Read `cpu-samples.json` with `completed.json`. Pod and worker samples are discrete. Missing Pod values remain missing. The Linux worker counters include background work.
 
 ## CPU results
