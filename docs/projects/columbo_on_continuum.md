@@ -17,7 +17,11 @@ The old [override](../../roles/resource_manager/k8s_binary_override/defaults/mai
 
 ### Provenance and retrieval
 
-Follow [artifact preparation](columbo.md#portable-artifact-preparation). The table gives private development inputs under [SCOPE](../development/rework_release_handoff.md), each with `node.tar.gz` and `expected.json`. Recheck both and the component receipts before reuse.
+Request one matching set of prepared files from an authorized operator. Start with the [R03](../../configs/profiles/software/kubecontrol.yaml) or [R04](../../configs/profiles/software/kube-kata.yaml) software template. Replace `/INPUT` with a canonical directory on the host running `continuum.py`. Copy `node.tar.gz`, its `expected.json` and the four `<component>/image.oci.tar` files there. Use regular files owned by your account. Give the input directory and each component directory mode `0700`. The [OCI loader](../../infrastructure/local_oci_source.py) checks the immediate parent of every image. R04 also needs the pinned Kata 3.1.3 archive.
+
+Keep the template pins. The node and manifest hashes identify files. The image pins identify the runnable manifest and image configuration inside each export. R03 and R04 have different pins for all four components. See [artifact preparation](columbo.md#portable-artifact-preparation) for producing a new set.
+
+The private development packages under [SCOPE](../development/rework_release_handoff.md) have these file hashes.
 
 | Derivative | Node archive SHA-256 | Manifest SHA-256 |
 | --- | --- | --- |
@@ -27,7 +31,7 @@ Follow [artifact preparation](columbo.md#portable-artifact-preparation). The tab
 - R03 uses `colart-r03-node-archive-71080bd7c2b6d355/`, `colart-r03-component-contexts-20261116/` and `colart-r03-component-images-20261116/`. Source audit and receipts are in the [`8373ad2` archive](../development/rework_release_handoff.md) at lines 1198–1230, 1444 and 1464.
 - R04 uses `kata-3.1.3-jaeger1.47-inputs-20261117/` with `r04-private-build-v1-20261124/`, `r04-node-archive-v1-20261125/` and `r04-component-images-v1-20261125/`. See lines 990–1008.
 
-For release prove clean acquisition or build without a personal mount, empty eligible cache, refusal of missing or changed artifacts before installation, actual image and capability use, current source and durable approved access. Escalate unresolved distribution rights or provenance. Existing developer receipts grant no publication authority.
+The files can move between disks. Access to an authorized source remains a prerequisite. At release verify clean acquisition without a personal mount, refusal of missing or changed inputs, actual use of the images and capability, and the empty-cache case. Existing receipts grant no publication authority.
 
 ## Current R03 verification
 

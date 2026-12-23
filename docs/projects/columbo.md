@@ -65,8 +65,20 @@ Apply the [33,336-byte successor](../../projects/columbo/instrumentation/r04-cor
 
 ## Portable artifact preparation
 
-The [project packager](../../projects/columbo/artifacts.py) accepts explicit canonical source and output locations. Obtain the audit and acceptance digests independently, use fresh output directories and pass the same `Budget` through the operations.
+For existing exports follow the [operator handoff](columbo_on_continuum.md#provenance-and-retrieval). To prepare new inputs use the [packager](../../projects/columbo/artifacts.py) at the admitted build location. The audit binds binary file identities including device and inode. Copying the source tree changes those identities. Transfer the prepared files to the operator.
 
-1. `load_candidate(audit_path, audit_sha256, acceptance_path, acceptance_sha256, budget)` checks the pinned source receipts.
-2. `prepare_node_archive(candidate, source_root, output, budget)` packs the six binaries, patched source and notices. KubeControl uses the shared [archive verifier](../../modules/software/kubecontrol/archive.py) before installation.
-3. `prepare_image_contexts(candidate, source_root, base_inputs, output, budget)` prepares the four image builds from pinned Linux/AMD64 inputs. Retain the component receipts and preserve the API server’s `cap_net_bind_service=+ep` capability. Packing and acquisition convey no redistribution rights.
+From the repository root set `audit` and `acceptance` to the two receipt paths and obtain their SHA-256 pins independently. Set `source_root` to the canonical build root and `node_output` and `image_output` to fresh absolute paths under a private parent. For the image contexts, `base_inputs` names a JSON file with entries for `runner`, `proxy` and `setcap`. For each entry set `source_ref` to [the specified repository](../../projects/columbo/artifacts.py) with its digest. Supply `config_digest`, `platform: linux/amd64` and `proof_sha256`.
+
+```python
+from pathlib import Path
+import json
+from projects.columbo import artifacts
+
+budget = artifacts.Budget()
+candidate = artifacts.load_candidate(audit, audit_sha256, acceptance, acceptance_sha256, budget)
+node = artifacts.prepare_node_archive(candidate, source_root, node_output, budget)
+bases = json.loads(Path(base_inputs).read_bytes())
+images = artifacts.prepare_image_contexts(candidate, source_root, bases, image_output, budget)
+```
+
+Wait for successful return before using an output. A late failure can leave `expected.json` behind. The node package includes six binaries, patched source and notices. The four component contexts still need an authorized build, verified OCI exports and the API server’s `cap_net_bind_service=+ep` capability. Preserve the receipts. Packing conveys no publication authority.

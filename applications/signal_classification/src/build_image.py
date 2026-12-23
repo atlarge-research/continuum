@@ -171,6 +171,20 @@ def _dockerfile(raw, reference_sha):
              and reference_sha in text, 'Unexpected pinned signal Dockerfile')
 
 
+def _common_inputs(manifest, references):
+    """Load the sources and notice paths approved by _manifest and verify the fixture."""
+    inputs = {}
+    for name, record in manifest['sources'].items():
+        target = 'Dockerfile' if name in ('Dockerfile', 'Dockerfile.publisher') else 'src/' + name
+        inputs[target] = _checked(_SRC / name, record)
+    _dockerfile(inputs['Dockerfile'], manifest['references']['sha256'])
+    for notice in manifest['notices']:
+        inputs[notice['context']] = _checked(_repo_file(notice['source']), notice, 65536)
+    inputs['src/completion.json'] = _checked(references, manifest['references'], 1024**2)
+    fixture = protocol.load_fixture(references, manifest['references']['sha256'])
+    return inputs, fixture
+
+
 def _prepared_inputs(directory, inputs, source, manifest, manifest_raw, *, role):
     """Normalize either small, explicit signal context through the same receipt format."""
     context = directory / 'context'
@@ -195,23 +209,11 @@ def prepare(model, references, lock, wheelhouse, output):
     try:
         manifest, manifest_raw = _manifest()
         source = _source_git()
-        inputs = {'Dockerfile': _checked(_SRC / 'Dockerfile', manifest['sources']['Dockerfile'])}
-        _dockerfile(inputs['Dockerfile'], manifest['references']['sha256'])
-        for name in ('protocol.py', 'knative_function.py', 'requirements.txt'):
-            inputs['src/' + name] = _checked(_SRC / name, manifest['sources'][name])
+        inputs, fixture = _common_inputs(manifest, references)
         inputs['src/model.keras'] = _checked(model, manifest['model'], 64 * 1024**2)
-        inputs['src/completion.json'] = _checked(references, manifest['references'], 1024**2)
-        fixture = protocol.load_fixture(references, manifest['references']['sha256'])
         _require(fixture.model_sha256 == manifest['model']['sha256'], 'Model/reference mismatch')
         inputs['src/training_recipe.json'] = _checked(
             _repo_file(manifest['training_recipe']['source']), manifest['training_recipe'], 65536)
-        _require(manifest['notices'] and len(manifest['notices']) <= 8, 'Missing notices')
-        for notice in manifest['notices']:
-            name = PurePosixPath(notice['context'])
-            _require(str(name).startswith('src/notices/') and not name.is_absolute()
-                     and '..' not in name.parts and str(name) == notice['context']
-                     and notice['context'] not in inputs, 'Invalid notice destination')
-            inputs[notice['context']] = _checked(_repo_file(notice['source']), notice, 65536)
         wheels, lock_raw = _wheels(lock, wheelhouse, manifest, inputs['src/requirements.txt'])
         inputs.update({'wheels/' + name: data for name, data in wheels.items()})
         inputs['src/cpu-lock.json'] = lock_raw
@@ -233,14 +235,8 @@ def prepare_publisher(references, tensors, output):
     try:
         manifest, manifest_raw = _manifest('publisher')
         source = _source_git()
-        inputs = {'Dockerfile': _checked(_SRC / 'Dockerfile.publisher',
-                                         manifest['sources']['Dockerfile.publisher'])}
-        _dockerfile(inputs['Dockerfile'], manifest['references']['sha256'])
-        for name in ('protocol.py', 'knative_publisher.py'):
-            inputs['src/' + name] = _checked(_SRC / name, manifest['sources'][name])
-        inputs['src/completion.json'] = _checked(references, manifest['references'], 1024**2)
+        inputs, fixture = _common_inputs(manifest, references)
         raw = _checked(tensors, manifest['tensors'], 32 * protocol.TENSOR_BYTES)
-        fixture = protocol.load_fixture(references, manifest['references']['sha256'])
         _require(len(raw) == len(fixture.samples) * protocol.TENSOR_BYTES,
                  'Complete ordered tensor fixture required')
         for index, sample in enumerate(fixture.samples):
@@ -249,8 +245,6 @@ def prepare_publisher(references, tensors, output):
                      'Fixture tensor hash or order differs')
         inputs['src/fixture.f32le'] = raw
         inputs['src/publisher_inputs.json'] = manifest_raw
-        for notice in manifest['notices']:
-            inputs[notice['context']] = _checked(_repo_file(notice['source']), notice, 65536)
         return _prepared_inputs(directory, inputs, source, manifest, manifest_raw, role='publisher')
     except BaseException as error:
         try:

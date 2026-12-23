@@ -73,12 +73,6 @@ def load_candidate(audit_path, audit_sha256, acceptance_path, acceptance_sha256,
         require(re.fullmatch(r"[0-9a-f]{64}", digest) is not None, "Receipt digest required")
         values.append(read_bytes(path, {"bytes": path.stat().st_size, "sha256": digest},
                                  budget, MIB))
-    audit, acceptance = map(decode_json, values)
-    require(audit["verdict"] == "CLEAR_SOURCE_BUILD_FUNCTIONAL_CANDIDATE_ONLY"
-            and acceptance["source_functional_candidate_accepted"] is True
-            and acceptance["actual_audit_sha256"] == audit_sha256
-            and acceptance["source_patch_sha256"] == audit["source"]["patch_sha256"]
-            and audit["source"]["patched_equal_after"] is True, "Source acceptance mismatch")
     return SourceCandidate(values[0], values[1])
 
 

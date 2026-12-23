@@ -88,14 +88,18 @@ Re-extract with the [offline reader](../../modules/benchmarks/knative_signal_cla
 
 ## Reconstruct the fixture
 
-Use qualified Python 3.12 from the repository root. Supply canonical absolute paths to the independently acquired [mirror](https://zenodo.org/records/7796180) ZIP and README and [companion function](https://zenodo.org/records/7612742). The [recipe](../../projects/edgeless-signal/fixture_recipe.json) pins URLs, lengths, hashes and bounds. Require an absent output under an existing owner-private mode-0700 parent. Keep data, source copies, weights and wheels outside Git.
+Set `PYTHON` to your Python 3.12 interpreter and work from the repository root. Supply canonical absolute paths to the independently acquired [mirror](https://zenodo.org/records/7796180) ZIP and README and [companion function](https://zenodo.org/records/7612742). The [recipe](../../projects/edgeless-signal/fixture_recipe.json) pins URLs, lengths, hashes and bounds. Set `PRIVATE_CACHE` to an existing directory owned by you with mode `0700`. Choose an unused output name. Keep data, source copies, weights and wheels outside Git.
 
 ```sh
-"$PYTHON" projects/edgeless-signal/fixture.py prepare --archive "$ARCHIVE" --readme "$DATA_README" --code "$CNN_SOURCE" --output "$PRIVATE_CACHE/run-1"
-"$PYTHON" projects/edgeless-signal/fixture.py verify --archive "$ARCHIVE" --readme "$DATA_README" --code "$CNN_SOURCE" --output "$PRIVATE_CACHE/run-1"
+CACHE="$PRIVATE_CACHE/run-1"
+"$PYTHON" projects/edgeless-signal/fixture.py prepare --archive "$ARCHIVE" --readme "$DATA_README" --code "$CNN_SOURCE" --output "$CACHE"
+"$PYTHON" projects/edgeless-signal/fixture.py verify --archive "$ARCHIVE" --readme "$DATA_README" --code "$CNN_SOURCE" --output "$CACHE"
+cmp "$CACHE/fixture_manifest.json" projects/edgeless-signal/fixture_manifest.json
+cmp "$CACHE/split_manifest.json" projects/edgeless-signal/split_manifest.json
+FIXTURE_TENSORS="$CACHE/fixture.f32le"
 ```
 
-`prepare` uses the standard library, treats the training source as data and publishes `preparation.json` last. `verify` recomputes every byte read-only and rejects extra, public, altered, symlinked or incomplete files. Exit 0 means success, 1 rejection and 2 argument error. Preserve partial allocations and `failure.json` when present. Retry only in a fresh directory. Identity checks cannot exclude continuing same-user modification. Keep the 6,000-member, 16 KiB member, 16 MiB decoded source and matrix, 1 MiB metadata and 64 MiB output caps. The 1,800-second inventory timeout is synchronous.
+`prepare` treats the training source as data and writes `preparation.json` last. `verify` recomputes the files from the three sources. Exit 0 means success, 1 rejection and 2 argument error. Preserve partial outputs and `failure.json` when present. Retry in a fresh directory. The two `cmp` commands compare the generated selection and partition with the tracked manifests. `fixture.f32le` holds 32 ordered rows of 1,001 little-endian float32 values without a header. Use it with the original references to [prepare the publisher](#private-image-preparation).
 
 - Check all 5,483 entries, CRCs and WAV formats. Only Tomato Dry (0) and Cut (1) enter splits. Use documented plant and per-plant sound IDs. Nonplant recording IDs including zero are outside the split. Reject repeated logical IDs, cross-label tomato plants and duplicate tomato WAV, PCM or tensor bytes.
 - For each label, rank plants with at least two sounds by SHA-256 of compact UTF-8 JSON `["r06-tomato-v1",20261107,"fixture",label,plant_id]` with numeric plant ID tie-break. Take two lowest numeric sound IDs from each of the first eight plants, ordered by label, rank and sound. Exclude all other sounds from these plants. Rank remaining plants with domain `validation`. Take `ceil(remaining_count/5)` per label for validation, the rest for training. Keep whole plants together. Sort rows by numeric label, plant and sound. Freeze selection before inference.
@@ -124,6 +128,8 @@ The [wrapper](../../projects/edgeless-signal/train.py) requires a separately rev
 Require standard-layer `.keras` safe-mode reload with `compile=False`, unchanged architecture, ordered weight hashes and identical float32 fixture outputs. Both fresh predictions must match exactly. Finalize only after three distinct process-start identities on one boot and preserve completion for independent review. This proves repeat inference for one model, leaving retraining reproducibility open.
 
 ## Private image preparation
+
+Both roles use the [tracked predictions](../../applications/signal_classification/references/tomato-v1.json). Set `REFERENCES="$PWD/applications/signal_classification/references/tomato-v1.json"` at the canonical repository root. You can prepare the publisher from the checkout and [regenerated tensors](#reconstruct-the-fixture) alone. For the function obtain the matching `model.keras` (`MODEL`), `cpu-lock.json` (`CPU_LOCK`) and wheel directory (`WHEELHOUSE`) from an authorized operator. A new fit can change the weights and predictions. It would require its own pins and separate authorization.
 
 The [builder](../../applications/signal_classification/src/build_image.py) uses admitted local inputs, exclusive output leaves under private parents and printed `expected.json` digests. Preserve source/epoch, allowlisted contexts, notices, expected and observed records, BuildKit metadata, logs and complete verified OCI exports. Apply [image admission](../architecture/runtime_execution_pipeline.md#br23-workload-image-release), the separately reviewed 15 GiB SIGNAL workspace with 2 GiB available headroom and 512 MiB compressed / 3 GiB expanded ceilings.
 

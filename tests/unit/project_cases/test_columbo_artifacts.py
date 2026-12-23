@@ -16,6 +16,22 @@ class ColumboArtifactTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
+    def test_load_candidate_requires_both_external_pins_and_matching_receipts(self):
+        """Valid file hashes alone cannot establish that the reviewer accepted this audit."""
+        _, candidate = create_candidate(self.root)
+        audit, acceptance = self.root / "audit.json", self.root / "acceptance.json"
+        with self.assertRaises(ValueError):
+            artifacts.load_candidate(audit, "0" * 64, acceptance, sha(candidate.acceptance))
+        with self.assertRaises(ValueError):
+            artifacts.load_candidate(audit, sha(candidate.audit), acceptance, "0" * 64)
+
+        altered = json.loads(candidate.acceptance)
+        altered["actual_audit_sha256"] = "0" * 64
+        raw = artifacts.canonical(altered)
+        acceptance.write_bytes(raw)
+        with self.assertRaisesRegex(ValueError, "Source acceptance mismatch"):
+            artifacts.load_candidate(audit, sha(candidate.audit), acceptance, sha(raw))
+
     def test_node_archive_exact_layout_source_notices_and_deterministic_repeat(self):
         source, candidate = create_candidate(self.root)
         first = artifacts.prepare_node_archive(candidate, source, self.root / "one")

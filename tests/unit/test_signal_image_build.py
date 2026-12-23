@@ -140,12 +140,15 @@ class SignalImageBuildTests(unittest.TestCase):
     def test_base_missing_notice_and_requirements_mismatch_are_rejected(self):
         """Recipe structure does not silently drop a required notice or dependency pin."""
         original = copy.deepcopy(self.manifest)
-        for index, change in enumerate(('base', 'notices', 'requirements', 'escaped-from')):
+        changes = ('base', 'notices', 'notice-path', 'requirements', 'escaped-from')
+        for index, change in enumerate(changes):
             self.manifest = copy.deepcopy(original)
             if change == 'base':
                 self.manifest['base']['reference'] = 'python:latest'
             elif change == 'notices':
                 self.manifest['notices'].pop()
+            elif change == 'notice-path':
+                self.manifest['notices'][0]['context'] = 'src/model.keras'
             elif change == 'requirements':
                 (self.source / 'requirements.txt').write_text('different')
                 self.manifest['sources']['requirements.txt'] = record(
@@ -277,6 +280,16 @@ class SignalImageBuildTests(unittest.TestCase):
             "src/notices/Continuum-MIT.txt"})
         self.assertEqual((self.source / "image_inputs.json").read_bytes(), original)
         self.assertFalse(expected["distribution"]["publication_authorized"])
+
+    def test_changed_publisher_notice_preserves_only_failure_receipt(self):
+        """A changed license fails publisher preparation before the context is published."""
+        (self.repo / "LICENSE").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "Changed pinned input"):
+            self.publisher_inputs()
+        directory = self.root / "publisher-prepared"
+        failure = json.loads((directory / "failure.json").read_bytes())
+        self.assertEqual(failure["stage"], "prepare-publisher")
+        self.assertFalse((directory / "expected.json").exists())
 
     def test_publisher_build_role_uses_publisher_recipe_and_rejects_changed_prepared_role(self):
         """Prepared role and exact asset manifest must agree before admitting the builder."""
