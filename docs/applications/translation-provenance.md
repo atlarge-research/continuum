@@ -16,7 +16,7 @@ The images were built from a clean worktree at source commit `bfdd5f3e29e16c4325
 | Commit 2: publisher build contract | `bfdd5f3e29e16c43254937199d9139ad27294c49` | `make translation publisher image reproducible` |
 | Commit 3: deployed image selection | `f8b84a22b8bb7e10c2e3ae552af931027fe708f4` | `pin translation deployment images` |
 
-Commit 3 was made after publication, so it is not part of the image build context. It is the runtime-selection authority for the published pair.
+Commit 3 selected the published pair after the build.
 
 ## Published images
 
@@ -29,13 +29,7 @@ The current canonical images are maintainer-published in the personal Docker Hub
 
 The size values were recorded from `docker image inspect .Size` measurements of the local `linux/amd64` images before smoke testing. They are not compressed registry-transfer sizes. The release process recorded the release date but not a separate exact push-completion timestamp.
 
-The active runtime constants are in [`input/configuration/image_requirements.py`](../../input/configuration/image_requirements.py) and [`text_translation.py`](../../application/text_translation/text_translation.py). They define this flow:
-
-1. Continuum pulls each immutable external OCI index reference.
-2. The existing registry workflow retags the selected image into the run-local registry as `text_translation_publisher_en-nl-8aad73b-r1` or `text_translation_subscriber_en-nl-8aad73b-r1`.
-3. Publisher and subscriber deployments use those run-local references.
-
-The local names deliberately contain no Docker Hub owner. Moving the same reviewed artifacts between external namespaces therefore does not change experiment YAML or runtime role names. This document describes the runtime constants; it is not a second runtime configuration authority.
+The original [application](../../application/text_translation/text_translation.py) used local names `text_translation_publisher_en-nl-8aad73b-r1` and `text_translation_subscriber_en-nl-8aad73b-r1`. The current [descriptor](../../modules/benchmarks/text_translation/descriptor.py) keeps these names. R14 YAML must supply the [matched index and config digests](../../modules/benchmarks/text_translation/fixture.py). The [image mapping](../../input/configuration/image_requirements.py) selects the two Linux/amd64 manifests above. [Staging](../../infrastructure/pinned_image_registry.py) reads each manifest directly by digest and verifies its config. Keep the index digests in the experiment when checking the platform manifests independently.
 
 ## Model and tokenizer
 
@@ -128,7 +122,9 @@ This pinned English-to-Dutch pair is a maintained replacement with reproducibly 
 
 ## Licensing and remaining provenance limits
 
-The model and tokenizer attribution and Apache-2.0 license are recorded in the machine-readable model lock. Continuum source code is distributed under the repository's [`LICENSE`](../../LICENSE). The checked-in publisher corpus excerpt predates N-02, and the repository does not retain its exact import provenance or an application-local corpus license record; this document does not invent one.
+The [model lock](../../application/text_translation/src/subscriber/model.lock.json) records the model and tokenizer attribution. The [pinned model card](https://huggingface.co/Helsinki-NLP/opus-mt-en-nl/blob/8aad73b34ff36c090e7fc8a2eb7e2e7cca235d31/README.md) lists Apache-2.0. The repository [license](../../LICENSE) covers Continuum source code.
+
+The [53 English inputs](../../application/text_translation/src/publisher/src/crime_and_punishment.txt) are unchanged since `facf86ae`. They follow the opening of Part I, Chapter I of Fyodor Dostoyevsky’s *Crime and Punishment* in [Constance Garnett’s translation](https://www.gutenberg.org/ebooks/2554). After collapsing whitespace, the [comparison text](https://www.gutenberg.org/files/2554/2554-h/2554-h.htm) had one extra exclamation mark after “German hatter”. Use the checked-in lines and their original message boundaries for R14. The comparison identifies the passage. The exact import source and redistribution rights remain unverified.
 
 ## Certification boundary
 

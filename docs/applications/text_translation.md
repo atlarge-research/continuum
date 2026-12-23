@@ -23,4 +23,4 @@ buildctl --addr "$BUILDKIT_HOST" build \
   --output type=local,dest=.tmp/text-translation-reference
 ```
 
-Generation uses `RUN --network=none`. Check ordered text and identities in the ignored `reference.json` output. Elapsed times can change the file hash and supply no workload timing evidence. Keep model assets outside tracked source. The original thesis model and exact corpus import rights remain unresolved. Obtain separate review and approval before any publication.
+Generation uses `RUN --network=none`. Check ordered text and identities in the ignored `reference.json` output. Elapsed times can change the file hash and supply no workload timing evidence. Keep model assets outside tracked source. See the [corpus attribution and limits](translation-provenance.md#licensing-and-remaining-provenance-limits). The thesis model remains unverified. Obtain separate review and approval before any publication.
