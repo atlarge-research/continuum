@@ -79,6 +79,55 @@ Expect `phase_completed: infrastructure`, `guests: deleted`, `temporary_resource
 
 For early failures, read the CLI output. After VM creation, check the phase result, playbook output and `python-vm-<id>.json` observations where available. Keep them together and use [pinned SSH for diagnosis](vm_debugging_runbook.md). For benchmarks and retained runs see [results](cheatsheet.md#find-evidence) and [continuation and cleanup](../architecture/runtime_execution_pipeline.md#continuation-and-cleanup).
 
+## Run an external program
+
+Use a fresh private copy of the [one-guest setup](#run-one-qemu-guest), with a new allocation and output directory. This example runs [BusyBox 1.37.0](https://hub.docker.com/_/busybox) on a Jammy endpoint. It needs no Kubernetes cluster. Use non-secret arguments only. The lock and results record them.
+
+1. Copy the [endpoint profile](../../configs/profiles/software/endpoint-runtime.yaml) as `software.yaml`. Keep the two cores and 2 GiB. In `experiment.yaml` change the cluster ID to `endpoint-1`, its tier to `endpoint` and `run.targets` to `[infrastructure, software, benchmark]`.
+2. In `environment.yaml` set `provider.config.tools.regctl` to the absolute path of the Linux/amd64 [v0.11.6 binary](https://github.com/regclient/regclient/releases/tag/v0.11.6). Check its [SHA-256](../../infrastructure/pinned_image_registry.py). The coordinator needs anonymous TLS access to Docker Hub, the [pinned Distribution image](../../infrastructure/owned_registry.py) in its local Docker cache and an available [registry port](configuration_reference.md#configure-the-qemu-environment).
+3. Add this top-level block to `experiment.yaml`. The two digests identify the Linux/amd64 manifest and its configuration.
+
+```yaml
+benchmark:
+  id: external
+  type: ordinary_workload
+  assign_to:
+    match: {cluster: endpoint-1}
+  config:
+    argv: [/bin/echo, continuum-ordinary]
+    timeout_seconds: 15
+    image_pins:
+      workload:
+        source_ref: docker.io/library/busybox@sha256:aa0fa572d0630601cc88d8f42cd617c4703cef2448bef4a1dbfdcd7c64c39e8a
+        config_digest: sha256:6829467b9c16a1c6e24da47133fdfd63f0a297a39d39e3d642c3454b2d03ceb2
+```
+
+[Plan offline](#plan-two-vms-offline). Expect `infrastructure software benchmark` and `1 endpoint-1 2 2.0`. Repeat host admission and the same CLI command. On exit zero, the printed path ends in `result.json`. Check the guest UUID in `<base_path>/.continuum/state.json` against live inventory after teardown.
+
+Copy the entire invocation directory to private storage. Set `BUNDLE` to the copy and run this from the checkout.
+
+```sh
+python3 - "$BUNDLE" <<'PY'
+import sys
+from pathlib import Path
+from modules.benchmarks.result_bundle import load_result_bundle
+
+root = Path(sys.argv[1])
+result = load_result_bundle(root)
+print(result["outcome"], result["acceptance"], result["counts"])
+print(result["workload_cleanup"], result["deployment_teardown"])
+image, = result["observed_images"]
+print(image["vm_id"], image["manifest_digest"], image["config_digest"])
+print((root / "benchmark/workload.stdout").read_bytes())
+PY
+```
+
+Expect acceptance, VM 1 and both configured digests. The planned, started and completed counts are each one, the exit code is zero and stdout is `b'continuum-ordinary\n'`. Check that workload cleanup and requested deployment teardown succeeded. The [runtime measurement](../../modules/benchmarks/ordinary_workload/runtime.py) uses Docker’s start and finish times.
+
+To try the error path, repeat admission and the run with fresh paths and `argv: [/bin/false]`. The CLI exits one. Read the result path from the error run’s log. Expect `execution_failed`, zero completed, exit code one and failed acceptance. In `<base_path>/.continuum/state.json` the last completed phase is `software`. Check cleanup and teardown independently. If the registry port is busy, check for remaining containers or forwards and verify that the port is free before reuse.
+
+For a new measurement procedure, follow the [module contract](../architecture/software_module_architecture_plan.md#ownership-and-discovery). Use sibling `descriptor.py` and `runtime.py` files under `modules/benchmarks/<name>/`. Match `DESCRIPTOR.name` and `RUNTIME.procedure_id` to the YAML type. The [dispatch fixture](../../tests/unit/test_runtime_dispatch.py) shows how to test the binding. Keep cross-run analysis in the project.
+
 ## Resume image classification
 
 Use a new allocation. The development runner calls `continuum.py` three times. It retains the guests after infrastructure and software, then runs the benchmark and requests teardown.
