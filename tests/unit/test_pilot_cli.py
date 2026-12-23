@@ -16,7 +16,6 @@ from unittest.mock import patch
 import yaml
 
 import continuum
-from input import input as legacy_input
 from tests.unit.pilot_fixtures import pilot_case
 from modules.infrastructure.qemu import runtime
 from modules.pilot_execution import RetainedLegCompletion, RetainedLegFailure
@@ -109,13 +108,11 @@ assert not retired.intersection(sys.modules), retired.intersection(sys.modules)
                     self.subTest(name=name),
                     patch.dict(os.environ, {}, clear=True),
                     patch("modules.pilot_execution.prepare_invocation") as prepare,
-                    patch.object(legacy_input, "start") as legacy,
                     self.assertLogs(level="ERROR") as logs,
                 ):
                     self.assertEqual(continuum.cli([str(source)]), 1)
                     self.assertIn("invalid YAML", logs.output[0])
                     prepare.assert_not_called()
-                    legacy.assert_not_called()
 
     def test_canonical_cli_refuses_retired_run_flags_before_invocation(self):
 
@@ -130,26 +127,27 @@ assert not retired.intersection(sys.modules), retired.intersection(sys.modules)
                     with (
                         patch.dict(os.environ, {}, clear=True),
                         patch("modules.pilot_execution.prepare_invocation") as prepare,
-                        patch.object(legacy_input, "start") as legacy,
                         self.assertLogs(level="ERROR") as logs,
                     ):
                         self.assertEqual(continuum.cli([str(source)]), 1)
                     self.assertIn(key, logs.output[0])
                     prepare.assert_not_called()
-                    legacy.assert_not_called()
 
-    def test_runner_handoff_rejects_unpaired_or_nonadmitted_fields_before_legacy_parse(self):
-        """Private handoff scalars cannot select the legacy executor or stand alone."""
-        fields = {'CONTINUUM_PILOT_RUN_ID': 'a0000000000040008000000000000001',
-                  'CONTINUUM_PILOT_EXPECTED_LOCK_SHA256': 'sha256:'+'a'*64}
-        for environment in ({'CONTINUUM_PILOT_RUN_ID': fields['CONTINUUM_PILOT_RUN_ID']}, {'CONTINUUM_PILOT_ADMISSION': '/admission',
-                                    'CONTINUUM_PILOT_RUN_ID': fields['CONTINUUM_PILOT_RUN_ID']}):
-            with self.subTest(environment=environment), patch.dict(os.environ, environment,
-                                                                   clear=True), \
-                    patch.object(legacy_input, 'start') as legacy, \
-                    self.assertRaises(SystemExit):
-                continuum.cli(['experiment.yaml'])
-            legacy.assert_not_called()
+    def test_runner_handoff_requires_a_complete_set_of_fields(self):
+        """Refuse a handoff missing its lock or including an untrusted admission."""
+        run_id = "a0000000000040008000000000000001"
+        for environment in (
+            {"CONTINUUM_PILOT_RUN_ID": run_id},
+            {"CONTINUUM_PILOT_ADMISSION": "/admission", "CONTINUUM_PILOT_RUN_ID": run_id},
+        ):
+            with (
+                self.subTest(environment=environment),
+                patch.dict(os.environ, environment, clear=True),
+                patch.object(continuum, "_run_canonical") as run,
+                self.assertRaises(SystemExit),
+            ):
+                continuum.cli(["experiment.yaml"])
+            run.assert_not_called()
 
     def test_runner_cli_handoff_publishes_exact_nonce_and_real_fresh_phase_receipt(self):
         """The existing admitted CLI publishes the runner-selected invocation ID."""
@@ -171,20 +169,17 @@ assert not retired.intersection(sys.modules), retired.intersection(sys.modules)
         for delete in (False, True):
             with self.subTest(delete=delete):
                 fixture = pilot_case(self)
-                with patch.object(legacy_input, "start") as legacy:
-                    self.assertEqual(fixture.benchmark_continuation(
-                        ordinary=True, delete=delete, cli=True), 0)
-                legacy.assert_not_called()
+                self.assertEqual(fixture.benchmark_continuation(
+                    ordinary=True, delete=delete, cli=True), 0)
+
     def test_positional_fresh_phase_routes_publish_real_receipts_without_benchmark(self):
         for software in (False, True):
             for delete in (False, True):
                 with self.subTest(software=software, delete=delete):
                     fixture = pilot_case(self)
                     source = fixture.fresh_case(software=software, delete=delete)
-                    with patch.object(legacy_input, 'start') as legacy:
-                        self.assertEqual(fixture.invoke(installed_runtime=True, source=source,
-                                                        cli=True), 0)
-                    legacy.assert_not_called()
+                    self.assertEqual(fixture.invoke(
+                        installed_runtime=True, source=source, cli=True), 0)
                     fixture.runtime_load.assert_not_called()
                     self.assertNotIn('benchmark', fixture.events)
                     self.assertNotIn('preflight', fixture.events)
@@ -262,14 +257,10 @@ assert not retired.intersection(sys.modules), retired.intersection(sys.modules)
             with self.subTest(repository=repository):
                 fixture = pilot_case(self)
                 source = fixture.ordinary_endpoint(repository + "@sha256:" + "a" * 64)
-                with (
-                    patch.object(continuum, "_report_pilot_result", return_value=0) as report,
-                    patch.object(legacy_input, "start") as legacy,
-                ):
+                with patch.object(continuum, "_report_pilot_result", return_value=0) as report:
                     self.assertEqual(fixture.invoke(
                         installed_runtime=True, source=source, cli=True,
                     ), 0)
-                legacy.assert_not_called()
                 fixture.runtime_load.assert_called_once()
                 report.assert_called_once_with(fixture.record.directory)
                 self.assertEqual(fixture.record.benchmark.procedure_id, "ordinary_workload")
@@ -287,15 +278,13 @@ assert not retired.intersection(sys.modules), retired.intersection(sys.modules)
         self.assertEqual(run.call_args.args, ("case.yaml",))
         self.assertEqual(set(run.call_args.kwargs), {"repo_root", "attest_sshd", "output_dir"})
 
-    def test_ordinary_cli_routes_before_legacy_config(self):
+    def test_ordinary_cli_forwards_the_source_and_verbose_flag(self):
         with (
             patch.dict(os.environ, {}, clear=True),
             patch.object(continuum, "_run_canonical", return_value=0) as run,
-            patch.object(legacy_input, "start") as legacy,
         ):
             self.assertEqual(continuum.cli(["experiment.yml", "-v"]), 0)
         run.assert_called_once_with("experiment.yml", output_dir=None, verbose=True, handoff={})
-        legacy.assert_not_called()
 
     def test_selected_tools_fail_at_the_cli_before_host_observation(self):
         """Missing and unsafe tool paths must fail before contacting any owner."""
@@ -339,16 +328,14 @@ assert not retired.intersection(sys.modules), retired.intersection(sys.modules)
                     self.assertRaises(SystemExit):
                 continuum.cli(["experiment.yml"])
 
-    def test_canonical_failure_cannot_fall_through_to_legacy(self):
+    def test_canonical_failure_reports_the_input_error(self):
         with (
             patch.dict(os.environ, {}, clear=True),
             patch.object(continuum, "_run_canonical", side_effect=ValueError("bad inputs")),
-            patch.object(legacy_input, "start") as legacy,
             self.assertLogs(level="ERROR") as logs,
         ):
             self.assertEqual(continuum.cli(["experiment.yml"]), 1)
         self.assertIn("bad inputs", logs.output[0])
-        legacy.assert_not_called()
 
     def test_receipt_acceptance_controls_exit(self):
         result_path = Path("/evidence/result.json")

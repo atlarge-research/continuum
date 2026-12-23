@@ -291,6 +291,27 @@ class ResolvedExperimentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "benchmark: must be a mapping"):
             self.resolve()
 
+    def test_resume_preparation_requires_a_boolean_and_infrastructure_only(self):
+        """Refuse ambiguous resume preparation before planning a deployment."""
+        run = self.experiment["run"]
+        with mock.patch.dict(run, targets=["infrastructure"], prepare_for_resume="true"):
+            with self.assertRaisesRegex(ValueError, "prepare_for_resume: must be boolean"):
+                self.resolve()
+        run["prepare_for_resume"] = True
+        with self.assertRaisesRegex(ValueError, "prepare_for_resume:.*infrastructure-only"):
+            self.resolve()
+
+    def test_each_selector_clause_must_match_and_only_software_allows_a_union(self):
+        """A valid clause cannot mask an empty one or broaden a benchmark assignment."""
+        module = self.software["software"]["modules"][0]
+        union = {"any_of": [{"cluster": "cloud-1"}, {"cluster": "missing"}]}
+        with mock.patch.dict(module, assign_to=union):
+            with self.assertRaisesRegex(ValueError, "missing.*matches no resources"):
+                self.resolve()
+        self.experiment["benchmark"]["assign_to"] = union
+        with self.assertRaisesRegex(ValueError, r"benchmark\.assign_to\.any_of: unexpected"):
+            self.resolve()
+
     def test_selected_modules_need_explicit_options_and_mapping_tags(self):
         """Reject null benchmark fields and a missing software configuration."""
         benchmark = self.experiment["benchmark"]
@@ -298,6 +319,9 @@ class ResolvedExperimentTests(unittest.TestCase):
             with self.subTest(key=key), mock.patch.dict(benchmark, {key: None}):
                 with self.assertRaisesRegex(ValueError, rf"benchmark\.{key}: must be a mapping"):
                     self.resolve()
+        with mock.patch.dict(benchmark, tags={"role": "writer"}):
+            with self.assertRaisesRegex(ValueError, r"benchmark\.tags\.role:.*namespaced"):
+                self.resolve()
         del self.software["software"]["modules"][0]["config"]
         with self.assertRaisesRegex(ValueError, "config: must be a mapping"):
             self.resolve()

@@ -4,9 +4,9 @@ import unittest
 from pathlib import Path
 
 from input.configuration import (
-    infrastructure_schema_validation,
     provider_schema_validation,
     run_schema_validation,
+    validation_utils,
 )
 
 
@@ -15,10 +15,6 @@ class SchemaValidationTests(unittest.TestCase):
         self.path = Path("/tmp/schema-validation.yaml")
         self.allowed_targets = {"infrastructure", "software", "application"}
         self.allowed_registry_refresh_modes = {"missing", "all"}
-        self.allowed_tiers = ("cloud", "edge", "endpoint")
-        self.network_override_keys = {"cloud_latency_avg", "cloud_location"}
-        self.network_override_numeric_keys = ("cloud_latency_avg",)
-        self.network_override_string_keys = ("cloud_location",)
 
     def test_validate_run_normalizes_and_defaults_registry_refresh(self):
         run = {"targets": [" infrastructure ", "software"]}
@@ -125,127 +121,35 @@ class SchemaValidationTests(unittest.TestCase):
         self.assertIn("run.registry_refresh", str(exc.exception))
         self.assertIn("must be one of all, missing", str(exc.exception))
 
-    def test_validate_infrastructure_rejects_legacy_registry_refresh_location(self):
-        infrastructure = {"registry_refresh": "all", "clusters": []}
-        with self.assertRaises(ValueError) as exc:
-            infrastructure_schema_validation.validate_infrastructure(
-                infrastructure,
-                self.path,
-                "infrastructure",
-                self.allowed_tiers,
-                self.network_override_keys,
-                self.network_override_numeric_keys,
-                self.network_override_string_keys,
-                1,
-                1.0,
-                1.0,
-                0.0,
-                lambda clusters: [],
-            )
-        self.assertIn("infrastructure.registry_refresh", str(exc.exception))
-        self.assertIn("use run.registry_refresh", str(exc.exception))
+    def test_is_finite_number_accepts_only_finite_builtin_numbers(self):
+        """Large integers stay finite regardless of floating-point range."""
+        for value in (0, -1, 0.5, -0.5, 10**1000):
+            with self.subTest(value_type=type(value).__name__):
+                self.assertTrue(validation_utils.is_finite_number(value))
 
-    def test_validate_infrastructure_normalizes_clusters_and_resources(self):
-        calls = []
-
-        def build_resources(clusters):
-            calls.append(clusters)
-            return [{"vm_id": 1, "cluster_id": "cloud-1"}]
-
-        infrastructure = {
-            "clusters": [
-                {
-                    "id": " cloud-1 ",
-                    "tier": "cloud",
-                    "resources": {
-                        "vms": {
-                            "count": 1,
-                            "spec": {"cores": 2, "memory_gb": 4, "cpu_quota": 1},
-                        }
-                    },
-                }
-            ]
-        }
-        infrastructure_schema_validation.validate_infrastructure(
-            infrastructure,
-            self.path,
-            "infrastructure",
-            self.allowed_tiers,
-            self.network_override_keys,
-            self.network_override_numeric_keys,
-            self.network_override_string_keys,
-            1,
-            1.0,
-            1.0,
-            0.0,
-            build_resources,
+        invalid_values = (
+            True,
+            False,
+            None,
+            "1",
+            object(),
+            float("inf"),
+            float("-inf"),
+            float("nan"),
         )
-        self.assertEqual(infrastructure["clusters"][0]["id"], "cloud-1")
-        self.assertEqual(infrastructure["clusters"][0]["resources"]["vms"]["spec"]["cores"], 2)
-        self.assertEqual(
-            infrastructure["network"],
-            {"emulation": False, "wireless_preset": "4g", "overrides": {}},
-        )
-        self.assertEqual(infrastructure["resources"], [{"vm_id": 1, "cluster_id": "cloud-1"}])
-        self.assertEqual(len(calls), 1)
+        for value in invalid_values:
+            with self.subTest(value_type=type(value).__name__, value=value):
+                self.assertFalse(validation_utils.is_finite_number(value))
 
-    def test_validate_infrastructure_rejects_null_network(self):
-        infrastructure = {
-            "clusters": [
-                {
-                    "id": "cloud-1",
-                    "tier": "cloud",
-                    "resources": {"vms": {"count": 0, "spec": {}}},
-                }
-            ],
-            "network": None,
-        }
-        with self.assertRaises(ValueError) as exc:
-            infrastructure_schema_validation.validate_infrastructure(
-                infrastructure,
-                self.path,
-                "infrastructure",
-                self.allowed_tiers,
-                self.network_override_keys,
-                self.network_override_numeric_keys,
-                self.network_override_string_keys,
-                1,
-                1.0,
-                1.0,
-                0.0,
-                lambda clusters: [],
-            )
-        self.assertIn("infrastructure.network", str(exc.exception))
-        self.assertIn("must be a mapping", str(exc.exception))
+    def test_float_representability_rejects_only_unrepresentable_numbers(self):
+        """Fields converted to floats must fit the target representation."""
+        for value in (0, -1, 0.5, -0.5, 10**100):
+            with self.subTest(value=value):
+                self.assertTrue(validation_utils.is_float_representable_number(value))
 
-    def test_validate_infrastructure_rejects_null_network_overrides(self):
-        infrastructure = {
-            "clusters": [
-                {
-                    "id": "cloud-1",
-                    "tier": "cloud",
-                    "resources": {"vms": {"count": 0, "spec": {}}},
-                }
-            ],
-            "network": {"overrides": None},
-        }
-        with self.assertRaises(ValueError) as exc:
-            infrastructure_schema_validation.validate_infrastructure(
-                infrastructure,
-                self.path,
-                "infrastructure",
-                self.allowed_tiers,
-                self.network_override_keys,
-                self.network_override_numeric_keys,
-                self.network_override_string_keys,
-                1,
-                1.0,
-                1.0,
-                0.0,
-                lambda clusters: [],
-            )
-        self.assertIn("infrastructure.network.overrides", str(exc.exception))
-        self.assertIn("must be a mapping", str(exc.exception))
+        for value in (True, None, "1", float("inf"), float("nan"), 10**400):
+            with self.subTest(value=value):
+                self.assertFalse(validation_utils.is_float_representable_number(value))
 
     def test_validate_provider_rejects_invalid_ip_middle(self):
         provider = {
