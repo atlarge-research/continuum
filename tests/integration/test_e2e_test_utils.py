@@ -19,6 +19,7 @@ from infrastructure.qemu import qemu
 from input.configuration import yaml_io
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
+from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks.result_bundle import write_result_bundle
 from scripts.test.support import e2e_utils as test_utils, result_files
 from tests.unit import test_benchmark_result_bundle as bundle_fixture
@@ -377,6 +378,14 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
         self.assertNotEqual(receipt['run_id'], json.loads(
             (previous / 'deployment_state.json').read_bytes())['deployment_id'])
         self.assertTrue(result.exists())
+        leg = previous / 'retained_leg.json'
+        original = leg.read_bytes()
+        pin = receipt['deployment_state']
+        pin['size'] = float(pin['size'])
+        leg.write_bytes(canonical_json(receipt)+b'\n')
+        with self.assertRaises(ValueError):
+            read_retained_phase_result(previous, prepared, run_id=previous.name)
+        leg.write_bytes(original)
         (previous / 'deployment_state.json').write_bytes(b'{}\n')
         with self.assertRaises(ValueError):
             read_retained_phase_result(previous, prepared, run_id=previous.name)
@@ -414,6 +423,24 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
         failure = test_utils.detect_canonical_success('', 'primary error', 23, context)
         self.assertFalse(failure[0])
         self.assertIn('Exit code 23', failure[1])
+
+    def test_zero_exit_requires_an_explicit_consistent_phase_outcome(self):
+        """A missing failure field or a failed writer's marker cannot attest success."""
+        path, context = self._fresh_phase()
+        document = json.loads(path.read_bytes())
+        missing = document.copy()
+        del missing['primary_failure_type']
+        pin = document['deployment_state']
+        for field, receipt in (
+            ('failure', missing),
+            ('network', {**document, 'network_validation_missing': True}),
+            ('replay', {**document, 'replay_validation_missing': True}),
+            ('state size', {**document, 'deployment_state': {**pin, 'size': float(pin['size'])}}),
+        ):
+            with self.subTest(field=field):
+                path.write_bytes(canonical_json(receipt)+b'\n')
+                passed, _, _ = test_utils.detect_canonical_success(str(path)+'\n', '', 0, context)
+                self.assertFalse(passed)
 
     def test_zero_exit_and_valid_receipt_cannot_override_failed_hosts_on_either_stream(self):
         """Inspect every play even when the last recap is clean."""

@@ -504,6 +504,11 @@ class PilotExecutionTests(PilotCase):
         read = lambda: pilot_execution.read_fresh_phase_result(
             result.directory, prepared, run_id=result.run_id)
         self.assertEqual(read()['replay_validation'], expected)
+        wrong_size = {**expected, 'size': float(expected['size'])}
+        receipt_path.write_bytes(canonical_json({**receipt, 'replay_validation': wrong_size})+b'\n')
+        with self.assertRaisesRegex(ValueError, 'replay_validation'):
+            read()
+        receipt_path.write_bytes(canonical_json(receipt)+b'\n')
         replay.unlink()
         with self.assertRaises(FileNotFoundError):
             read()

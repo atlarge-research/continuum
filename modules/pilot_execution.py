@@ -957,43 +957,56 @@ def _successful_leg(run_id, lock, phase, *, delete):
     }
 
 
+def _matches_file_pin(pin, filename, raw):
+    """JSON floats and booleans can compare equal to an integer byte count."""
+    return pin == _file_pin(filename, raw) and is_int(pin['size'])
+
+
+def _phase_snapshot(directory, prepared, run_id, filename):
+    """Match the immutable lock and state shared by both phase receipts."""
+    if directory.resolve(strict=True) != directory:
+        raise ValueError('phase result requires a canonical directory')
+    _, receipt = _retained_document(directory / filename)
+    lock, _ = _retained_document(directory / 'experiment_lock.json')
+    state_raw, state = _retained_document(directory / 'deployment_state.json')
+    experiment = prepared.experiment
+    if lock != prepared.serialized:
+        raise ValueError('phase result differs from the expected lock')
+    if (state.get('kind') != 'ContinuumState'
+        or not is_int(state.get('schema_version')) or state['schema_version'] != 3
+        or state.get('phase_completed') != experiment.run.targets[-1]
+        or state.get('resume_fingerprint') != prepared.resume_fingerprint):
+        raise ValueError('phase deployment state differs')
+    expected = _successful_leg(run_id, lock, experiment.run.targets[-1],
+                               delete=experiment.provider.config['delete_on_exit'])
+    expected['deployment_state'] = _file_pin('deployment_state.json', state_raw)
+    return receipt, expected, state.get('deployment_id')
+
+
 def read_fresh_phase_result(directory, prepared, *, run_id):
     """Read the exact saved fresh-phase receipt, lock and bound state without effects."""
     directory = Path(directory)
-    if directory.resolve(strict=True) != directory:
-        raise ValueError('fresh phase result requires a canonical directory')
-    _receipt_raw, receipt = _retained_document(directory/'phase_leg.json')
-    lock_raw, _lock = _retained_document(directory/'experiment_lock.json')
-    state_raw, state = _retained_document(directory/'deployment_state.json')
-    if lock_raw != prepared.serialized:
-        raise ValueError('fresh phase result differs from the expected lock')
-    targets = prepared.experiment.run.targets
-    delete = prepared.experiment.provider.config['delete_on_exit']
-    teardown = 'succeeded' if delete else 'not_requested'
-    expected = {
-        **_successful_leg(run_id, lock_raw, targets[-1], delete=delete),
-        'kind': 'ContinuumPhaseLeg', 'requested_targets': list(targets),
-        'deployment_teardown': {'requested': delete, 'status': teardown},
-        'deployment_state': _file_pin('deployment_state.json', state_raw),
-    }
-    valid = (
-        targets in (('infrastructure',), ('infrastructure', 'software')),
-        not prepared.experiment.run.prepare_for_resume,
-        prepared.experiment.run.required_prior_phase is None,
-        is_int(receipt.get('schema_version')),
-        isinstance(receipt.get('deployment_teardown', {}).get('requested'), bool),
-        all(receipt.get(key) == value for key, value in expected.items()),
-        state.get('kind') == 'ContinuumState', is_int(state.get('schema_version')),
-        state.get('schema_version') == 3, state.get('deployment_id') == expected['run_id'],
-        state.get('phase_completed') == targets[-1],
-        state.get('resume_fingerprint') == prepared.resume_fingerprint,
-    )
-    if not all(valid):
+    receipt, expected, deployment_id = _phase_snapshot(
+        directory, prepared, run_id, 'phase_leg.json')
+    experiment = prepared.experiment
+    targets = experiment.run.targets
+    if (targets not in (('infrastructure',), ('infrastructure', 'software'))
+        or experiment.run.prepare_for_resume or experiment.run.required_prior_phase is not None):
+        raise ValueError('unsupported fresh phase result')
+    delete = experiment.provider.config['delete_on_exit']
+    expected.update(kind='ContinuumPhaseLeg', requested_targets=list(targets),
+                    deployment_teardown={'requested': delete,
+                                         'status': 'succeeded' if delete else 'not_requested'})
+    # Fresh readback permits extra metadata, but never a failed writer's missing-file flag.
+    observed = {key: receipt[key] for key in expected if key in receipt}
+    if (deployment_id != expected['run_id']
+        or 'network_validation_missing' in receipt or 'replay_validation_missing' in receipt
+        or canonical_json(observed) != canonical_json(expected)):
         raise ValueError('fresh phase outcome, identity, state or cleanup differs')
-    for _role, filename in _fresh_network_artifacts(prepared.experiment):
-        raw = _private_bytes(directory/filename)
-        if (receipt.get(filename.removesuffix('.json')) != _file_pin(filename, raw)
-                or not _network_complete(filename, raw)):
+    for _role, filename in _fresh_network_artifacts(experiment):
+        raw = _private_bytes(directory / filename)
+        if (not _matches_file_pin(receipt.get(filename.removesuffix('.json')), filename, raw)
+            or not _network_complete(filename, raw)):
             raise ValueError('fresh phase '+filename+' evidence differs')
     return receipt
 
@@ -1443,28 +1456,12 @@ def _check_expected_state(admission, expected):
 
 def read_retained_phase_result(directory, prepared, *, run_id):
     """Validate an immutable retained leg snapshot without touching live guests."""
-    directory = Path(directory)
-    if directory.resolve(strict=True) != directory:
-        raise ValueError('retained phase result requires a canonical directory')
-    _raw, receipt = _retained_document(directory / 'retained_leg.json')
-    lock, _ = _retained_document(directory / 'experiment_lock.json')
-    state_raw, state = _retained_document(directory / 'deployment_state.json')
-    expected = {
-        **_successful_leg(run_id, prepared.serialized, prepared.experiment.run.targets[-1],
-                          delete=False),
-        'kind': 'ContinuumRetainedLeg',
-        'same_source_revision': 'operator-precondition',
-        'deployment_state': _file_pin('deployment_state.json', state_raw),
-    }
-    if (lock != prepared.serialized or receipt != expected
-        or not is_int(receipt.get('schema_version'))
-        or state.get('kind') != 'ContinuumState' or not is_int(state.get('schema_version'))
-        or state.get('schema_version') != 3
-        or state.get('phase_completed') != expected['phase_completed']
-        or state.get('resume_fingerprint') != prepared.resume_fingerprint
-        or prepared.experiment.provider.config['delete_on_exit'] is not False):
+    receipt, expected, deployment_id = _phase_snapshot(
+        Path(directory), prepared, run_id, 'retained_leg.json')
+    expected.update(kind='ContinuumRetainedLeg', same_source_revision='operator-precondition')
+    if (prepared.experiment.provider.config['delete_on_exit'] is not False
+        or canonical_json(receipt) != canonical_json(expected)):
         raise ValueError('retained outcome, state snapshot, lock or cleanup differs')
-    deployment_id = state.get('deployment_id')
     if not isinstance(deployment_id, str) or str(UUID(deployment_id)) != deployment_id:
         raise ValueError('retained snapshot lacks a deployment identity')
     if prepared.experiment.run.targets == ('infrastructure',):
@@ -1516,8 +1513,8 @@ def _admit_prior_software(experiment, prepared, state, admission, directory, ima
                 or any(receipt.get(key) != value for key, value in expected.items())):
                 continue
             snapshot = _private_bytes(source / 'deployment_state.json')
-            pin = _file_pin('deployment_state.json', snapshot)
-            if snapshot != state_raw or receipt.get('deployment_state') != pin:
+            if snapshot != state_raw or not _matches_file_pin(
+                    receipt.get('deployment_state'), 'deployment_state.json', snapshot):
                 raise ValueError('software predecessor state snapshot differs')
             copies = {'software_leg.json': raw, 'software_state.json': snapshot}
             if filename == "phase_leg.json":
@@ -1538,7 +1535,7 @@ def _admit_prior_software(experiment, prepared, state, admission, directory, ima
                     network_raw = _private_bytes(source / filename)
                     key = filename.removesuffix('.json')
                     if (not _network_complete(filename, network_raw, canonical=True)
-                        or receipt[key] != _file_pin(filename, network_raw)
+                        or not _matches_file_pin(receipt[key], filename, network_raw)
                         or network_raw != _private_bytes(root / filename)):
                         raise ValueError("fresh software network predecessor differs")
                     copies['software_'+filename] = network_raw
