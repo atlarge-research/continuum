@@ -4,6 +4,7 @@ from dataclasses import replace
 from contextlib import contextmanager
 import base64
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -780,8 +781,11 @@ class QemuRuntimeTests(unittest.TestCase):
                 source.write_text(yaml.safe_dump(body), encoding='utf-8')
             archive = root/'node.tar.gz'
             archive.write_bytes(b'first artifact')
+            source_key = 'rm_k8s_binary_override_tarball_path'
+            pin_key = 'rm_kubecontrol_node_archive_sha256'
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             recipe = _recipe(('modules/software/kubecontrol/base.yml',), {
-                'rm_k8s_binary_override_tarball_path': str(archive),
+                source_key: str(archive), pin_key: digest,
             })
             experiment = _with_kubernetes(_experiment(Path('/allocation')))
             launch = runtime.plan(experiment, (HostCapacity('local', (1, 2)),),
@@ -794,11 +798,46 @@ class QemuRuntimeTests(unittest.TestCase):
                 )
 
             before = metadata()
-            self.assertIn({'path': 'node.tar.gz', 'sha256': qemu._file_digest(archive)},
+            self.assertIn({'path': 'node.tar.gz', 'sha256': digest},
                           before['base_install_fingerprints'])
-            archive.write_bytes(b'changed artifact, identical scalar recipe variables')
+            other = root/'other.tar.gz'
+            other.write_bytes(b'unrelated file')
+            archive.write_bytes(other.read_bytes())
+            with self.subTest(fault='replacement'), self.assertRaisesRegex(ValueError, 'pin'):
+                metadata()
+            new_pin = hashlib.sha256(other.read_bytes()).hexdigest()
+            admitted = {source_key: str(archive), pin_key: new_pin}
+            launch.config['qemu_base_recipes'] = {name: _recipe(recipe.playbooks, admitted)}
             self.assertNotEqual(before['base_install_fingerprints'],
                                 metadata()['base_install_fingerprints'])
+            with self.subTest(fault='missing pin'), self.assertRaisesRegex(ValueError, 'pin'):
+                qemu.validate_base_recipe_sources(
+                    launch.config, _recipe(recipe.playbooks, {source_key: str(archive)}))
+            for link in (archive.symlink_to, archive.hardlink_to):
+                archive.unlink()
+                link(other)
+                with self.subTest(link=link), self.assertRaisesRegex(ValueError, 'archive'):
+                    metadata()
+            archive.unlink()
+            archive.write_bytes(other.read_bytes())
+            for path in (str(root)+'/./node.tar.gz', '{{ "'+str(archive)+'" }}'):
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, 'archive'):
+                    qemu.validate_base_recipe_sources(
+                        launch.config, _recipe(recipe.playbooks, {**admitted, source_key: path}))
+            playbook = root/recipe.playbooks[0]
+            original = playbook.read_bytes()
+            for override in ({source_key: str(other)}, {pin_key: digest}):
+                playbook.write_text(yaml.safe_dump([{'hosts': 'all', 'roles': [
+                    {'role': 'kubecontrol_node', 'vars': override},
+                ]}]))
+                with self.subTest(override=override), self.assertRaisesRegex(ValueError, 'archive'):
+                    metadata()
+            playbook.write_text(yaml.safe_dump([{
+                'hosts': 'all', 'vars': {pin_key: digest}, 'roles': ['kubecontrol_node'],
+            }]))
+            with self.assertRaisesRegex(ValueError, 'artifact inputs'):
+                metadata()
+            playbook.write_bytes(original)
             archive.unlink()
             with self.assertRaisesRegex(RuntimeError, 'required QEMU base input'):
                 metadata()

@@ -542,7 +542,8 @@ def _canonical_source_closure(config, playbooks, variables):
             raise ValueError("Unsupported base role entrypoint format")
         return alternate if not candidate.exists() and alternate.exists() else candidate
 
-    artifact_keys = {"rm_containerd_setup_config_src", "rm_k8s_binary_override_tarball_path"}
+    artifact_keys = {"rm_containerd_setup_config_src", "rm_k8s_binary_override_tarball_path",
+                     "rm_kubecontrol_node_archive_sha256"}
 
     def source_variables(value, *, artifact_inputs=False):
         if not isinstance(value, dict):
@@ -881,6 +882,21 @@ def _resolved_recipe_value(value, context, label):
         raise RuntimeError("Cannot resolve QEMU base recipe %s: %s" % (label, exc)) from exc
 
 
+def _node_archive_source(variables, overrides):
+    """Use only the literal path and pin admitted by the Kubernetes software module."""
+    path_key = "rm_k8s_binary_override_tarball_path"
+    pin_key = "rm_kubecontrol_node_archive_sha256"
+    path = variables.get(path_key)
+    digest = variables.get(pin_key)
+    if (not isinstance(path, str) or overrides.get(path_key, path) != path
+        or any(token in path for token in ("{{", "{%", "{#"))):
+        raise ValueError("Kubernetes node archive requires the admitted literal path")
+    if (not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
+        or overrides.get(pin_key, digest) != digest):
+        raise ValueError("Kubernetes node archive requires its admitted pin")
+    return path
+
+
 def _copied_base_recipe_inputs(config, roles, variables=None):
     """Return required copied files and values actually consumed by these roles."""
     canonical = variables is not None
@@ -922,8 +938,12 @@ def _copied_base_recipe_inputs(config, roles, variables=None):
         if (name in {"k8s_binary_override", "kubecontrol_node"} and canonical
             and key not in variables and key not in overrides):
             raise RuntimeError(f"Canonical base requires explicit admitted {key}")
-        value = overrides.get(key, variables.get(key, defaults.get(key)))
-        resolved = _resolved_recipe_value(value, {**context, **overrides}, key)
+        node_archive = canonical and name == "kubecontrol_node"
+        if node_archive:
+            resolved = _node_archive_source(variables, overrides)
+        else:
+            value = overrides.get(key, variables.get(key, defaults.get(key)))
+            resolved = _resolved_recipe_value(value, {**context, **overrides}, key)
         if name == "kubeedge_prereqs":
             inputs["kubeedge_repo_major_minor"] = resolved
             continue
@@ -937,6 +957,9 @@ def _copied_base_recipe_inputs(config, roles, variables=None):
         try:
             if not os.path.isfile(source):
                 raise OSError("not a regular file")
+            if node_archive and (str(Path(source).resolve(strict=True)) != resolved
+                                 or os.stat(source).st_nlink != 1):
+                raise ValueError("Kubernetes node archive path must be canonical and single-link")
             # Validate readability now, before ANY owner-cache operation.
             with open(source, "rb") as filep:
                 filep.read(1)
@@ -1115,6 +1138,12 @@ def _expected_base_image_metadata(config, machines, raw_base_name, timezone=None
     fingerprints = _base_install_fingerprints(
         config, fingerprint_playbooks, additional_files=source_files, roles=roles)
     if variables is not None:
+        if any(name == "kubecontrol_node" for name, _, _ in roles):
+            archive = variables["rm_k8s_binary_override_tarball_path"]
+            pin = {"path": os.path.relpath(archive, config["base"]),
+                   "sha256": variables["rm_kubecontrol_node_archive_sha256"]}
+            if pin not in fingerprints:
+                raise ValueError("Kubernetes node archive differs from the admitted pin")
         recipe_inputs["canonical_variables"] = _base_cache_variables(config, variables, fingerprints)
     return {
         "schema_version": 1,
