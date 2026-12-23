@@ -1,6 +1,5 @@
 """Offline routing checks for the staged normal Continuum CLI."""
 
-import argparse
 from contextlib import redirect_stdout
 from dataclasses import replace
 import json
@@ -26,6 +25,52 @@ from input.configuration.resolved_lock import prepare_lock
 
 
 class PilotCLITests(unittest.TestCase):
+    def test_plan_inspects_the_template_without_execution(self):
+        """Show selected targets and resources, including the per-vCPU quota."""
+        source = Path(__file__).resolve().parents[2] / "configs/experiments/template.yaml"
+        output = io.StringIO()
+        with (patch.dict(os.environ, {}, clear=True), redirect_stdout(output),
+              patch.object(continuum, "_run_canonical") as run):
+            self.assertEqual(continuum.cli(["--plan", str(source)]), 0)
+            with tempfile.TemporaryDirectory() as work, self.assertLogs(level="ERROR"):
+                invalid = Path(work) / "invalid.yaml"
+                invalid.write_text("invalid: [")
+                self.assertEqual(continuum.cli(["--plan", str(invalid)]), 1)
+            run.assert_not_called()
+            prepared = prepare_lock(resolve_experiment(source))
+        self.assertEqual(output.getvalue().splitlines(), [
+            "Planned phases infrastructure software",
+            "VM Cluster vCPUs GiB Quota",
+            "1 'cloud-1' 4 16.0 1.0",
+            "2 'endpoint-1' 1 2.0 0.5",
+            "Resume fingerprint " + prepared.resume_fingerprint,
+        ])
+
+    def test_plan_keeps_each_cluster_on_one_line(self):
+        """Escape control characters in user-supplied names."""
+        source = pilot_case(self).fresh_case()
+        document = yaml.safe_load(source.read_text())
+        document["infrastructure"]["clusters"][0]["id"] = "cloud\nrow\x1b[2J"
+        source.write_text(yaml.safe_dump(document))
+        with patch.dict(os.environ, {}, clear=True), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(continuum.cli(["--plan", str(source)]), 0)
+        self.assertEqual(output.getvalue().splitlines()[2], r"1 'cloud\nrow\x1b[2J' 2 2.0 1.0")
+
+    def test_plan_rejects_launch_options_and_runner_handoffs(self):
+        """A planning invocation cannot be mistaken for an execution."""
+        handoff = {
+            "CONTINUUM_PILOT_RUN_ID": "a0000000000040008000000000000001",
+            "CONTINUUM_PILOT_EXPECTED_LOCK_SHA256": "sha256:" + "a" * 64,
+        }
+        for options, environment in ((["--plan", "--output-dir", "out"], {}),
+                                     (["--plan"], handoff), (["--pla"], {})):
+            with (self.subTest(options=options), patch.dict(os.environ, environment, clear=True),
+                  patch.object(continuum, "_run_canonical") as run,
+                  patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as exc):
+                continuum.cli([*options, "experiment.yaml"])
+            self.assertEqual(exc.exception.code, 2)
+            run.assert_not_called()
+
     def test_fresh_process_canonical_failure_does_not_import_compatibility_runtime(self):
         """Exercise real coordinator imports without an earlier test warming sys.modules."""
         script = """

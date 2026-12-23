@@ -6,6 +6,7 @@ Use the [walkthrough](developer_walkthrough.md) to create a private example, the
 
 ```sh
 python3 continuum.py --help
+python3 continuum.py --plan configs/experiments/template.yaml
 python3 scripts/test/run_tests.py --list-suites
 env PYTHONPATH=. python3 -m unittest tests.integration.test_example_configs
 scripts/test/run_cloud_static_audit.sh

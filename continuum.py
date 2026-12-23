@@ -1,9 +1,4 @@
-"""\
-Entry file for the benchmark.
-Parse the config file, and continue from there on.
-
-Check the documentation and help for more information.
-"""
+"""Plan or run a composed Continuum experiment."""
 
 import argparse
 import hashlib
@@ -13,24 +8,20 @@ import sys
 from pathlib import Path
 
 
-def make_wide(formatter, w=120, h=36):
-    """Return a wider HelpFormatter
+def _show_plan(source):
+    """Show the resolved request without checking hosts or creating an invocation."""
+    # Keep --help usable before the framework dependencies are installed.
+    # pylint: disable=import-outside-toplevel
+    from input.configuration.resolve_experiment import resolve_experiment
+    from input.configuration.resolved_lock import prepare_lock
 
-    Args:
-        formatter (HelpFormatter): Format class for Python Argparse
-        w (int, optional): Width of Argparse output. Defaults to 120.
-        h (int, optional): Max help positions for Argparse output. Defaults to 36.
-
-    Returns:
-        formatter: Format class for Python Argparse, possibly with updated output sizes
-    """
-    try:
-        kwargs = {"width": w, "max_help_position": h}
-        formatter(None, **kwargs)
-        return lambda prog: formatter(prog, **kwargs)
-    except TypeError:
-        print("Argparse help formatter failed, falling back.")
-        return formatter
+    prepared = prepare_lock(resolve_experiment(Path(source)))
+    print("Planned phases", *prepared.plan.targets)
+    print("VM Cluster vCPUs GiB Quota")
+    for vm in prepared.experiment.infrastructure.resources:
+        print(vm.vm_id, repr(vm.cluster_id), vm.spec.cores, vm.spec.memory_gb, vm.spec.cpu_quota)
+    print("Resume fingerprint", prepared.resume_fingerprint)
+    return 0
 
 
 def _report_pilot_result(result_path):
@@ -132,10 +123,13 @@ def _run_canonical(source, *, output_dir=None, verbose=False, handoff=None):
 def cli(argv=None):
     """Run a canonical composed experiment through the installed coordinator."""
     parser_obj = argparse.ArgumentParser(
-        formatter_class=make_wide(argparse.HelpFormatter, w=120, h=500)
+        description="Plan offline with --plan. By default run the experiment on its hosts.",
+        allow_abbrev=False,
     )
     parser_obj.add_argument("config", help="canonical experiment YAML")
-    parser_obj.add_argument("--output-dir", help="separate private invocation output root")
+    mode = parser_obj.add_mutually_exclusive_group()
+    mode.add_argument("--plan", action="store_true", help="show phases and VMs without launching")
+    mode.add_argument("--output-dir", help="separate private invocation output root")
     parser_obj.add_argument("-v", "--verbose", action="store_true")
     arguments = parser_obj.parse_args(argv)
     if "CONTINUUM_PILOT_ADMISSION" in os.environ:
@@ -152,7 +146,11 @@ def cli(argv=None):
         handoff = {"run_id": run_id, "expected_lock_sha256": expected_lock}
         if expected_state is not None:
             handoff["expected_state_sha256"] = expected_state
+    if arguments.plan and handoff:
+        parser_obj.error("--plan cannot consume a runner handoff")
     try:
+        if arguments.plan:
+            return _show_plan(arguments.config)
         return _run_canonical(arguments.config, output_dir=arguments.output_dir,
                               verbose=arguments.verbose, handoff=handoff)
     except Exception as exc:  # pylint: disable=broad-exception-caught

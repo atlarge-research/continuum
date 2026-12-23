@@ -14,31 +14,25 @@ python3 continuum.py --help
 
 ## Plan two VMs offline
 
-Inspect the [template](../../configs/experiments/template.yaml) without contacting a host or creating VMs. The resolver combines the experiment with its [environment](../../configs/profiles/environment/local-qemu.yaml) and [software](../../configs/profiles/software/k8s-endpoint-runtime.yaml) profiles. The following Python example prints the planned phases, then each VM’s ID, cluster, cores and memory in GiB.
+Inspect the [template](../../configs/experiments/template.yaml) without contacting a host or creating VMs. The resolver combines the experiment with its [environment](../../configs/profiles/environment/local-qemu.yaml) and [software](../../configs/profiles/software/k8s-endpoint-runtime.yaml) profiles. Use the same CLI for private configurations. With `--plan` it validates the input, resolves the requested phases and displays the VM specifications and resume fingerprint. It creates no invocation or result files. Use it separately from `--output-dir` and runner handoffs. Omit `--plan` only when ready to launch.
 
 ```sh
-python3 - configs/experiments/template.yaml <<'PY'
-import sys
-from pathlib import Path
-from input.configuration.resolve_experiment import resolve_experiment
-from input.configuration.resolved_lock import prepare_lock
-
-prepared = prepare_lock(resolve_experiment(Path(sys.argv[1])))
-print(*prepared.plan.targets)
-for vm in prepared.experiment.infrastructure.resources:
-    print(vm.vm_id, vm.cluster_id, vm.spec.cores, vm.spec.memory_gb)
-PY
+python3 continuum.py --plan configs/experiments/template.yaml
 ```
 
 ```text
-infrastructure software
-1 cloud-1 4 16.0
-2 endpoint-1 1 2.0
+Planned phases infrastructure software
+VM Cluster vCPUs GiB Quota
+1 'cloud-1' 4 16.0 1.0
+2 'endpoint-1' 1 2.0 0.5
+Resume fingerprint sha256:…
 ```
 
-To edit all three templates together, copy the experiment and the [environment](../../configs/profiles/environment/template.yaml) and [software](../../configs/profiles/software/template.yaml) templates into a private directory as `experiment.yaml`, `environment.yaml` and `software.yaml`. Under `use`, set `environment: ./environment.yaml` and `software: ./software.yaml`. A bare `template` can select the experiment itself. The [four-guest monitoring example](../../configs/experiments/parity/qemu_k8s_nobench/09_kubernetes_nobench.yaml) includes the extra worker needed for observability.
+The quota applies to each vCPU. The fingerprint depends on resolved settings including local paths. It lets you compare the infrastructure and software required for [resume](#resume-image-classification). A match alone cannot confirm guest identity or readiness.
 
-Use the template for offline planning. A live run requires host admission, a supported topology and pinned artifacts. See the [YAML reference](configuration_reference.md) for phase and module requirements.
+To edit all three templates together, copy the experiment and the [environment](../../configs/profiles/environment/template.yaml) and [software](../../configs/profiles/software/template.yaml) templates into a private directory as `experiment.yaml`, `environment.yaml` and `software.yaml`. Under `use`, set `environment: ./environment.yaml` and `software: ./software.yaml`. A bare `template` can select the experiment itself. The copied software template names its Kubernetes module `orchestrator-main` instead of `k8s-main`, so the fingerprint changes even with the same VMs. The [four-guest monitoring example](../../configs/experiments/parity/qemu_k8s_nobench/09_kubernetes_nobench.yaml) includes the extra worker needed for observability.
+
+Planning does not check live capacity, runtime support or availability of pinned artifacts. A live run requires [host admission](smoke_runner_isolation.md). See the [YAML reference](configuration_reference.md) for phase and module requirements.
 
 ## Run one QEMU guest
 
@@ -50,7 +44,7 @@ Keep these three files together in a private directory outside the checkout. Use
 2. Copy the [QEMU profile](../../configs/profiles/environment/local-qemu.yaml) to `environment.yaml`. Under `provider.config`, set `guest_release: '22.04'`, `delete_on_exit: true` and the [allocated bridge, gateway and address blocks](configuration_reference.md#configure-the-qemu-environment). Point `base_path` at that empty, owner-controlled runtime directory. Under `provider.config.tools`, set absolute paths for `guest_python_bundle` and `guest_python_manifest`.
 3. Copy the [empty software profile](../../configs/profiles/software/none.yaml) to `software.yaml`.
 
-Repeat the offline command with the absolute path to `experiment.yaml` in place of `configs/experiments/template.yaml`. Expect `infrastructure` and `1 cloud-1 2 2.0`.
+Repeat the offline command with the absolute path to `experiment.yaml` in place of `configs/experiments/template.yaml`. Expect `infrastructure` and `1 'cloud-1' 2 2.0 1.0`.
 
 Activate the qualified environment on the host. Set `runtime` to the same absolute path as `base_path`. Check the installed collection versions against [the two pins](../../collections/requirements.yml) and verify host access.
 
@@ -102,7 +96,7 @@ benchmark:
         config_digest: sha256:6829467b9c16a1c6e24da47133fdfd63f0a297a39d39e3d642c3454b2d03ceb2
 ```
 
-[Plan offline](#plan-two-vms-offline). Expect `infrastructure software benchmark` and `1 endpoint-1 2 2.0`. Repeat host admission and the same CLI command. On exit zero, the printed path ends in `result.json`. Check the guest UUID in `<base_path>/.continuum/state.json` against live inventory after teardown.
+[Plan offline](#plan-two-vms-offline). Expect `infrastructure software benchmark` and `1 'endpoint-1' 2 2.0 1.0`. Repeat host admission and the same CLI command. On exit zero, the printed path ends in `result.json`. Check the guest UUID in `<base_path>/.continuum/state.json` against live inventory after teardown.
 
 Copy the entire invocation directory to private storage. Set `BUNDLE` to the copy and run this from the checkout.
 
@@ -139,7 +133,7 @@ Complete [host setup and admission](smoke_runner_isolation.md#setup-and-verifica
 3. Copy the [software profile](../../configs/profiles/software/k8s-endpoint-runtime.yaml) as `software.yaml`. Copy only `image_pins` and `flannel_manifest_sha256` from the [pinned profile](../../configs/profiles/software/k8s-observability-endpoint-runtime.yaml) into the matching `k8s-main` config. Set `use.software` to `./software.yaml` in all three experiments. Set `use.environment` to `./local-qemu.yaml` in 01 and 02 and `./local-qemu-delete-on-exit.yaml` in 03.
 4. In 03 set `benchmark.config.image_pins` for `publisher` and `subscriber`. Each needs `source_ref` in the form `oci-archive:/absolute/private/image.tar@sha256:<leaf-hex>` and the matching `config_digest`. Use canonical absolute paths to regular files you own. You must also own each archive’s immediate parent directory and set its mode to `0700`. Verify both archives against the [A3 pins](smoke_runner_isolation.md#scenarios-and-retained-results).
 
-Repeat the [offline check](#plan-two-vms-offline) for each private experiment, adding `print(prepared.resume_fingerprint)`. Expect targets `infrastructure`, `software`, `benchmark` in order with the same three VM specifications and fingerprint. Run the suite only after the [workspace, address and input checks](smoke_runner_isolation.md#scenarios-and-retained-results).
+Repeat the [offline check](#plan-two-vms-offline) for each private experiment. Expect targets `infrastructure`, `software`, `benchmark` in order with the same three VM specifications and fingerprint. Run the suite only after the [workspace, address and input checks](smoke_runner_isolation.md#scenarios-and-retained-results).
 
 ```sh
 sh scripts/test/run_smoke_host.sh check-prereqs --suite benchmark_smoke &&
