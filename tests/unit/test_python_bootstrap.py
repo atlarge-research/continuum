@@ -92,15 +92,19 @@ class PythonBootstrapTests(unittest.TestCase):
             bootstrap.validate_installation({"target": self.target}, self.target)
 
     def test_hash_and_symlink_fail_before_transport(self):
-        self.archive_path.write_bytes(b"wrong")
         with patch.object(bootstrap, "_capture") as capture:
-            with self.assertRaisesRegex(ValueError, "digest"):
-                self.prepare()
+            for path in (self.archive_path, self.manifest_path):
+                with self.subTest(path=path):
+                    saved = path.rename(path.with_suffix(".original"))
+                    path.write_bytes(b"wrong")
+                    with self.assertRaisesRegex(ValueError, "digest"):
+                        self.prepare()
+                    path.unlink()
+                    path.symlink_to(saved)
+                    with self.assertRaises(OSError):
+                        self.prepare()
+                    saved.replace(path)
         capture.assert_not_called()
-        self.archive_path.unlink()
-        self.archive_path.symlink_to(self.manifest_path)
-        with self.assertRaises((OSError, ValueError)):
-            self.prepare()
 
     def test_target_requires_exact_derived_login_and_canonical_address(self):
         for args in (("cloud1_operator", "192.168.100.03", "cloud1_operator"),
@@ -296,7 +300,8 @@ class PythonBootstrapTests(unittest.TestCase):
             with self.subTest(damage=damage), self.assertRaises(ValueError):
                 bootstrap._installation(bundle, self.target, result)
 
-    def test_archive_headers_and_manifest_reject_escape_duplicate_and_special_members(self):
+    def test_manifest_rejects_escape_duplicate_and_special_members(self):
+        """Check manifest paths and member types independently of digest admission."""
         rows = json.loads(self.manifest)
         variants = [rows + [rows[-1]], [{**rows[0], "path": "../outside"}],
                     [{"path": "python", "kind": "device", "mode": "0755"}],
@@ -305,8 +310,6 @@ class PythonBootstrapTests(unittest.TestCase):
         for variant in variants:
             with self.subTest(variant=variant), self.assertRaises(ValueError):
                 bootstrap._manifest(json.dumps(variant).encode())
-        with self.assertRaisesRegex(ValueError, "archive"):
-            bootstrap._validate_archive(self.archive, {"not-a-member": rows[0]})
 
     def test_manifest_rejects_symlink_cycles_before_transport(self):
         rows = json.loads(self.manifest) + [
@@ -451,6 +454,20 @@ class GuestProgramTests(unittest.TestCase):
             self.namespace["main"](request, "fixture")
         self.assertFalse(self.prefix.exists())
         self.assertTrue(self.incoming.is_dir())
+
+    def test_guest_extraction_rejects_archive_and_manifest_disagreements(self):
+        """Exercise member validation independently of the two outer hashes."""
+        rows = json.loads(self.manifest)
+        unexpected = rows[:-1]
+        missing = rows + [{**rows[-1], "path": "python/missing"}]
+        changed = [*rows[:-1], {**rows[-1], "sha256": "0" * 64}]
+        for expected, members in (
+            ("member differs", unexpected),
+            ("omits members", missing),
+            ("member digest differs", changed),
+        ):
+            with self.subTest(expected=expected), self.assertRaisesRegex(ValueError, expected):
+                self.namespace["extract"](self.archive, members, self.incoming / expected)
 
     def test_import_failure_leaves_incomplete_prefix_and_blocks_read_only_resume(self):
         self.namespace["runtime"].side_effect = RuntimeError("loader ABI failure")

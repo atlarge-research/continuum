@@ -11,14 +11,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 from ipaddress import IPv4Address
-import io
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
 import stat
-import tarfile
 import tempfile
 from types import MappingProxyType
 from uuid import UUID
@@ -248,29 +246,6 @@ def _read_source(path, limit):
     return contents
 
 
-def _validate_archive(contents, members):
-    observed = set()
-    with tarfile.open(fileobj=io.BytesIO(contents), mode="r:gz") as archive:
-        for member in archive:
-            row = members.get(member.name)
-            kind = "file" if member.isfile() else "directory" if member.isdir() else (
-                "symlink" if member.issym() else "unsupported"
-            )
-            if (
-                row is None or member.name in observed or row["kind"] != kind
-                or member.mode != int(row["mode"], 8)
-                or member.size != row.get("size", 0)
-                or (kind == "symlink" and member.linkname != row["target"])
-            ):
-                raise ValueError("archive differs from admitted member manifest")
-            if kind == "file":
-                if hashlib.sha256(archive.extractfile(member).read()).hexdigest() != row["sha256"]:
-                    raise ValueError("archive member digest mismatch")
-            observed.add(member.name)
-    if observed != set(members):
-        raise ValueError("archive omits admitted members")
-
-
 def prepare_bundle(archive_path: Path, manifest_path: Path) -> PreparedPythonBundle:
     """Verify the one admitted locally supplied bundle before any guest effects."""
     archive = _read_source(archive_path, _ARCHIVE_LIMIT)
@@ -280,7 +255,8 @@ def prepare_bundle(archive_path: Path, manifest_path: Path) -> PreparedPythonBun
         or hashlib.sha256(manifest).hexdigest() != _MANIFEST_SHA256
     ):
         raise ValueError("Python bundle or member manifest digest mismatch")
-    _validate_archive(archive, _manifest(manifest))
+    # Both files have fixed pins. Check paths and bounds here, members at guest extraction.
+    _manifest(manifest)
     return PreparedPythonBundle(archive, manifest, _ARTIFACT_SHA256, _MANIFEST_SHA256)
 
 
