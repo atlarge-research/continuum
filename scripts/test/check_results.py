@@ -18,9 +18,9 @@ from infrastructure import replay as guest_replay, replay_evidence
 
 
 from input.configuration.resolve_experiment import resolve_experiment
-from input.configuration.resolved_lock import load_lock, prepare_lock
+from input.configuration.resolved_lock import prepare_lock, replay_lock
+from input.configuration.runtime_receipt import decode_json
 from input.configuration.validation_utils import is_int, is_float_representable_number
-from modules.benchmarks.result_bundle import load_result_bundle
 from modules.infrastructure.qemu.directed_links import _route_observations, _tc_comparison
 from modules.infrastructure.qemu.phase_attempt import _private_bytes, read_attempt
 from modules.pilot_execution import _retained_document
@@ -109,9 +109,9 @@ def _read_canonical_result(root, result):
         or directory.name != result["run_id"]
     ):
         raise ValueError("invocation directory differs from current UUID")
-    lock = _private_bytes(directory / "experiment_lock.json")
-    experiment, _plan = load_lock(directory / "experiment_lock.json")
-    prepared = prepare_lock(experiment)
+    lock_path = directory / "experiment_lock.json"
+    lock = _private_bytes(lock_path)
+    experiment, _plan = replay_lock(decode_json(lock), label=str(lock_path))
     selection = Path(result["config_path"])
     if not selection.is_absolute():
         selection = root / selection
@@ -131,8 +131,8 @@ def _read_canonical_result(root, result):
     if binding != expected_binding:
         raise ValueError("public selection or private executed experiment identity changed")
     # Include every composed SourceIdentity, even when a changed profile preserves semantics.
-    current = prepare_lock(resolve_experiment(Path(binding["experiment"])))
-    if prepared.serialized != lock or current.serialized != lock:
+    prepared = prepare_lock(resolve_experiment(Path(binding["experiment"])))
+    if prepared.serialized != lock:
         raise ValueError("complete composed prepared lock differs from saved invocation")
     criteria = {}
     config_path = root / TEST_CONFIG_PATH
@@ -148,7 +148,7 @@ def _read_canonical_result(root, result):
         "lock_sha256": result["lock_sha256"],
         "success_detection": {**criteria, "canonical_network_validation": True},
     }
-    success, reason, observed = e2e_utils.detect_canonical_success(
+    success, reason, observed, receipt = e2e_utils.read_canonical_outcome(
         result["stdout"], result["stderr"], result["exit_code"], context
     )
     if historical:
@@ -168,9 +168,7 @@ def _read_canonical_result(root, result):
         if result.get("predecessor_state_sha256") != _sha256(predecessor):
             raise ValueError("canonical predecessor state handoff differs")
     receipt_path = Path(result["receipt_path"])
-    receipt = _load_json(receipt_path)
     if receipt_path.name == "result.json":
-        receipt = load_result_bundle(directory)
         if experiment.infrastructure.network.emulation or experiment.provider.config.get("netperf"):
             _check_bundle_network(directory, prepared, receipt)
         if experiment.benchmark.descriptor.name == "empty":
@@ -476,9 +474,15 @@ def _check_canonical_retained_chain(entries):
     ):
         raise ValueError("retained deployment, guests, base or resume fingerprint changed")
     retained = benchmark.directory / "retained"
-    if _private_bytes(retained / "software_state.json") != installed or _private_bytes(
-        retained / "software_leg.json"
-    ) != _private_bytes(software.directory / "retained_leg.json"):
+    leg = _private_bytes(software.directory / "retained_leg.json")
+    pin = benchmark.receipt["artifacts"]["retained.retained.software_leg.json"]
+    if (
+        _private_bytes(retained / "software_state.json") != installed
+        or _private_bytes(retained / "software_leg.json") != leg
+        or pin["path"] != "retained/software_leg.json"
+        or pin["sha256"] != software.result["receipt_sha256"]
+        or pin["sha256"] != _sha256(leg)
+    ):
         raise ValueError("final bundle does not bind this retained software observation")
     read_attempt(
         retained / "software_attempt.json", retained / "software_attempt_completed.json",

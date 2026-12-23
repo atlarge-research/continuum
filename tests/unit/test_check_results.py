@@ -131,6 +131,27 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
         )
         return fixture, report
 
+    def test_summary_returns_the_phase_receipt_that_passed_validation(self):
+        from modules import pilot_execution
+
+        fixture, report = self.phase()
+        validate = pilot_execution.read_fresh_phase_result
+
+        def replace_after_validation(directory, prepared, *, run_id):
+            receipt = validate(directory, prepared, run_id=run_id)
+            (directory / "phase_leg.json").write_text(json.dumps(
+                {**receipt, "temporary_resource_cleanup": "failed"}
+            ))
+            return receipt
+
+        with mock.patch.object(
+            pilot_execution, "read_fresh_phase_result", replace_after_validation
+        ):
+            entry = check_results.read_summary(fixture.root, report)[0]
+        self.assertEqual(entry.receipt["temporary_resource_cleanup"], "verified")
+        with self.assertRaises(ValueError):
+            check_results.read_summary(fixture.root, report)
+
     def test_actual_canonical_phase_summary_and_all_source_identities(self):
         fixture, report = self.phase()
         self.assertEqual(len(check_results.read_summary(fixture.root, report)), 1)
@@ -413,16 +434,36 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
         )
         for path in (initial, software, final):
             experiment, _ = load_lock(path / "experiment_lock.json")
-            result = {"run_id": path.name}
+            receipt = result_path if path == final else path / "retained_leg.json"
+            result = {"run_id": path.name, "receipt_sha256": check_results._sha256(
+                receipt.read_bytes()
+            )}
             if path != initial:
                 result["predecessor_state_sha256"] = (
                     "sha256:"
                     + hashlib.sha256((path / "predecessor_state.json").read_bytes()).hexdigest()
                 )
             entries.append(
-                SimpleNamespace(directory=path, prepared=prepare_lock(experiment), result=result)
+                SimpleNamespace(directory=path, prepared=prepare_lock(experiment), result=result,
+                                receipt=json.loads(receipt.read_bytes()))
             )
         check_results._check_canonical_retained_chain(entries)
+        # The two observed software receipts must agree even if both files are replaced.
+        standalone = software / "retained_leg.json"
+        copied = final / "retained/software_leg.json"
+        original = standalone.read_bytes()
+        pin = entries[2].receipt["artifacts"]["retained.retained.software_leg.json"]
+        changed = canonical_json({
+            **entries[1].receipt, "temporary_resource_cleanup": "failed",
+        }) + b"\n"
+        for archived, current in ((changed, changed), (changed, original), (original, changed)):
+            pin.update(sha256=check_results._sha256(archived), size=len(archived))
+            standalone.write_bytes(current)
+            copied.write_bytes(current)
+            with self.assertRaisesRegex(ValueError, "software observation"):
+                check_results._check_canonical_retained_chain(entries)
+        standalone.write_bytes(original)
+        copied.write_bytes(original)
         # Re-read all three locks even when their plans were already checked.
         path = final / "experiment_lock.json"
         original = path.read_bytes()

@@ -21,6 +21,7 @@ from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks.result_bundle import write_result_bundle
+from modules.infrastructure.qemu.phase_attempt import _private_bytes
 from scripts.test.support import e2e_utils as test_utils, result_files
 from tests.unit import test_benchmark_result_bundle as bundle_fixture
 from tests.unit import test_empty_runtime as empty_fixture
@@ -364,6 +365,29 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 test_utils.load_test_manifest(str(path.parent / 'missing.json'))
 
+    def _reject_replaced_receipt(self, path, prepared, failed):
+        """A child must not pass with the digest of a different failed receipt."""
+        original = path.read_bytes()
+        pinned = canonical_json(failed) + b'\n'
+        path.write_bytes(pinned)
+
+        def replace_after_read(target):
+            raw = _private_bytes(target)
+            if target == path:
+                path.write_bytes(original)
+            return raw
+
+        context = {'prepared': prepared, 'run_id': path.parent.name,
+                   'invocation': SimpleNamespace(evidence_root=path.parent.parent),
+                   'lock_sha256': 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest()}
+        with mock.patch('modules.infrastructure.qemu.phase_attempt._private_bytes',
+                        replace_after_read):
+            success, reason, binding = test_utils.detect_canonical_success(
+                str(path)+'\n', '', 0, context
+            )
+        self.assertFalse(success, reason)
+        self.assertEqual(binding['receipt_sha256'], 'sha256:'+hashlib.sha256(pinned).hexdigest())
+
     def test_retained_producer_snapshot_binds_current_receipt_and_detects_corruption(self):
         fixture = pilot_case(self)
         # Use the actual three-leg coordinator fixture, including both retained producers.
@@ -378,6 +402,9 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
             (previous / 'deployment_state.json').read_bytes())['deployment_id'])
         self.assertTrue(result.exists())
         leg = previous / 'retained_leg.json'
+        self._reject_replaced_receipt(
+            leg, prepared, {**receipt, "temporary_resource_cleanup": "failed"}
+        )
         original = leg.read_bytes()
         pin = receipt['deployment_state']
         pin['size'] = float(pin['size'])
@@ -417,6 +444,7 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                 self.assertFalse(test_utils.detect_canonical_success(output, '', 0, changed)[0])
         document = json.loads(path.read_bytes())
         document['deployment_teardown']['status'] = 'failed'
+        self._reject_replaced_receipt(path, context['prepared'], document)
         path.write_text(json.dumps(document, sort_keys=True, separators=(',', ':'))+'\n')
         self.assertFalse(test_utils.detect_canonical_success(str(path)+'\n', '', 0, context)[0])
         failure = test_utils.detect_canonical_success('', 'primary error', 23, context)
@@ -491,12 +519,30 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                                        expected_artifact_roles=tuple(paths), artifact_paths=paths)
             args = (str(path)+'\n', '', 0, context)
             self.assertTrue(test_utils.detect_canonical_success(*args)[0])
-            result['outcome'] = {'status': 'missing_required_data', 'detail': 'clock held'}
+            valid = json.loads(path.read_bytes())
+            path.write_text(json.dumps(valid, indent=2))
+            self.assertTrue(test_utils.detect_canonical_success(*args)[0])
+            held = {'status': 'missing_required_data', 'detail': 'clock held'}
+            self._reject_replaced_receipt(path, prepared, {**valid, 'outcome': held})
+            (directory/'native.log').write_bytes(b'changed bytes\n')
+            self.assertFalse(test_utils.detect_canonical_success(*args)[0])
+            (directory/'native.log').write_bytes(b'synthetic observation\n')
+
+            # Recompute the manifest for a different lock, still claiming the expected one.
+            lock = directory/'experiment_lock.json'
+            lock.write_bytes(prepared.serialized + b' ')
+            path.unlink()
+            write_result_bundle(directory, result=result,
+                                expected_artifact_roles=tuple(paths), artifact_paths=paths)
+            passed, reason, _ = test_utils.detect_canonical_success(*args)
+            self.assertFalse(passed, reason)
+            self.assertIn('lock artifact', reason)
+            lock.write_bytes(prepared.serialized)
+
+            result['outcome'] = held
             path.unlink()  # Replace this synthetic receipt to exercise held-outcome validation.
             write_result_bundle(directory, result=result,
                                 expected_artifact_roles=tuple(paths), artifact_paths=paths)
-            self.assertFalse(test_utils.detect_canonical_success(*args)[0])
-            (directory/'native.log').write_bytes(b'changed bytes\n')
             self.assertFalse(test_utils.detect_canonical_success(*args)[0])
 
 

@@ -80,11 +80,16 @@ def _assert_canonical_options(experiment, *, base_path=None, middle_ip=None,
 
 
 def detect_canonical_success(stdout, stderr, exit_code, context):
-    """Check only this child's explicit receipt, exact lock and portable evidence."""
+    """Return only the fields persisted in the child summary."""
+    return read_canonical_outcome(stdout, stderr, exit_code, context)[:3]
+
+
+def read_canonical_outcome(stdout, stderr, exit_code, context):
+    """Check this child's outcome and return its verified receipt for offline use."""
     # Only the admitted path needs the coordinator and portable receipt readers.
     # pylint: disable=import-outside-toplevel
     from infrastructure import ansible
-    from input.configuration.resolved_lock import load_lock, prepare_lock
+    from input.configuration.runtime_receipt import canonical_json, decode_json
     from modules.benchmarks.result_bundle import load_result_bundle
     from modules.pilot_execution import read_fresh_phase_result, read_retained_phase_result
     from modules.infrastructure.qemu.phase_attempt import _private_bytes
@@ -114,10 +119,10 @@ def detect_canonical_success(stdout, stderr, exit_code, context):
         raw = _private_bytes(expected)
         binding['receipt_sha256'] = 'sha256:'+hashlib.sha256(raw).hexdigest()
         if exit_code != 0:
-            return False, f'Exit code {exit_code} (expected 0)', binding
+            return False, f'Exit code {exit_code} (expected 0)', binding, None
         for name, stream in (("stdout", stdout), ("stderr", stderr)):
             if ansible.has_failed_hosts(stream.splitlines()) or "non-zero return code" in stream:
-                return False, f"Ansible reported FAILED or UNREACHABLE in {name}", binding
+                return False, f"Ansible reported FAILED or UNREACHABLE in {name}", binding, None
         if basename == 'phase_leg.json':
             receipt = read_fresh_phase_result(expected.parent, prepared, run_id=context['run_id'])
             binding['deployment_state'] = receipt['deployment_state']
@@ -134,9 +139,6 @@ def detect_canonical_success(stdout, stderr, exit_code, context):
             if (lock.get('path') != 'experiment_lock.json'
                 or lock.get('sha256') != context['lock_sha256']):
                 raise ValueError('portable result lacks the exact expected lock artifact')
-            actual, _plan = load_lock(expected.parent/'experiment_lock.json')
-            if prepare_lock(actual).serialized != prepared.serialized:
-                raise ValueError('portable result lock differs from the prepared case')
             delete = prepared.experiment.provider.config['delete_on_exit']
             valid = (
                 receipt['run_id'] == str(UUID(hex=context['run_id'])),
@@ -157,12 +159,21 @@ def detect_canonical_success(stdout, stderr, exit_code, context):
             if 'canonical_classification_latency_max_ms' in criteria:
                 _canonical_classification_metrics(expected.parent, prepared, receipt,
                     criteria['canonical_classification_latency_max_ms'])
-        return True, 'Success: canonical invocation receipt and exact lock verified', binding
+        # Phase writers require canonical bytes. Portable bundles also allow
+        # alternate JSON formatting, with the same strict keys and value types.
+        verified = canonical_json(receipt)
+        if raw != verified + b'\n' and (
+            basename != 'result.json'
+            or canonical_json(decode_json(raw.decode('utf-8'))) != verified
+        ):
+            raise ValueError('canonical receipt changed during validation')
+        reason = 'Success: canonical invocation receipt and exact lock verified'
+        return True, reason, binding, receipt
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         if exit_code != 0:
             binding['evidence_error'] = str(error)
-            return False, f'Exit code {exit_code} (expected 0)', binding
-        return False, 'Canonical evidence failed: '+str(error), binding
+            return False, f'Exit code {exit_code} (expected 0)', binding, None
+        return False, 'Canonical evidence failed: '+str(error), binding, None
 
 
 def check_phase_network(directory, prepared):
