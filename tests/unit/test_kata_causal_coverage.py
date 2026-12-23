@@ -250,6 +250,11 @@ class KataCausalCoverageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'needs the V3 cutoff'):
             resource_replay.os_resource_csv(coverage, artifacts)
         replay['clock_window']['historical_cutoff'] = cutoff
+        replay['status'] = 'observations_with_gaps'
+        with self.assertRaisesRegex(ValueError, 'complete authenticated resource replay'):
+            resource_replay._resource_export(coverage, artifacts)
+        self.assertEqual(rows, list(csv.DictReader(
+            resource_replay.os_resource_csv(coverage, artifacts).splitlines())))
         replay.update(status='held', timeout_gaps=[4])
         attempts.remove(4)
         del samples[3]

@@ -126,6 +126,19 @@ class KataSuccessorCoverageTests(unittest.TestCase):
             cross = first['adjacent_intervals'][7]
             self.assertNotIn('elapsed_ns', cross)
             self.assertEqual((cross['elapsed_lower_ns'], cross['elapsed_upper_ns']), (98, 102))
+            for stamp, status in ((1080, 'identity_verified'), (1070, 'held')):
+                operands['staged']['one']['0500']['timestamp_ns'] = stamp
+                uncertain = trace._r04_adjacent_stages(**operands)['pods'][0]
+                stages['pods'][0] = {**uncertain, 'pod_uid': first['pod_uid']}
+                stages.update(ordered_pods=99, held_pods=1)
+                result = trace._r04_phase_export(trace._R04Inputs(root), coverage['pods'], 2,
+                                                 {'stages': stages})['cloud']
+                self.assertEqual(result['status'], status)
+                if stamp == 1080:
+                    interval = result['rows'][0]['adjacent_intervals'][7]
+                    self.assertEqual(interval['status'], 'overlap')
+                    self.assertLess(interval['elapsed_lower_ns'], 0)
+                    self.assertGreater(interval['elapsed_upper_ns'], 0)
             with patch.object(trace, 'R04_PHASE_READ_CAP', 10000):
                 held = trace.r04_coverage(root)
             self.assertEqual(held['applications'], 100)

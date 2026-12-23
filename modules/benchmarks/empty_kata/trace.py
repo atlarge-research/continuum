@@ -719,15 +719,17 @@ def _r04_phase_export(inputs, pods, worker, causal):
                  'no positional Pod/trace join or cross-clock midpoint'}
     identities = {row['pod_uid']: {key: row[key] for key in
                   ('pod_uid', 'pod_name', 'container_id', 'sandbox_id')} for row in pods}
-    stages = causal.get('stages', {})
-    if stages.get('ordered_pods') == 100 and len(stages.get('pods', [])) == 100:
+    # Each CSV time is relative to submission. Overlap holds the adjacent order only.
+    stages = causal.get('stages', {}).get('pods', [])
+    if len(stages) == 100 and all(edge['status'] in ('ordered', 'overlap')
+                                  for pod in stages for edge in pod['intervals']):
         report['cloud'] = {'status': 'identity_verified', 'timestamp_unit': 'ns',
             'slot_order': list(R04_CLOUD_SLOTS), 'rows': [
                 {**identities[row['pod_uid']], 'slots': dict(zip(R04_CLOUD_SLOTS,
                     row['boundaries'])), 'adjacent_intervals': row['intervals']}
-                for row in stages['pods']]}
+                for row in stages]}
     else:
-        report['errors'].append('CLOUD requires all 100 authenticated ordered boundary sets')
+        report['errors'].append('CLOUD requires 100 enclosed boundary sets without reversals')
     inputs = inputs.projection(R04_PHASE_READ_CAP)
     try:
         proof = inputs.document('trace-proof.json')['pods']

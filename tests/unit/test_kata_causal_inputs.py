@@ -4,6 +4,7 @@
 import base64
 from copy import deepcopy
 import contextlib
+import csv
 import io
 import json
 import math
@@ -321,6 +322,8 @@ class KataResourceInputTests(fixtures.KataTimingCase):  # pylint: disable=too-ma
         recovering = fault in {'transport-timeout', 'timeout-binding', 'timeout-before-submit'}
         self.fault = 'transport-timeout' if recovering and fault != 'timeout-before-submit' else (
             fault if fault in {'missing', 'timeout', 'timeout-before-submit'} else None)
+        if fault in ('missing-once', 'false-complete'):
+            self.fault = 'missing'
         clock_ticks = iter(range(1, 19))
 
         def owner_now():
@@ -332,7 +335,7 @@ class KataResourceInputTests(fixtures.KataTimingCase):  # pylint: disable=too-ma
             if fault == 'owner-end':
                 guards.enter_context(patch.object(self.resources, 'owner_now', owner_now))
             self.resources.acquire('measured_boundary')
-        if recovering:
+        if recovering or fault in ('missing-once', 'false-complete'):
             self.fault = None
             self.now[0] = 15
             self.resources.acquire('measured_boundary')
@@ -369,6 +372,8 @@ class KataResourceInputTests(fixtures.KataTimingCase):  # pylint: disable=too-ma
                 (root/name).write_bytes(raw)
         paths['resource-inputs.json'] = 'benchmark/resource-inputs.json'
         receipt = (self.run.directory/paths['resource-inputs.json']).read_bytes()
+        if fault == 'false-complete':
+            receipt = json.dumps({**json.loads(receipt), 'complete': True}).encode()
         if fault == 'owner-bracket':
             record = json.loads(receipt)
             record['samples'][1]['commands'][5]['owner_raw_after_ns'] = 2**63-1
@@ -607,8 +612,35 @@ class KataResourceInputTests(fixtures.KataTimingCase):  # pylint: disable=too-ma
                 'cpu_ticks': list(range(1, 11)),
                 'free_mem_row_bytes': [1000, 200, 500, 0, 300, 700]})
 
+    def test_resource_export_keeps_authenticated_gaps_blank(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.resource_bundle(root, 'missing-once', clocked=True)
+            coverage = trace.r04_coverage(root)
+            report = coverage['resource_replay']
+            self.assertEqual(report['status'], 'observations_with_gaps')
+            self.assertIn('nodes/worker', report['samples'][1]['missing'])
+            anchors = ('',)*len(resource_replay._EXPORT_ANCHOR_FIELDS)
+            samples = list(enumerate(report['samples'], 1))
+            artifacts = trace._R04Inputs(root).artifacts
+            with patch.object(resource_replay, '_resource_export', return_value=(anchors, samples)):
+                table = resource_replay.metrics_resource_csv(coverage, artifacts)
+                samples[:] = samples[1:2]
+                with self.assertRaisesRegex(ValueError, 'missing throughout'):
+                    resource_replay.metrics_resource_csv(coverage, artifacts)
+            rows = list(csv.DictReader(table.splitlines()))
+            self.assertEqual(len(rows), 18)
+            gaps = [row for row in rows if not row['metrics_timestamp']]
+            self.assertEqual(len(gaps), 2)
+            for row in gaps:
+                self.assertEqual(row['attempt'], '2')
+                self.assertTrue(row['bracket_node_uid'] and row['metrics_stdout_sha256'])
+                for field in ('cpu_quantity', 'memory_quantity', 'advancing'):
+                    self.assertEqual(row[field], '')
+
     def test_resource_replay_retains_verified_prefix_and_holds_invalid_samples(self):
-        for fault, accepted in (('missing', 2), ('timeout', 1), ('foreign-command', 0),
+        for fault, accepted in (('missing', 2), ('false-complete', 3), ('timeout', 1),
+                                ('foreign-command', 0),
                                 ('late-submission', 1), ('split-sample', 1), ('free-failure', 1)):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
                 self.resource_bundle(Path(temporary), fault)
@@ -652,6 +684,11 @@ class KataResourceInputTests(fixtures.KataTimingCase):  # pylint: disable=too-ma
                     self.assertIn(detail, report['holds'][0])
                 else:
                     self.assertEqual(report['status'], 'observations_verified')
+
+    def test_malformed_metrics_items_are_not_missing_measurements(self):
+        self.resources.identities = {'nodes': {'worker': {}}}
+        with self.assertRaisesRegex(ValueError, 'Metrics items'):
+            self.resources.metrics({'items': {}}, 'nodes', {'missing': []})
 
     def test_missing_equal_metadata_and_conflicting_duplicate_samples_remain_explicit(self):
         self.fault = 'metadata-only'

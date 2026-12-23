@@ -449,9 +449,11 @@ def replay(inputs, nodes, controller, worker, *, submission, owner_boot, complet
             report['owner_clock'] = RAW_CLOCK
         placement, = [row['runtime_node'] for row in inputs.receipt['placements']
                       if row['role'] == 'worker' and row['vm_id'] == worker]
-        driver = _driver(recorded['identities'], nodes, controller, worker, placement)
         require(submission is not None, 'Missing authenticated R04 resource Job submission')
-        reader = _Replay(projection, driver, submission['command']['line'], clocked=clocked)
+        reader = _Replay(
+            projection, _driver(recorded['identities'], nodes, controller, worker, placement),
+            submission['command']['line'], clocked=clocked,
+        )
         end = starts = 0
         for index, sample in enumerate(recorded['samples']):
             relation = sample['relation']
@@ -495,16 +497,19 @@ def replay(inputs, nodes, controller, worker, *, submission, owner_boot, complet
                 source: row['distinct'] for source, row in reader.sources.items()
             }
         if not report['holds']:
-            complete = (not recorded['errors'] and recorded['stop_reason'] != 'fixed_sample_cap'
+            verified = (not recorded['errors'] and recorded['stop_reason'] != 'fixed_sample_cap'
                         and len(reader.sources) == 6
-                        and min(report['advancing_scrapes'].values()) >= 2
-                        and not any(row['missing'] for row in report['samples']))
+                        and min(report['advancing_scrapes'].values()) >= 2)
+            complete = verified and not any(row['missing'] for row in report['samples'])
             if (report['advancing_scrapes'] != recorded['advancing_scrapes']
                     or reader.read_bytes != analysis.integer(recorded['read_bytes'])
                     or complete is not recorded['complete']):
                 report['holds'].append('R04 resource summary differs from raw responses')
             elif complete:
                 report['status'] = 'observations_verified'
+            elif verified:
+                report['status'] = 'observations_with_gaps'
+                report['holds'].append('Missing selected Metrics observations')
             else:
                 report['holds'].append('R04 resource coverage incomplete')
     except (KeyError, TypeError, ValueError, AttributeError, OSError, StopIteration,
@@ -600,11 +605,12 @@ def _resource_origin(coverage):
     return common
 
 
-def _resource_export(coverage, artifacts):
+def _resource_export(coverage, artifacts, *, allow_metric_gaps=False):
     """Select fully enclosed authenticated acquisitions from one V3 window."""
     # pylint: disable=too-many-locals
     resource = coverage.get('resource_replay', {})
-    require(resource.get('status') == 'observations_verified',
+    require(resource.get('status') == 'observations_verified'
+            or allow_metric_gaps and resource.get('status') == 'observations_with_gaps',
             'R04 export requires complete authenticated resource replay')
     causal = coverage.get('causal', {})
     reference = causal.get('reference', {})
@@ -645,7 +651,7 @@ def _resource_export(coverage, artifacts):
 
 def os_resource_csv(coverage, artifacts):
     """Export discrete native ratios using only full brackets inside the open window."""
-    anchors, selected = _resource_export(coverage, artifacts)
+    anchors, selected = _resource_export(coverage, artifacts, allow_metric_gaps=True)
     out = io.StringIO(newline='')
     writer = csv.writer(out, lineterminator='\n')
     endpoint = ('attempt', 'owner_acquisition_lower_ns', 'owner_acquisition_upper_ns',
@@ -697,36 +703,40 @@ def _metrics_export_identity(source, identities):
 
 def metrics_resource_csv(coverage, artifacts):
     """Export exact bounded aggregate quantities with their original API response custody."""
-    anchors, selected = _resource_export(coverage, artifacts)
+    anchors, selected = _resource_export(coverage, artifacts, allow_metric_gaps=True)
     out = io.StringIO(newline='')
     writer = csv.writer(out, lineterminator='\n')
+    fields = ('metrics_timestamp', 'encoded_end_lower_ns', 'encoded_end_upper_ns',
+              'metrics_cpu_window', 'encoded_cpu_window_lower_ns', 'encoded_cpu_window_upper_ns',
+              'cpu_quantity', 'cpu_millicores_numerator', 'cpu_millicores_denominator',
+              'memory_quantity', 'memory_mib_numerator', 'memory_mib_denominator', 'advancing')
     writer.writerow((*_EXPORT_ANCHOR_FIELDS, 'attempt', 'owner_acquisition_lower_ns',
         'owner_acquisition_upper_ns', 'kind', 'namespace', 'name', 'bracket_node_name',
         'bracket_node_uid', 'bracket_node_boot_id', 'bracket_pod_uid', 'bracket_container_name',
         'bracket_container_id', 'bracket_component', 'metrics_command', 'metrics_stdout_path',
         'metrics_stdout_sha256', 'metrics_owner_raw_lower_ns', 'metrics_owner_raw_upper_ns',
         'before_nodes_command', 'before_pods_command', 'after_nodes_command', 'after_pods_command',
-        'metrics_timestamp', 'encoded_end_lower_ns', 'encoded_end_upper_ns', 'metrics_cpu_window',
-        'encoded_cpu_window_lower_ns', 'encoded_cpu_window_upper_ns', 'cpu_quantity',
-        'cpu_millicores_numerator', 'cpu_millicores_denominator', 'memory_quantity',
-        'memory_mib_numerator', 'memory_mib_denominator', 'advancing',
-        'producer_clock_qualified', 'scientific_qualified'))
+        *fields, 'producer_clock_qualified', 'scientific_qualified'))
+    observed = set()
     for attempt, sample in selected:
         identities, sources = sample['identities'], sample['sources']
-        commands = sample['commands']
+        commands, missing = sample['commands'], sample['missing']
+        expected = {kind+'/'+name for kind in ('nodes', 'pods') for name in identities[kind]}
         require(len(commands) == 8 and len(identities['nodes']) == 2
-                and len(identities['pods']) == 4
-                and set(sources) == {kind+'/'+name for kind in ('nodes', 'pods')
-                                     for name in identities[kind]},
+                and len(identities['pods']) == 4 and len(sources) + len(missing) == 6
+                and set(sources).union(missing) == expected,
                 'R04 aggregate export source cohort differs')
+        observed.update(sources)
         fences = tuple(commands[index]['receipt'] for index in (0, 1, 6, 7))
-        for source, native in sorted(sources.items()):
+        for source in sorted(expected):
+            values = (('',)*len(fields) if source in missing
+                      else _metrics_export_values(sources[source]))
             identity = _metrics_export_identity(source, identities)
             command = commands[2 if identity[0] == 'NodeMetrics' else 3]
             path, digest = _stdout_pin(artifacts, command['receipt'])
             require(path == command['streams']['stdout'], 'R04 aggregate export stream differs')
             writer.writerow((*anchors, attempt, sample['owner_before_ns'], sample['owner_after_ns'],
                 *identity, command['receipt'], path, digest, command['owner_raw_before_ns'],
-                command['owner_raw_after_ns'], *fences, *_metrics_export_values(native),
-                'false', 'false'))
+                command['owner_raw_after_ns'], *fences, *values, 'false', 'false'))
+    require(len(observed) == 6, 'R04 aggregate source missing throughout the reporting window')
     return out.getvalue()

@@ -230,6 +230,7 @@ class Resources:  # pylint: disable=too-many-instance-attributes
 
     def metrics(self, document, kind, sample):
         """Validate each selected producer independently, retaining missing/stale scrapes."""
+        trace.require(isinstance(document['items'], list), 'R04 Metrics items must be a list')
         selected = {}
         for row in document['items']:
             name = row['metadata']['name']
