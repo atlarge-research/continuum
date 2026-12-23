@@ -15,15 +15,15 @@ from jinja2 import Environment, StrictUndefined
 import yaml
 
 from input.configuration.descriptor_discovery import ModuleKind, discover_modules
+from input.configuration.resolved_lock import prepare_lock, replay_lock
+from input.configuration.resolved_experiment import freeze
+from input.configuration.runtime_receipt import write_private_receipt
 from modules.runtime_dispatch import (
     PreparedSoftware,
     SoftwareRuntime,
     RetainedSoftwareEvidence,
     load_software_runtimes,
 )
-from input.configuration.resolved_lock import prepare_lock
-from input.configuration.resolved_experiment import freeze
-from input.configuration.runtime_receipt import write_private_receipt
 from tests.unit.scoped_software_fixtures import software_case
 from tests.unit.workload_fixtures import OrdinaryWorkload
 from tests.unit import test_qemu_runtime as qemu_fixture
@@ -210,20 +210,18 @@ class SoftwareRuntimeDispatchTests(unittest.TestCase):
         self.fixture.runner.run_command.assert_not_called()
         self.fixture.runner.run_scoped_playbook.assert_not_called()
 
-    def test_optional_cri_fingerprint_does_not_change_stock_recipe_or_pin(self):
-        """The base identity binds only the manifest digest, never artifact or activation inputs."""
-        from modules.software.kubernetes import runtime as provider
-        selection = next(module for module in self.experiment.software
-                         if module.descriptor.name == "kubernetes")
-        stock = provider.base_recipe(selection, self.fixture.authority)
-        option = {"schema_version": 1, "manifest": "/private/profile.json", "sha256": "a" * 64}
-        profiled = provider.base_recipe(replace(selection, config={
-            **selection.config, "cri_profile": option}), self.fixture.authority)
-        self.assertEqual(profiled.playbooks, stock.playbooks)
-        self.assertEqual(dict(profiled.variables), {
-            **stock.variables, "continuum_cri_profile_fingerprint": "a" * 64})
-        self.assertEqual(profiled.variables["continuum_containerd_package_version"], "1.7.27-1")
-        self.assertNotIn("/private/profile.json", profiled.variables.values())
+    def test_retired_cri_profile_rejected_by_lock_replay_and_base_recipe(self):
+        """Refuse the old manifest reference even with a valid lock checksum."""
+        selection = self.experiment.software[0]
+        option = {"schema_version": 1, "manifest": "/missing/profile.json", "sha256": "a" * 64}
+        stale = replace(selection, config={**selection.config, "cri_profile": option})
+        experiment = replace(self.experiment, software=(stale, *self.experiment.software[1:]))
+        document = json.loads(prepare_lock(experiment).serialized)
+        with self.assertRaisesRegex(ValueError, "cri_profile.*unexpected key"):
+            replay_lock(document)
+        runtime = next(r for owner, r in self.bindings().items() if owner.id == selection.id)
+        with self.assertRaisesRegex(ValueError, "cri_profile"):
+            runtime.base_recipe(stale, self.fixture.authority)
 
     def test_containerd_package_template_renders_stock_pin_and_unset_legacy(self):
         runtimes = self.bindings()

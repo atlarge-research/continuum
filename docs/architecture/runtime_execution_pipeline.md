@@ -14,13 +14,7 @@ Use the [YAML route table](../guides/configuration_reference.md#choose-phases) t
 
 The dedicated workspace holds mutable `.continuum/` state. Keep each invocation's evidence outside it. A later successful lock or final deployment snapshot cannot reconstruct an overwritten predecessor. Use [operator admission](../guides/smoke_runner_isolation.md#canonical-multi-host-admission) and [operational readers](../guides/smoke_runner_isolation.md#scenarios-and-retained-results).
 
-### Optional CRI profile
-
-The [Kubernetes profile](../../modules/software/kubernetes/cri_profile.py) requires a separately approved native qualification and review. The source allowlist is empty. Do not infer named-handler support from profile tests or conflate this mechanism with the selected Wasm module.
-
-Validate the complete finite manifest, artifact and qualification graph before base construction or registry/VM effects. Preparation copies verified bytes to private scratch and authenticates the unchanged stock guest service. The software action stages and validates the cohort, publishes its content-addressed directory and separate drop-in, restarts containerd once and checks actual process, configuration and CRI before kubeadm. The stock `/etc/containerd/config.toml`, `/var/lib/containerd` and containerd.io 1.7.27 package stay intact for that private profile.
-
-Each publication and service operation can fail independently. Preserve uncertain partial activation and receipts. Never adopt paths, automatically restore, repair or retry a restart. Read-only retained verification needs matching committed evidence and current guest, base, file, link, service, socket and handler identities.
+Stock Kubernetes rejects `cri_profile` in YAML and locks. Use the selected [Wasm](../projects/wasm-memory.md) or [Kata](../projects/kube_kata_on_continuum.md) software for their respective runtimes.
 
 ## Continuation and cleanup
 

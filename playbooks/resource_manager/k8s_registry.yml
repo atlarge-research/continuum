@@ -2,15 +2,16 @@
 - name: Configure the verified Kubernetes guest registry
   hosts: cloudcontroller:clouds
   become: true
+  gather_facts: false
+  strategy: linear
   tasks:
+    - name: Reject retired CRI profiles before changing any guest
+      ansible.builtin.assert:
+        that: rm_containerd_setup_profile is not defined
+        fail_msg: rm_containerd_setup_profile is no longer supported
+      any_errors_fatal: true
+
     - name: Render and restart the installed containerd runtime
       ansible.builtin.include_role:
         name: containerd_setup
         tasks_from: runtime_config.yml
-      when: rm_containerd_setup_profile is not defined
-
-    - name: Activate the explicitly approved provider CRI profile
-      ansible.builtin.include_role:
-        name: containerd_setup
-        tasks_from: profile.yml
-      when: rm_containerd_setup_profile is defined

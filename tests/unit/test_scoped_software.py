@@ -180,15 +180,14 @@ class KubeadmImageWarningTests(unittest.TestCase):
 
 
 class ScopedSoftwareTests(ScopedSoftwareCase):
-    def test_unqualified_cri_profile_fails_before_any_guest_or_playbook(self):
-        """The actual provider entry cannot turn caller pass text into guest authority."""
-        from tests.unit.test_kubernetes_cri_profile import profile_fixture
-        option, _manifest, _approved = profile_fixture(self.root)
+    def test_retired_cri_profile_fails_before_any_guest_or_playbook(self):
+        """Reject an injected key during runtime binding, even with no profile value."""
         provider = self.experiment.software[0]
-        provider = replace(provider, config={**provider.config, "cri_profile": option})
+        provider = replace(provider, config={**provider.config, "cri_profile": None})
         self.experiment = replace(self.experiment, software=(provider, *self.experiment.software[1:]))
-        with self.assertRaisesRegex(ValueError, "approved"):
+        with self.assertRaisesRegex(ValueError, "cri_profile"):
             self.execute()
+        self.assertFalse((self.invocation_dir / "software").exists())
         self.assertEqual(self.inventories, [])
         self.runner.run_command.assert_not_called()
 

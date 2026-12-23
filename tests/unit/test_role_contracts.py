@@ -87,26 +87,26 @@ class DockerSetupRoleTests(unittest.TestCase):
 
 
 class ContainerdSetupRoleTests(unittest.TestCase):
-    def test_opt_in_profile_action_preserves_stock_branch_and_collects_failure_evidence(self):
-        """Evaluate the real task guards and preserve command failure through receipt fetching."""
+    def test_retired_profile_stops_all_hosts_before_stock_registry_setup(self):
+        """Evaluate the per-host condition and the barrier before the stock role."""
         from jinja2 import Environment, StrictUndefined
-        repo = Path(__file__).resolve().parents[2]
-        tasks = yaml.safe_load((repo / "playbooks/resource_manager/k8s_registry.yml").read_bytes())[0]["tasks"]
-        environment = Environment(undefined=StrictUndefined)
-        for variables, expected in (({}, [True, False]),
-                                    ({"rm_containerd_setup_profile": {}}, [False, True])):
-            actual = [bool(environment.compile_expression(task["when"])(**variables)) for task in tasks]
-            self.assertEqual(actual, expected)
-        profile = yaml.safe_load((repo / "roles/resource_manager/containerd_setup/tasks/profile.yml").read_bytes())
-        command = next(index for index, task in enumerate(profile) if "ansible.builtin.command" in task)
-        fetch = next(index for index, task in enumerate(profile) if "ansible.builtin.fetch" in task)
-        self.assertLess(command, fetch)
-        self.assertTrue(profile[fetch]["ignore_errors"])
-        failure = environment.compile_expression(profile[-1]["when"])
-        self.assertTrue(failure(rm_containerd_setup_profile_result={"rc": 1},
-                                rm_containerd_setup_profile_evidence={"failed": False}))
-        self.assertTrue(failure(rm_containerd_setup_profile_result={"rc": 0},
-                                rm_containerd_setup_profile_evidence={"failed": True}))
+        path = Path(__file__).resolve().parents[2] / "playbooks/resource_manager/k8s_registry.yml"
+        play, = yaml.safe_load(path.read_bytes())
+        guard, setup = play["tasks"]
+        self.assertIs(play["gather_facts"], False)
+        self.assertEqual(play["strategy"], "linear")
+        self.assertIs(guard["any_errors_fatal"], True)
+        self.assertNotIn("run_once", guard)
+        allowed = Environment(undefined=StrictUndefined).compile_expression(
+            guard["ansible.builtin.assert"]["that"]
+        )
+        self.assertTrue(allowed())
+        for stale in ({}, None, False):
+            with self.subTest(stale=stale):
+                self.assertFalse(allowed(rm_containerd_setup_profile=stale))
+        self.assertEqual(setup["ansible.builtin.include_role"], {
+            "name": "containerd_setup", "tasks_from": "runtime_config.yml",
+        })
 
     def test_containerd_setup_fails_on_unreplaced_registry_placeholder(self):
         repo_root = Path(__file__).resolve().parents[2]

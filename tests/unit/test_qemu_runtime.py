@@ -240,31 +240,6 @@ class QemuRuntimeTests(unittest.TestCase):
                 ):
                     self.fail("unsupported shaped admission must fail before host inspection")
 
-    def test_cri_profile_fingerprint_uses_existing_base_contract_without_activation(self):
-        """Existing QEMU source admission accepts scalar identity without reading profile bytes."""
-        from modules.software.kubernetes.runtime import base_recipe
-        repository = Path(__file__).resolve().parents[2]
-        experiment = _with_kubernetes(_experiment(Path("/private/allocation")))
-        selection = experiment.software[0]
-        option = {"schema_version": 1, "manifest": "/missing/profile.json", "sha256": "a" * 64}
-        selection = replace(selection, config={**selection.config, "cri_profile": option})
-        recipe = base_recipe(selection, "127.0.0.1:5000")
-        launch = runtime.plan(
-            experiment, (HostCapacity("local", tuple(range(8))),), repo_root=repository,
-            username="operator", base_recipes={selection.id: _recipe(
-                recipe.playbooks, dict(recipe.variables))},
-        )
-        slot = launch.config["qemu_base_recipes"][launch.owner.base_names[0]]
-        self.assertEqual(slot.variables["continuum_cri_profile_fingerprint"], "a" * 64)
-        closure = runtime.qemu.validate_base_recipe_sources(
-            launch.config, _recipe(recipe.playbooks, dict(recipe.variables)))
-        self.assertNotIn("/missing/profile.json", closure)
-        self.assertNotIn("rm_containerd_setup_profile", slot.variables)
-        metadata = runtime.qemu._expected_base_image_metadata(
-            launch.config, (launch.owner,), launch.owner.base_names[0], timezone="Etc/UTC")
-        self.assertEqual(metadata["base_recipe_inputs"]["canonical_variables"][
-            "continuum_cri_profile_fingerprint"], "a" * 64)
-
     def setUp(self):
         physical = patch.object(runtime.ansible, 'admit_physical_python', return_value={})
         physical.start()

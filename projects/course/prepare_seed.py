@@ -31,7 +31,6 @@ from modules import pilot_execution as pilot
 from modules.infrastructure.qemu import host_workspace, runtime
 
 
-STOCK_SOURCE_SHA256 = 'c27a4c593e42a741b87f12f0430ade47c9ecaac1ac77f16bd403b1d47c514ff2'
 SOURCE_REVISION = '360b2dca2912723fffcddc1454edd13b2a0bda81'
 SEALING_PROOF_SHA256 = '422c6fb29f9e20d98cdf514f36af93540f46f8221490446cd573d75d5e4b4487'
 DONOR_SHA256 = {
@@ -124,20 +123,16 @@ def donor_inputs(receipt, receipt_sha256, *, os_image, base_image, ready_marker)
     return files, paths, raw, marker
 
 
-def _source_digest(metadata):
-    return _sha(canonical_json(metadata['base_install_fingerprints']))
-
-
 def compatible_metadata(original, expected):
-    """Permit only four reviewed transport fields, keeping every baked input exact."""
+    """Compare the pinned donor marker with the destination except for four transport fields."""
     keys = ('schema_version', 'status', 'guest_user', 'base_install_playbooks',
             'base_install_fingerprints', 'base_recipe_inputs')
     _keys(original, keys)
     _keys(expected, keys)
     for marker in (original, expected):
         if (type(marker['schema_version']) is not int or marker['schema_version'] != 1
-            or marker['status'] != 'ready' or _source_digest(marker) != STOCK_SOURCE_SHA256):
-            raise ValueError('Unsupported course stock source footprint')
+            or marker['status'] != 'ready'):
+            raise ValueError('Unsupported course ready marker')
         variables = marker['base_recipe_inputs']['canonical_variables']
         values = (marker['guest_user'], *(variables.get(key) for key in (
             'username', 'continuum_username', 'continuum_repo_root')))

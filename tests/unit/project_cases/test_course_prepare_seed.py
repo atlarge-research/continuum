@@ -118,8 +118,6 @@ class CoursePrepareSeedTests(unittest.TestCase):
     def _patches(self):
         with ExitStack() as stack:
             stack.enter_context(patch.object(seed, 'DONOR_SHA256', self.pins))
-            stack.enter_context(patch.object(seed, '_source_digest',
-                                             return_value=seed.STOCK_SOURCE_SHA256))
             stack.enter_context(patch.object(seed.subprocess, 'run', side_effect=self._native))
             yield stack
 
@@ -162,10 +160,21 @@ class CoursePrepareSeedTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 seed.compatible_metadata(original, bad)
 
-    def test_unknown_stock_footprint_is_refused(self):
-        """Arbitrary matching JSON cannot replace the closed stock source cohort."""
-        with self.assertRaisesRegex(ValueError, 'source footprint'):
-            seed.compatible_metadata(self.expected, self.expected)
+    def test_changed_install_fingerprint_is_refused(self):
+        """Neither a different destination recipe nor a rehashed donor can change sources."""
+        changed = deepcopy(self.expected)
+        changed['base_install_fingerprints'] = [{'path': 'role.yml', 'sha256': 'a'*64}]
+        original = json.loads(self.paths['marker'].read_bytes())
+        with self.assertRaisesRegex(ValueError, 'different baked course inputs'):
+            seed.compatible_metadata(original, changed)
+
+        raw = canonical_json(changed)
+        self.paths['marker'].write_bytes(raw)
+        self.document['files']['marker'].update(bytes=len(raw), sha256=_hash(raw))
+        self._receipt()
+        self.options['receipt_sha256'] = self.receipt_sha
+        with self._patches(), self.assertRaisesRegex(ValueError, 'marker bytes differ'):
+            self._admit()
 
     def test_donor_pins_and_duplicate_or_unknown_fields_are_strict(self):
         """Caller hash, original provenance and exact receipt shape are required."""
@@ -359,7 +368,8 @@ class CoursePrepareSeedTests(unittest.TestCase):
         self.assertEqual(prepared.experiment.software[0].descriptor.name, 'kubernetes')
         self.assertEqual(marker['guest_user'],
                          seed.qemu.orchestration_schema.guest_login_name(name))
-        self.assertEqual(seed._source_digest(marker), seed.STOCK_SOURCE_SHA256)
+        variables = marker['base_recipe_inputs']['canonical_variables']
+        self.assertEqual(variables['continuum_repo_root'], '.')
         self.assertEqual(marker['base_recipe_inputs']['pinned_guest_seed_policy'], 3)
         donor = deepcopy(marker)
         seed.compatible_metadata(donor, marker)

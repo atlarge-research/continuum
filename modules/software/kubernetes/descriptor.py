@@ -13,7 +13,6 @@ from modules.software.kubernetes.runtime_assets import (
     KUBE_IMAGE_SLOTS,
     image_slots,
 )
-from modules.software.kubernetes.cri_profile import resolve_option
 from resource_manager import orchestrator_options
 from resource_manager.owned_plan import PlaybookAction
 
@@ -24,9 +23,7 @@ def _resolve_options(options, path, key):
         orchestrator_options.kubernetes_common_options(("v1.27.0", "v1.35.0"))
         + orchestrator_options.kube_deployment_options()
     )
-    allowed = {setting[0] for setting in settings} | {
-        "image_pins", "flannel_manifest_sha256", "cri_profile",
-    }
+    allowed = {setting[0] for setting in settings} | {"image_pins", "flannel_manifest_sha256"}
     validation_utils.fail_unknown_keys(path, key, options, allowed)
     resolved = {}
     for name, value_type, validate, _required, default in settings:
@@ -57,10 +54,6 @@ def _resolve_options(options, path, key):
         resolved["flannel_manifest_sha256"] = FLANNEL_MANIFEST_SHA256
     elif "flannel_manifest_sha256" in options:
         validation_utils.fail(path, f"{key}.flannel_manifest_sha256", "requires stock image pins")
-    if "cri_profile" in options:
-        if "image_pins" not in resolved:
-            validation_utils.fail(path, f"{key}.cri_profile", "requires stock image pins")
-        resolved["cri_profile"] = resolve_option(options["cri_profile"])
     return resolved
 
 

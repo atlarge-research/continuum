@@ -20,7 +20,6 @@ from modules.software.kubernetes.runtime_assets import (
     retained_kubernetes_assets,
 )
 from modules.software.phase_execution import retained_query
-from modules.software.kubernetes import cri_profile
 
 _KUBE_PLAYBOOK = "playbooks/resource_manager/k8s_cluster.yml"
 _KUBE_REGISTRY = "playbooks/resource_manager/k8s_registry.yml"
@@ -31,11 +30,18 @@ STOCK_CONTAINERD_PACKAGE_VERSION = "1.7.27-1"
 _POD_SUBNET = "10.244.0.0/16"
 
 
-def preflight(experiment, plan, selection, actions):
-    """Validate only the exact owner's compiled actions, role placement and image obligations."""
+def _stock_version(selection):
+    if "cri_profile" in selection.config:
+        raise ValueError("Kubernetes cri_profile is no longer supported")
     version = selection.config.get("kube_version")
     if version not in ("v1.27.0", "v1.35.0"):
         raise ValueError("stock Kubernetes requires qualified v1.27.0 or explicit v1.35.0 pins")
+    return version
+
+
+def preflight(experiment, plan, selection, actions):
+    """Validate only the exact owner's compiled actions, role placement and image obligations."""
+    version = _stock_version(selection)
     if version == "v1.35.0" and experiment.provider.config.get("guest_release") != "22.04":
         raise ValueError("modern stock Kubernetes requires explicit guest_release 22.04")
     registry = _MODERN_KUBE_REGISTRY if version == "v1.35.0" else _KUBE_REGISTRY
@@ -65,19 +71,15 @@ def preflight(experiment, plan, selection, actions):
         expected_images, key=lambda image: image.role,
     ) or len(actual) != 9:
         raise ValueError("Kubernetes requires every planned stock and Flannel image")
-    if "cri_profile" in selection.config:
-        cri_profile.admit(selection.config["cri_profile"])
 
 
 def base_recipe(selection, registry_authority):
     """Return the existing qualified QEMU stock base recipe for this software owner."""
-    if (selection.config["kube_version"] not in ("v1.27.0", "v1.35.0")
-        or not isinstance(registry_authority, str)
+    version = _stock_version(selection)
+    if (not isinstance(registry_authority, str)
         or re.fullmatch(r"127\.0\.0\.1:([0-9]{1,5})", registry_authority) is None
         or not 1 <= int(registry_authority.rpartition(":")[2]) <= 65535):
-        raise ValueError(
-            "stock Kubernetes base recipe requires its pinned version and loopback registry"
-        )
+        raise ValueError("stock Kubernetes base recipe requires a loopback registry")
     variables = {
         "registry_ip": registry_authority,
         "continuum_k8s_package_version": STOCK_K8S_PACKAGE_VERSION,
@@ -87,7 +89,7 @@ def base_recipe(selection, registry_authority):
         "continuum_kubeversionstrp": "v1270",
         "kubeversion": "1.27.0", "kubeversion_major": "v1.27", "kubeversionstrp": "v1270",
     }
-    if selection.config["kube_version"] == "v1.35.0":
+    if version == "v1.35.0":
         variables.update({
             "continuum_k8s_package_version": "1.35.0-1.1",
             "continuum_containerd_package_version": "2.3.6-1~ubuntu.22.04~jammy",
@@ -102,12 +104,9 @@ def base_recipe(selection, registry_authority):
             "continuum_kubeversionstrp": "v1350",
             "kubeversion": "1.35.0", "kubeversion_major": "v1.35", "kubeversionstrp": "v1350",
         })
-    if "cri_profile" in selection.config:
-        option = cri_profile.resolve_option(selection.config["cri_profile"])
-        variables["continuum_cri_profile_fingerprint"] = option["sha256"]
     return BaseRecipe((
         ("modules/software/kubernetes/modern_base.yml"
-         if selection.config["kube_version"] == "v1.35.0"
+         if version == "v1.35.0"
          else "playbooks/resource_manager/k8s_base_install.yml"),
         "playbooks/infrastructure/common_base_install.yml",
     ), variables)
@@ -408,13 +407,14 @@ def _check_installed_pods(query, controller, names, targets, assets, *, attempts
 
 def prepare(context, *, expected_binary_version=None, kubectl_stderr_policy=None):
     """Bind staged identities and finish authenticated read-only kubeadm checks."""
+    version = _stock_version(context.selection)
     assets = prepare_kubernetes_assets(
         context.selection, context.targets, context.images, context.staged_images,
         context.forwards, context.flannel_source,
     )
     join_file = f"/run/continuum-kubeadm-{uuid4().hex}.sh"
     inventory, controller, names = _inventory(context, assets, join_file)
-    modern = context.selection.config["kube_version"] == "v1.35.0"
+    modern = version == "v1.35.0"
 
     def query(guest, arguments, *, timeout=30):
         if not any(guest == assigned for _resource, assigned in context.targets):
@@ -429,16 +429,12 @@ def prepare(context, *, expected_binary_version=None, kubectl_stderr_policy=None
             assets=assets,
         )
 
-    _preflight_kubeadm(query, controller, context.selection.config["kube_version"], assets,
+    _preflight_kubeadm(query, controller, version, assets,
                        expected_binary_version=expected_binary_version)
-    if "cri_profile" in context.selection.config:
-        cri_profile.prepare_inventory(context, inventory, assets, query)
 
     def after_action(index):
         context.forwards.assert_live()
         if context.actions[index].action.playbook in (_KUBE_REGISTRY, _MODERN_KUBE_REGISTRY):
-            if "cri_profile" in context.selection.config:
-                cri_profile.verify_activation(context, query)
             _check_guest_images(query, context.targets, assets, pull=True, modern=modern)
         else:
             ready_nodes(query, controller, names, attempts=5, retry_timeouts=modern)
@@ -453,6 +449,7 @@ def prepare(context, *, expected_binary_version=None, kubectl_stderr_policy=None
 
 def verify_retained(context, prior_evidence):
     """Check existing stock services/images without fresh kubeadm or image pulls."""
+    expected = _stock_version(context.selection)
     assets = retained_kubernetes_assets(
         context.selection, context.targets, context.images, prior_evidence.images,
         prior_evidence.registry_authority, context.flannel_source,
@@ -474,23 +471,18 @@ def verify_retained(context, prior_evidence):
                          f"--image-endpoint={endpoint}", *arguments[3:])
         return retained_query(context, guest, arguments, timeout=min(timeout, remaining))
 
-    if "cri_profile" in context.selection.config:
-        cri_profile.verify_existing(context, query, assets, prior_evidence)
-
     server = query(controller, ("kubectl", "config", "view", "--minify", "-o",
                                 "jsonpath={.clusters[0].cluster.server}"))
     if server != [f"https://{controller.ip}:6443"]:
         raise ValueError("retained Kubernetes configuration targets a different controller")
     version = _json(query, controller,
                     ("kubectl", "--request-timeout=10s", "version", "-o", "json"))
-    expected = context.selection.config["kube_version"]
     if any(version[key]["gitVersion"] != expected for key in ("clientVersion", "serverVersion")):
         raise ValueError("retained Kubernetes configured version differs")
     nodes = ready_nodes(query, controller, names)
     if any(row["status"]["nodeInfo"]["kubeletVersion"] != expected for row in nodes["items"]):
         raise ValueError("retained Kubernetes kubelet version differs")
-    _check_guest_images(query, context.targets, assets,
-                        modern=context.selection.config["kube_version"] == "v1.35.0")
+    _check_guest_images(query, context.targets, assets, modern=expected == "v1.35.0")
     _check_installed_pods(query, controller, names, context.targets, assets, attempts=1)
 
 

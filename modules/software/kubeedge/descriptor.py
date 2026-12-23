@@ -13,9 +13,8 @@ CLUSTER_PLAYBOOK = 'modules/software/kubeedge/cluster.yml'
 
 def _resolve_options(options, path, key):
     resolved = KUBERNETES.resolve_options(options, path, key)
-    if (resolved['kube_version'] != 'v1.27.0' or 'image_pins' not in resolved
-        or 'cri_profile' in resolved):
-        raise ValueError('KubeEdge requires pinned stock v1.27.0 without a custom CRI profile')
+    if resolved['kube_version'] != 'v1.27.0' or 'image_pins' not in resolved:
+        raise ValueError('KubeEdge requires pinned stock v1.27.0')
     return resolved
 
 
