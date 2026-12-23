@@ -112,6 +112,21 @@ The reader selects `rtt_ms`, `service_ms` and `queue_ms` for MQTT with 6, 2 and 
 
 The plot shows measured end-to-end, processing and MQTT queue times. Communication is the signed remainder of mean RTT after service and queue, including reply overhead. Preparation overlaps RTT and cannot be subtracted in full. Local has no network and its queue estimate includes all time outside processing, including file access and IPC. These differences of trimmed means replace the historical independent minima and one-way estimates. They can be negative and cannot isolate network transit.
 
+### Worked QEMU comparison
+
+The [four development runs](../rework_kickoff.md#independent-development-runs) used Ubuntu 22.04 hosts with 20 physical cores and matching model and photo inputs. The table shows one run per placement, with component means in milliseconds. Local is the Endpoint bar. Values are rounded independently.
+
+| Placement | Host and revision | Images processed | Processing | Queue | Communication | End-to-end |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Cloud | node3 `c5e4b3b` | 6,000 | 51.24 | 0.72 | 161.43 | 213.39 |
+| Edge | node3 `c7a604ee` | 1,800 | 50.37 | 0.74 | 85.32 | 136.44 |
+| Mist | node1 `c7a604ee` | 1,800 | 50.29 | 0.69 | 84.66 | 135.64 |
+| Local | node3 `3f5d1e5e` | 900 | 29.18 | 7.62 | 0.00 | 36.80 |
+
+From first to last logged send, the four Cloud publishers achieved 4.93–4.95 Hz each. The two Edge and two Mist publishers achieved 2.97–2.98 Hz each. Local generation averaged 2.97 Hz over the first to last generation timestamps.
+
+Cloud has the largest communication residual, consistent with the direction in [Figure 4 and Section 4.3](https://atlarge-research.com/pdfs/2023-fastcontinuum-continuum.pdf#page=6). Local processing was faster here than on any offload target. The paper describes a constrained endpoint. The workload and timing definitions differ, and these runs mix hosts and revisions. The 0.79 ms gap between Edge and Mist cannot establish a stable ordering. This example covers QEMU only.
+
 ## Figure 5 endpoint scaling inputs
 
 Share this mapping with [CCGRID Figure 7](ccgrid-2023.md#figure-7-endpoint-scaling-inputs). Keep CPU pinning and unmodified 4g on. Enable netperf except for the single local guest with zero directed links. Use a full-quota 4-vCPU/4-GiB controller, one cloud worker of that size or one 2-vCPU/2-GiB edge worker at 0.75 quota. Jobs request and limit 3.5 CPUs/3,500 MiB or 1.5 CPUs/1,500 MiB respectively. Each endpoint has 1 vCPU/1 GiB at half quota and a 1-CPU/1-GiB application. At 5 Hz over 300 seconds expect 1,500 images per endpoint and up to 12,000 per worker.
