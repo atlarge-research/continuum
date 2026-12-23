@@ -73,6 +73,32 @@ class ResolvedExperimentTests(unittest.TestCase):
         with self.assertRaises(dataclasses.FrozenInstanceError):
             result.infrastructure.resources[0].spec.cores = 99
 
+    def test_registry_refresh_defaults_to_missing_and_normalizes_all(self):
+        """Refresh remains an experiment option even when no legacy adapter runs."""
+        run = self.experiment["run"]
+        run.pop("registry_refresh", None)
+        self.assertEqual(self.resolve().run.registry_refresh, "missing")
+        run["registry_refresh"] = " All "
+        self.assertEqual(self.resolve().run.registry_refresh, "all")
+
+    def test_rejects_invalid_or_misplaced_registry_refresh(self):
+        """Only supported run-level refresh modes may affect image selection."""
+        for mode in ("off", "on", "always", True, False, 0, [], {}):
+            with self.subTest(mode=mode), mock.patch.dict(
+                self.experiment["run"], registry_refresh=mode,
+            ):
+                with self.assertRaisesRegex(ValueError, r"run\.registry_refresh:"):
+                    self.resolve()
+        for section, key, value in (
+            ("run", "image_prefetch", "off"),
+            ("infrastructure", "image_prefetch", "on"),
+            ("infrastructure", "registry_refresh", "all"),
+        ):
+            with self.subTest(section=section, key=key, value=value):
+                with mock.patch.dict(self.experiment[section], {key: value}):
+                    with self.assertRaisesRegex(ValueError, rf"{section}\.{key}:"):
+                        self.resolve()
+
     def test_inline_sections_cannot_override_referenced_profiles(self):
         """Valid references must not hide an unexpected section in the experiment."""
         for key, value in (

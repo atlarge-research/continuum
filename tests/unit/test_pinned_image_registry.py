@@ -250,6 +250,23 @@ class PinnedRegistryTests(unittest.TestCase):
             self.binding, "proof", staged[0].identity.layers[0],
         )
 
+    def test_refresh_with_one_verified_and_one_stale_tag(self):
+        """Only all mode recopies the verified tag in a mixed batch."""
+        self._copy(SOURCE, self.binding, "proof:cached")
+        self.local["proof", "stale"] = MANIFEST + b"\n"
+        declarations = [_declaration(alias="proof:cached"), _declaration("other", "proof:stale")]
+        staged = self._stage(declarations)
+        self.transport.copy.assert_called_once_with(SOURCE, self.binding, "proof:stale")
+        self.assertEqual(len(staged), 2)
+        self.assertEqual({item.identity.manifest_digest for item in staged}, {PIN})
+
+        self.transport.copy.reset_mock()
+        self.assertEqual(self._stage(declarations, "all"), staged)
+        self.assertCountEqual(
+            self.transport.copy.call_args_list,
+            [mock.call(SOURCE, self.binding, alias) for alias in ("proof:cached", "proof:stale")],
+        )
+
     def test_known_config_constraint_cannot_replace_live_source_proof(self):
         """A malformed second origin blocks every cache read and copy."""
         other = ImageDeclaration(

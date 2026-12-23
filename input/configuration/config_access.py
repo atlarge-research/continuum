@@ -9,7 +9,6 @@ from . import module_registry, selector_resolution
 from .runtime_receipt import canonical_json
 
 _ALLOWED_RUN_TARGETS = ("infrastructure", "software", "application")
-_ALLOWED_REGISTRY_REFRESH_MODES = ("missing", "all")
 _ORCHESTRATOR_MODULE_TYPES = module_registry.ORCHESTRATOR_MODULE_TYPES
 _ADDON_MODULE_TYPES = module_registry.ADDON_MODULE_TYPES
 
@@ -61,27 +60,6 @@ def run_targets(config):
             normalized.append(target)
 
     return normalized
-
-
-def registry_refresh_mode(config):
-    mode = _nested_value(config, "domains", "run", "registry_refresh", default=None)
-    if mode is None:
-        raise ValueError("Missing required config path domains.run.registry_refresh")
-    if not isinstance(mode, str):
-        raise ValueError(
-            "Invalid registry refresh mode type in domains.run.registry_refresh: %r" % (mode,)
-        )
-    normalized_mode = mode.strip().lower()
-    if normalized_mode not in _ALLOWED_REGISTRY_REFRESH_MODES:
-        raise ValueError(
-            "Invalid registry refresh mode '%s' in domains.run.registry_refresh (allowed: %s)"
-            % (normalized_mode, ", ".join(_ALLOWED_REGISTRY_REFRESH_MODES))
-        )
-    return normalized_mode
-
-
-def registry_refresh_all(config):
-    return registry_refresh_mode(config) == "all"
 
 
 def prepare_for_resume_enabled(config):

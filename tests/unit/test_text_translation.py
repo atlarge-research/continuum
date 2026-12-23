@@ -2,10 +2,8 @@
 
 import unittest
 import warnings
-from unittest import mock
 
 from application.text_translation import text_translation
-from infrastructure import image_registry
 from input.configuration import image_requirements
 
 
@@ -146,48 +144,6 @@ class TextTranslationImageSelectionTests(unittest.TestCase):
         for value in config["images"].values():
             self.assertTrue(value.startswith("continuum:"))
             self.assertNotIn("redplanet00", value)
-
-    def test_registry_flow_pulls_digests_and_retags_run_local_names(self):
-        """The existing registry flow retags each digest under its run-local name."""
-        source_refs = image_requirements._resolve_catalog_sources(  # pylint: disable=protected-access
-            "app.text_translation",
-            "benchmark.stage:text-translation",
-        )
-        config = {
-            "registry": "127.0.0.1:5000",
-            "domains": {"run": {"registry_refresh": "all"}},
-            "prefetch_image_requirements": [
-                {
-                    "source_ref": source_ref,
-                    "local_name": image_requirements._local_name_for_source(  # pylint: disable=protected-access
-                        source_ref
-                    ),
-                    "owners": ["benchmark.stage:text-translation"],
-                    "tier_targets": ["cloud", "endpoint"],
-                }
-                for source_ref in source_refs
-            ],
-        }
-        machine = mock.Mock()
-        machine.process.return_value = [(["ok"], [])]
-
-        with mock.patch.object(
-            image_registry, "_ensure_registry_running", return_value=set()
-        ), mock.patch.object(
-            image_registry, "_registry_matches_expected_config_digest", return_value=True
-        ) as verify_mock:
-            image_registry.docker_registry(config, [machine])
-
-        commands = [call.args[1] for call in machine.process.call_args_list]
-        for source_ref in source_refs:
-            local_name = image_requirements._local_name_for_source(  # pylint: disable=protected-access
-                source_ref
-            )
-            destination = "127.0.0.1:5000/%s" % local_name
-            self.assertIn(["docker", "pull", source_ref], commands)
-            self.assertIn(["docker", "tag", source_ref, destination], commands)
-            self.assertIn(["docker", "push", destination], commands)
-        self.assertEqual(verify_mock.call_count, 2)
 
     def test_runtime_image_ref_preserves_unpinned_legacy_reference_exactly(self):
         config = {"registry": "registry.local:5000"}
