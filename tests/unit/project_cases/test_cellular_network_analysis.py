@@ -1,15 +1,11 @@
 """Worked R14 comparison tests use synthetic logs, never model or native evidence."""
 
 from copy import deepcopy
-from contextlib import redirect_stderr
 from dataclasses import replace
 import hashlib
 import importlib.util
-import io
 import json
 from pathlib import Path
-import shutil
-import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -23,6 +19,7 @@ from input.configuration.resolved_experiment import SourceIdentity
 from input.configuration.resolved_lock import load_lock, prepare_lock
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import result_bundle
+from modules.benchmarks.image_classification import resources as allocation
 from modules.benchmarks.image_classification import runtime as mqtt
 from modules.benchmarks.text_translation import runtime
 from modules.benchmarks.text_translation.fixture import FIXTURE, PINS
@@ -33,7 +30,7 @@ ROOT = Path(__file__).resolve().parents[3]
 PROJECT = ROOT / 'projects/cellular-network'
 
 
-def synthetic_bundle(root, run_id, resources=b'{}', *, lock=None, source_commit=None):
+def synthetic_bundle(root, run_id, resources=b'{}', *, lock=None):
     """Write a genuine portable 53-message bundle from explicit fake native lines."""
     directory = root / 'native-result'
     directory.mkdir(mode=0o700, parents=True)
@@ -65,8 +62,11 @@ def synthetic_bundle(root, run_id, resources=b'{}', *, lock=None, source_commit=
                       (images[1], 'publisher.3.stdout', 'docker', docker))]
     options = {'frequency': 1, 'duration': 530}
     if lock is not None:
-        options = json.loads(lock)['payload']['settings']['benchmark']['config']
+        settings = json.loads(lock)['payload']['settings']
+        options = dict(settings['benchmark']['config'])
         options.pop('image_pins')
+        resources = canonical_json({'allocations': allocation.allocations(options),
+                                    'processing_children': 1})
     samples, metadata, _ = mqtt.extract_measurements(
         components, {'subscriber': 53, 'publisher.3': 53},
         configured_demand={'configured_frequency': 1, 'duration_seconds': 530,
@@ -92,25 +92,31 @@ def synthetic_bundle(root, run_id, resources=b'{}', *, lock=None, source_commit=
         paths['experiment.lock'] = 'experiment_lock.json'
         (directory / 'experiment_lock.json').write_bytes(lock)
         result['lock_sha256'] = 'sha256:' + hashlib.sha256(lock).hexdigest()
+        paths['infrastructure.invocation'] = 'invocation.json'
+        (directory / 'invocation.json').write_bytes(canonical_json({
+            'workspace': settings['provider']['config']['base_path'],
+            'owners': [{'owner_id': 'local', 'machine_id': 'e' * 32}]}))
+        network = settings['infrastructure']['network']
+        if network['emulation']:
+            paths['infrastructure.network_validation'] = 'network_validation.json'
+            paths['infrastructure.replay_validation'] = 'replay_validation.json'
+            (directory / 'network_validation.json').write_bytes(b'{"status":"complete"}')
+            (directory / 'replay_validation.json').write_bytes(canonical_json({
+                'status': 'complete', 'cleanup': 'verified',
+                'inputs': {'preset': network['wireless_preset']}}))
     result_bundle.write_result_bundle(directory, result=result,
                                      expected_artifact_roles=tuple(paths), artifact_paths=paths)
+    if lock is not None:
+        return directory
     replayed = runtime.reextract_result(directory)
     (root / 'portable-reextract.json').write_bytes(canonical_json(replayed))
-    if source_commit is None:
-        (root / 'source.tar').write_bytes(b'explicit synthetic source identity')
-    else:
-        with tarfile.open(root / 'source.tar', 'w', format=tarfile.PAX_FORMAT,
-                          pax_headers={'comment': source_commit}) as archive:
-            member = tarfile.TarInfo('synthetic-source')
-            member.size = 1
-            archive.addfile(member, io.BytesIO(b'x'))
-    files = ('native-result/result.json', 'portable-reextract.json', 'source.tar') + (
-        ('native-result/experiment_lock.json',) if lock is not None else ())
+    (root / 'source.tar').write_bytes(b'explicit synthetic source identity')
+    files = ('native-result/result.json', 'portable-reextract.json', 'source.tar')
     preserved = {name: {'bytes': (root / name).stat().st_size,
                         'sha256': hashlib.sha256((root / name).read_bytes()).hexdigest()}
                  for name in files}
     (root / 'inventory.json').write_bytes(canonical_json(preserved))
-    return {'run_id': run_id, 'source_commit': source_commit or 'a' * 40,
+    return {'run_id': run_id, 'source_commit': 'a' * 40,
             'lock_sha256': result['lock_sha256'].removeprefix('sha256:'),
             'preservation_file': 'inventory.json',
             'files': {name: hashlib.sha256((root / name).read_bytes()).hexdigest()
@@ -125,8 +131,8 @@ class CellularNetworkAnalysisTests(unittest.TestCase):
         self.analysis = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.analysis)
 
-    def candidate(self, root):
-        """Use public composition and real portable bundles for two fresh candidate identities."""
+    def fresh_pair(self, root):
+        """Build two CLI-style bundles with different paths, tool settings and ports."""
         catalog = self.analysis.load_catalog()
         software = yaml.safe_load((PROJECT / 'software.yaml').read_bytes())
         roots = []
@@ -134,7 +140,9 @@ class CellularNetworkAnalysisTests(unittest.TestCase):
             directory = root / str(index)
             experiment = yaml.safe_load((PROJECT / case['configuration']).read_bytes())
             environment = {'provider': {'name': 'qemu', 'config': {
-                'base_path': str(root / ('runtime-' + str(index))),
+                'base_path': str(root / ('runtime-' + str(index))), 'bridge': 'br0',
+                'gateway': '192.168.1.1', 'registry_port': 15300 + index,
+                'tools': {'regctl': str(directory / 'regctl')},
                 'cpu_pin': True, 'netperf': False, 'delete_on_exit': True,
                 'guest_release': '20.04', 'external_physical_machines': []}}}
             sources = tuple(SourceIdentity(directory / (role + '.yaml'),
@@ -143,118 +151,84 @@ class CellularNetworkAnalysisTests(unittest.TestCase):
                                                    ('environment', environment),
                                                    ('software', software)))
             lock = prepare_lock(resolve_documents(experiment, environment, software, sources))
-            case['accepted'] = synthetic_bundle(directory,
-                f'00000000-0000-4000-8000-{index+1:012d}', lock=lock.serialized,
-                source_commit='b' * 40)
-            roots.append(directory)
-        return catalog, roots
+            roots.append(synthetic_bundle(
+                directory, f'00000000-0000-4000-8000-{index+1:012d}', lock=lock.serialized))
+        return roots
 
-    def selection(self, root, catalog):
-        """Pin exact external bytes without changing tracked project metadata."""
-        path = root / 'selection.json'
-        raw = canonical_json(catalog)
-        path.write_bytes(raw)
-        return path, hashlib.sha256(raw).hexdigest()
-
-    def test_external_selection_analyzes_fresh_runs_without_changing_default_catalog(self):
-        """New source/run pins can be selected without modifying frozen tracked policy."""
-        tracked = (PROJECT / 'cases.json').read_bytes()
+    def test_runs_cli_reads_moved_bundles_without_development_files(self):
+        """Use only the two actual result directories and keep private locations out."""
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            catalog, roots = self.candidate(root)
-            path, digest = self.selection(root, catalog)
-            report = self.analysis.analyze(*roots, catalog_path=path, catalog_sha256=digest)
-            self.assertEqual(report['selection_sha256'], digest)
-            self.assertEqual([row['run_id'] for row in report['cases']],
-                             [case['accepted']['run_id'] for case in catalog['cases']])
-            self.assertEqual({row['source_commit'] for row in report['cases']}, {'b' * 40})
-            self.assertNotIn(str(root), self.analysis.encode(report).decode())
-            output = root / 'cli-output'
-            with mock.patch('sys.argv', ['analysis.py', *map(str, roots), str(output),
-                                        '--catalog', str(path), '--catalog-sha256', digest]):
+            roots = self.fresh_pair(root)
+            standard = roots[0].rename(root / 'moved')
+            verizon = roots[1]
+            output = root / 'reports'
+            with mock.patch('sys.argv', ['analysis.py', '--runs', str(standard), str(verizon),
+                                         str(output)]):
                 self.analysis.main()
-            self.assertEqual((output / 'comparison.json').read_bytes(),
-                             self.analysis.encode(report))
-        self.assertEqual((PROJECT / 'cases.json').read_bytes(), tracked)
-        self.assertNotIn('selection_sha256', self.analysis.load_catalog())
+            self.assertEqual(output.stat().st_mode & 0o077, 0)
+            raw = (output / 'comparison.json').read_text()
+            report = json.loads(raw)
+            self.assertEqual(report['schema_version'], 2)
+            self.assertEqual([row['received'] for row in report['cases']], [53, 53])
+            self.assertNotIn(str(root), raw)
+            self.assertNotIn('e' * 32, raw)
+            self.assertNotIn('source_commit', raw)
+            self.assertIn('53/53/53', (output / 'comparison.md').read_text())
+            self.assertEqual(len((output / 'comparison.csv').read_text().splitlines()), 3)
+            with self.assertRaisesRegex(ValueError, 'canonical.*policy'):
+                self.analysis.analyze(verizon, standard, runs=True)
 
-    def test_external_selection_hash_policy_cases_and_candidate_pair_are_closed(self):
-        """Only observation pins may differ; the pair retains one source and distinct UUIDs."""
+    def test_different_host_incomplete_replay_and_resource_drift_are_rejected(self):
+        """Valid artifact hashes alone cannot establish the selected comparison."""
+        changes = (
+            ('infrastructure.invocation', {'owners': [{'owner_id': 'local',
+                                                       'machine_id': 'f' * 32}]}, 'same host'),
+            ('infrastructure.replay_validation', {'cleanup': 'unverified'}, 'cleanup'),
+            ('infrastructure.replay_validation', {'inputs': {'preset': 'other'}}, 'replay'),
+            ('resources.requested.json', {'processing_children': 2}, 'resource policy'),
+            ('resources.requested.json', {'allocations': {}}, 'resource policy'),
+        )
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            catalog, _ = self.candidate(root)
-            path, digest = self.selection(root, catalog)
-            with self.assertRaises(ValueError):
-                self.analysis.load_catalog(path, 'f' * 64)
-            for mutation in ('runnable', 'policy', 'reordered', 'duplicate', 'same_run',
-                             'mixed_source', 'unknown_pin_field'):
-                changed = deepcopy(catalog)
-                if mutation == 'runnable':
-                    changed['runnable_files']['software.yaml'] = 'f' * 64
-                elif mutation == 'policy':
-                    changed['cases'][0]['network_emulation'] = True
-                elif mutation == 'reordered':
-                    changed['cases'].reverse()
-                elif mutation == 'duplicate':
-                    changed['cases'][1] = deepcopy(changed['cases'][0])
-                elif mutation == 'same_run':
-                    changed['cases'][1]['accepted']['run_id'] = changed['cases'][0][
-                        'accepted']['run_id']
-                elif mutation == 'mixed_source':
-                    changed['cases'][1]['accepted']['source_commit'] = 'c' * 40
-                else:
-                    changed['cases'][0]['accepted']['extra'] = True
-                path, digest = self.selection(root, changed)
-                with self.subTest(mutation=mutation), self.assertRaises(ValueError):
-                    self.analysis.load_catalog(path, digest)
-            duplicate_json = canonical_json(catalog).replace(
-                b'"schema_version":1', b'"schema_version":1,"schema_version":1', 1)
-            path.write_bytes(duplicate_json)
-            with self.assertRaises(ValueError):
-                self.analysis.load_catalog(path, hashlib.sha256(duplicate_json).hexdigest())
-            oversized = b' ' * (1024**2 + 1) + canonical_json(catalog)
-            path.write_bytes(oversized)
-            with self.assertRaises(ValueError):
-                self.analysis.load_catalog(path, hashlib.sha256(oversized).hexdigest())
+            roots = self.fresh_pair(Path(temporary))
+            manifest = roots[1] / 'result.json'
+            original = manifest.read_bytes()
+            for role, update, error in changes:
+                with self.subTest(role=role, update=update):
+                    result = json.loads(original)
+                    record = result['artifacts'][role]
+                    path = roots[1] / record['path']
+                    before = path.read_bytes()
+                    raw = canonical_json({**json.loads(before), **update})
+                    path.write_bytes(raw)
+                    record.update(size=len(raw), sha256='sha256:' + hashlib.sha256(raw).hexdigest())
+                    manifest.write_bytes(canonical_json(result))
+                    with self.assertRaisesRegex(ValueError, error):
+                        self.analysis.analyze(*roots, runs=True)
+                    path.write_bytes(before)
 
-    def test_external_selection_rejects_stale_pins_and_false_source_claims(self):
-        """PAX comments check archive-claim consistency and do not attest a clean checkout."""
+    def test_distinct_complete_runs_and_unchanged_lock_required(self):
+        """A missing teardown can still be a successful generic benchmark."""
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            catalog, roots = self.candidate(root)
-            changed = deepcopy(catalog)
-            changed['cases'][0]['accepted']['files']['source.tar'] = 'f' * 64
-            path, digest = self.selection(root, changed)
-            with self.assertRaises(ValueError):
-                self.analysis.analyze(*roots, catalog_path=path, catalog_sha256=digest)
-            for case in catalog['cases']:
-                case['accepted']['source_commit'] = 'c' * 40
-            path, digest = self.selection(root, catalog)
-            with self.assertRaisesRegex(ValueError, 'archive.*commit'):
-                self.analysis.analyze(*roots, catalog_path=path, catalog_sha256=digest)
-            for case in catalog['cases']:
-                case['accepted']['source_commit'] = 'b' * 40
-            with tarfile.open(roots[0] / 'source.tar', 'w', format=tarfile.USTAR_FORMAT) as archive:
-                archive.addfile(tarfile.TarInfo('no-pax-commit'))
-            accepted = catalog['cases'][0]['accepted']
-            raw = (roots[0] / 'source.tar').read_bytes()
-            accepted['files']['source.tar'] = hashlib.sha256(raw).hexdigest()
-            preserved = json.loads((roots[0] / 'inventory.json').read_bytes())
-            preserved['source.tar'] = {'bytes': len(raw), 'sha256': accepted['files']['source.tar']}
-            (roots[0] / 'inventory.json').write_bytes(canonical_json(preserved))
-            accepted['files']['inventory.json'] = hashlib.sha256(
-                (roots[0] / 'inventory.json').read_bytes()).hexdigest()
-            path, digest = self.selection(root, catalog)
-            with self.assertRaisesRegex(ValueError, 'archive.*commit'):
-                self.analysis.analyze(*roots, catalog_path=path, catalog_sha256=digest)
+            roots = self.fresh_pair(Path(temporary))
+            manifest = roots[1] / 'result.json'
+            original = json.loads(manifest.read_bytes())
+            first = json.loads((roots[0] / 'result.json').read_bytes())
+            retained = {'status': 'not_requested', 'requested': False, 'detail': None}
+            for change, error in (({'run_id': first['run_id']}, 'distinct'),
+                                  ({'deployment_teardown': retained}, 'teardown'),
+                                  ({'lock_sha256': 'sha256:' + '0' * 64}, 'experiment lock')):
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, error):
+                    manifest.write_bytes(canonical_json({**original, **change}))
+                    self.analysis.analyze(*roots, runs=True)
 
-    def test_external_selection_requires_the_declared_canonical_native_policy(self):
+    def test_runs_require_the_declared_canonical_native_policy(self):
         """Repinning a valid lock cannot change resources, software or case network policy."""
         for mutation in ('resources', 'network', 'software_pin'):
             with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
-                catalog, roots = self.candidate(root)
-                actual, _ = load_lock(roots[0] / 'native-result/experiment_lock.json')
+                roots = self.fresh_pair(root)
+                actual, _ = load_lock(roots[0] / 'experiment_lock.json')
                 if mutation == 'resources':
                     changed = replace(actual, benchmark=replace(actual.benchmark, config={
                         **actual.benchmark.config, 'application_worker_cpu': 2.0}))
@@ -269,21 +243,10 @@ class CellularNetworkAnalysisTests(unittest.TestCase):
                     changed = replace(actual, software=(replace(module, config=config),
                                                         actual.software[1]))
                 lock = prepare_lock(changed).serialized
-                # Rebuild a real bundle, instead of bypassing native lock validation.
-                shutil.rmtree(roots[0] / 'native-result')
-                catalog['cases'][0]['accepted'] = synthetic_bundle(roots[0],
-                    catalog['cases'][0]['accepted']['run_id'], lock=lock, source_commit='b' * 40)
-                path, digest = self.selection(root, catalog)
+                roots[0] = synthetic_bundle(root / 'modified',
+                    '00000000-0000-4000-8000-000000000003', lock=lock)
                 with self.assertRaisesRegex(ValueError, 'canonical.*policy'):
-                    self.analysis.analyze(*roots, catalog_path=path, catalog_sha256=digest)
-
-    def test_external_catalog_flags_must_be_supplied_together(self):
-        """CLI refuses an unpinned selection before inspecting operator evidence."""
-        for option in ('--catalog', '--catalog-sha256'):
-            with mock.patch('sys.argv', ['analysis.py', 'standard', 'verizon', 'output',
-                                        option, 'value']), redirect_stderr(io.StringIO()), \
-                    self.assertRaises(SystemExit):
-                self.analysis.main()
+                    self.analysis.analyze(*roots, runs=True)
 
     def test_real_native_replay_and_deterministic_outputs_survive_moved_input(self):
         """Re-extract synthetic full-corpus logs and produce path-independent reports."""
