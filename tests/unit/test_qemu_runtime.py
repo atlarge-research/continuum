@@ -2330,7 +2330,8 @@ class RetainedAdmissionTests(RetainedPhaseCase):
         self.destroy.assert_not_called()
 
     def test_replays_receipts_and_checks_exact_domains_under_guard(self):
-        with self.admit() as (state, deployment):
+        with self.admit() as (state, deployment, predecessor):
+            self.assertEqual(predecessor.serialized, self.lock_path.read_bytes())
             self.assertEqual(state, self.state)
             self.assertEqual(deployment, self.deployment)
             self.assertEqual(self.events[0], "lock")

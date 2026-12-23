@@ -278,7 +278,7 @@ class QemuCpuAffinityTests(unittest.TestCase):
                       patch.object(runtime, '_owner_guards') as guards,
                       patch.object(runtime, '_inspect_workspace_root'),
                       patch.object(runtime.host_transport, 'query'),
-                      patch.object(runtime, '_load_retained_state', return_value=state),
+                      patch.object(runtime, '_load_retained_state', return_value=(state, None)),
                       patch.object(runtime, '_verify_retained_ssh_files'),
                       patch.object(runtime, '_verify_guest_ssh'),
                       patch.object(qemu, 'verify_bound_domains')):

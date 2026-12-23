@@ -38,7 +38,7 @@ from infrastructure.qemu.qemu import BaseRecipe, validate_base_recipe_variables
 from infrastructure.registry_forwarding import registry_forwards
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_experiment import Phase
-from input.configuration.resolved_lock import prepare_lock, load_lock
+from input.configuration.resolved_lock import prepare_lock
 from input.configuration.runtime_receipt import canonical_json, decode_json, write_private_receipt
 from input.configuration.validation_utils import is_int
 from modules.infrastructure.qemu import runtime as qemu_runtime
@@ -52,6 +52,7 @@ from modules.infrastructure.qemu.phase_attempt import (
 from modules.infrastructure.qemu.deployment_state import (
     advance_state,
     record_infrastructure,
+    state_bytes,
     write_state,
 )
 from modules.software.kubernetes.runtime_assets import FLANNEL_MANIFEST_SHA256
@@ -967,7 +968,7 @@ def _phase_snapshot(directory, prepared, run_id, filename):
     if directory.resolve(strict=True) != directory:
         raise ValueError('phase result requires a canonical directory')
     _, receipt = _retained_document(directory / filename)
-    lock, _ = _retained_document(directory / 'experiment_lock.json')
+    lock = _private_bytes(directory / 'experiment_lock.json')
     state_raw, state = _retained_document(directory / 'deployment_state.json')
     experiment = prepared.experiment
     if lock != prepared.serialized:
@@ -1293,8 +1294,7 @@ def _resume_software(
 def _run_retained_experiment(experiment, prepared, admission, *, repo_root, attest_sshd,
                              run_id=None, expected_state_sha256=None):
     """Consume the same resolved experiment and prepared lock used by admission routing."""
-    software = experiment.run.targets == ("software",)
-    admission = _invocation(admission, retained=software)
+    admission = _invocation(admission, retained=experiment.run.targets == ("software",))
     producer, declarations = _retained_plan(experiment, prepared, admission)
     bundle = python_bootstrap.prepare_bundle(
         admission.guest_python_bundle, admission.guest_python_manifest,
@@ -1361,7 +1361,7 @@ def _run_retained_experiment(experiment, prepared, admission, *, repo_root, atte
                     experiment, capacities, repo_root=repo_root,
                     reserved_ips=admission.reserved_ips, on_verified_exit=finish,
                     **_owner_options(admission),
-                ) as (state, deployment):
+                ) as (state, deployment, predecessor):
                     _check_expected_state(admission, expected_state_sha256)
                     _snapshot_guest_trust(deployment, directory)
                     progress.deployment_entered = True
@@ -1369,7 +1369,10 @@ def _run_retained_experiment(experiment, prepared, admission, *, repo_root, atte
                     python_installations = _workload_python(
                         bundle, deployment, directory, progress, verify_only=True,
                     )
-                    attempt = begin_attempt(experiment, prepared, state, directory)
+                    attempt = begin_attempt(
+                        experiment, prepared, state, directory,
+                        predecessor_lock=predecessor.serialized,
+                    )
                     _resume_software(
                         experiment, prepared, admission, deployment, directory, run_id,
                         transport, batch, flannel, attest_sshd, progress, repo_root,
@@ -1472,24 +1475,17 @@ def read_retained_phase_result(directory, prepared, *, run_id):
     return receipt
 
 
-def _admit_prior_software(experiment, prepared, state, admission, directory, images):
+def _admit_prior_software(experiment, prior_prepared, state, admission, directory, *, images):
     """Bind one successful prior leg, never a latest result or historical retry grant."""
     root = admission.base_path / ".continuum"
     if any(os.path.lexists(root / name) for name in
            ("benchmark_attempt.json", "benchmark_attempt_completed.json")):
         raise ValueError("existing benchmark attempt requires separate recovery or reuse authority")
-    lock, _document = _retained_document(root / "experiment_lock.json")
-    state_raw, state_doc = _retained_document(root / "state.json")
-    if (state_doc["phase_completed"] != "software"
-        or state_doc["deployment_id"] != state.deployment_id
-        or state_doc["resume_fingerprint"] != prepared.resume_fingerprint):
+    lock = prior_prepared.serialized
+    state_raw = state_bytes(state)
+    if (lock != _private_bytes(root / "experiment_lock.json")
+        or state_raw != _private_bytes(root / "state.json")):
         raise ValueError("retained software predecessor changed")
-    prior, _plan = load_lock(root / "experiment_lock.json")
-    prior_prepared = prepare_lock(prior)
-    if (prior_prepared.serialized != lock or prior.run.targets[-1:] != ("software",)
-        or prior.provider.config["delete_on_exit"] is not False
-        or prior_prepared.resume_fingerprint != prepared.resume_fingerprint):
-        raise ValueError("retained lock does not describe compatible retained software")
     candidates = []
     entries = tuple(path for path in admission.evidence_root.iterdir()
                     if re.fullmatch(r"[0-9a-f]{32}", path.name))
@@ -1512,11 +1508,11 @@ def _admit_prior_software(experiment, prepared, state, admission, directory, ima
             if (not is_int(receipt.get("schema_version"))
                 or any(receipt.get(key) != value for key, value in expected.items())):
                 continue
-            snapshot = _private_bytes(source / 'deployment_state.json')
-            if snapshot != state_raw or not _matches_file_pin(
-                    receipt.get('deployment_state'), 'deployment_state.json', snapshot):
+            if (_private_bytes(source / 'deployment_state.json') != state_raw
+                or not _matches_file_pin(receipt.get('deployment_state'),
+                                         'deployment_state.json', state_raw)):
                 raise ValueError('software predecessor state snapshot differs')
-            copies = {'software_leg.json': raw, 'software_state.json': snapshot}
+            copies = {'software_leg.json': raw, 'software_state.json': state_raw}
             if filename == "phase_leg.json":
                 network_fields = {filename.removesuffix('.json')
                                   for _role, filename in _fresh_network_artifacts(experiment)}
@@ -1542,7 +1538,7 @@ def _admit_prior_software(experiment, prepared, state, admission, directory, ima
             else:
                 if _fresh_network_artifacts(experiment):
                     raise ValueError("shaped benchmark continuation requires a fresh software seed")
-                _retained_plan(prior, prior_prepared, admission)
+                _retained_plan(prior_prepared.experiment, prior_prepared, admission)
                 if (set(receipt) != set(expected) | {"kind", "same_source_revision", "deployment_state"}
                     or receipt["kind"] != "ContinuumRetainedLeg"
                     or receipt["same_source_revision"] != "operator-precondition"):
@@ -1672,13 +1668,15 @@ def _run_retained_benchmark(experiment, prepared, admission, *, repo_root, attes
                 experiment, capacities, repo_root=repo_root, reserved_ips=admission.reserved_ips,
                 on_guarded_exit=guarded_exit,
                 **_owner_options(admission),
-            ) as (state, deployment):
+            ) as (state, deployment, predecessor):
                 _check_expected_state(admission, expected_state_sha256)
                 _snapshot_guest_trust(deployment, directory)
                 progress.deployment_entered, progress.phase = True, state.phase_completed
                 try:
-                    prior = _admit_prior_software(experiment, prepared, state, admission,
-                                                  directory, software_images)
+                    prior = _admit_prior_software(
+                        experiment, predecessor, state, admission, directory,
+                        images=software_images,
+                    )
                     network_baseline = None
                     network_capture = None
                     if network_required:
@@ -1702,13 +1700,13 @@ def _run_retained_benchmark(experiment, prepared, admission, *, repo_root, attes
                         invocation_dir=directory, prior_evidence=prior, runtimes=runtimes,
                         flannel_source=flannel,
                     )
-                    prior_lock_path = admission.base_path / ".continuum/experiment_lock.json"
-                    if _private_bytes(prior_lock_path) != prior.prior.serialized:
-                        raise ValueError("software predecessor lock changed during verification")
                     if (network_baseline is not None
                         and network_baseline != _retained_network_bytes(admission, directory)):
                         raise ValueError("network predecessor changed during verification")
-                    attempt = begin_attempt(experiment, prepared, state, directory)
+                    attempt = begin_attempt(
+                        experiment, prepared, state, directory,
+                        predecessor_lock=predecessor.serialized,
+                    )
                     write_private_receipt(directory / "retained/benchmark_attempt.json",
                                           attempt.serialized, "benchmark attempt snapshot")
                     ids = tuple(sorted({i for image in declarations for i in image.target_vm_ids}))

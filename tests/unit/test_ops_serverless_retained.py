@@ -278,8 +278,8 @@ class OpsServerlessRetainedTests(unittest.TestCase):
                 'primary_failure_type': 'RuntimeError',
             })+b'\n', 'failed prior attempt without a snapshot')
 
-            prior = pilot._admit_prior_software(bench.experiment, bench, state,
-                                                admission, consumer, images)
+            prior = pilot._admit_prior_software(bench.experiment, seed, state,
+                                                admission, consumer, images=images)
             self.assertEqual(prior.prior.serialized, seed.serialized)
             self.assertEqual(prior.state.guests, deployment.bindings)
             self.assertEqual(len(prior.state.guests), 7)
@@ -290,11 +290,11 @@ class OpsServerlessRetainedTests(unittest.TestCase):
             self.assertEqual(pilot.read_fresh_phase_result(
                 result.directory, seed, run_id=result.run_id)['unexpected'], 1)
             with self.assertRaisesRegex(ValueError, 'predecessor evidence'):
-                pilot._admit_prior_software(bench.experiment, bench, state,
-                                            admission, consumer, images)
+                pilot._admit_prior_software(bench.experiment, seed, state,
+                                            admission, consumer, images=images)
 
             receipt['primary_failure_type'] = 'RuntimeError'
             write_private_receipt(path, canonical_json(receipt)+b'\n', 'inert tampering')
             with self.assertRaisesRegex(ValueError, 'one exact successful'):
-                pilot._admit_prior_software(bench.experiment, bench, state,
-                                            admission, consumer, images)
+                pilot._admit_prior_software(bench.experiment, seed, state,
+                                            admission, consumer, images=images)

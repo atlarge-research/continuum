@@ -20,10 +20,12 @@ class PhaseAttemptTests(test_qemu_runtime.RetainedPhaseCase):
         self.directory = self.base.parent / "evidence"
         self.directory.mkdir(mode=0o700)
         self.prepared = prepare_lock(self.experiment)
+        self.predecessor_lock = self.lock_path.read_bytes()
 
     def begin(self):
         return phase_attempt.begin_attempt(
             self.experiment, self.prepared, self.state, self.directory,
+            predecessor_lock=self.predecessor_lock,
         )
 
     def test_benchmark_uses_separate_single_use_markers(self):
@@ -38,7 +40,9 @@ class PhaseAttemptTests(test_qemu_runtime.RetainedPhaseCase):
         prepared = prepare_lock(experiment)
         directory = self.directory / "benchmark"
         directory.mkdir()
-        attempt = phase_attempt.begin_attempt(experiment, prepared, software, directory)
+        attempt = phase_attempt.begin_attempt(
+            experiment, prepared, software, directory, predecessor_lock=self.prepared.serialized,
+        )
         self.assertEqual(attempt.path.name, "benchmark_attempt.json")
         benchmark = advance_state(software, experiment, prepared, self.owners,
                                   self.allocations, "benchmark", software.created_at)
@@ -50,7 +54,10 @@ class PhaseAttemptTests(test_qemu_runtime.RetainedPhaseCase):
         self.assertEqual((software_attempt.path.parent / "phase_attempt_completed.json").read_bytes(),
                          old_completed)
         with self.assertRaisesRegex(ValueError, "attempt"):
-            phase_attempt.begin_attempt(experiment, prepared, software, directory)
+            phase_attempt.begin_attempt(
+                experiment, prepared, software, directory,
+                predecessor_lock=self.prepared.serialized,
+            )
 
     def test_preserves_exact_predecessors_and_blocks_replay(self):
         lock = self.lock_path.read_bytes()
@@ -67,13 +74,17 @@ class PhaseAttemptTests(test_qemu_runtime.RetainedPhaseCase):
         """Do not reorder the supplied bindings when matching the admitted state."""
         changed = replace(self.state, guests=tuple(reversed(self.state.guests)))
         with self.assertRaisesRegex(ValueError, "predecessor state changed"):
-            phase_attempt.begin_attempt(self.experiment, self.prepared, changed, self.directory)
+            phase_attempt.begin_attempt(
+                self.experiment, self.prepared, changed, self.directory,
+                predecessor_lock=self.predecessor_lock,
+            )
         self.assertFalse((self.base / ".continuum/phase_attempt.json").exists())
 
     def test_rejects_foreign_prepared_and_symlink_receipt(self):
         with self.assertRaisesRegex(ValueError, "prepared"):
             phase_attempt.begin_attempt(
                 replace(self.experiment), self.prepared, self.state, self.directory,
+                predecessor_lock=self.predecessor_lock,
             )
         target = self.lock_path.with_suffix(".saved")
         self.lock_path.rename(target)

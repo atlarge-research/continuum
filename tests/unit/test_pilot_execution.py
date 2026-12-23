@@ -20,7 +20,7 @@ from infrastructure.oci_image_identity import BlobDescriptor, ImageIdentity, Lea
 from infrastructure.qemu.qemu import BaseRecipe
 from input.configuration.descriptor_discovery import ModuleKind
 from input.configuration.resolved_experiment import ModuleIdentity
-from input.configuration.resolved_lock import prepare_lock
+from input.configuration.resolved_lock import load_lock, prepare_lock
 from input.configuration.runtime_receipt import (
     ReceiptDurabilityError, canonical_json, write_private_receipt,
 )
@@ -236,6 +236,44 @@ class PilotExecutionTests(PilotCase):
         predecessor.write_bytes(b"substituted predecessor")
         with self.assertRaises(ValueError):
             load_result_bundle(moved)
+
+    def test_resume_rejects_replaced_lock_before_either_attempt(self):
+        """Another valid lock can request teardown and retain the same resume fingerprint."""
+        for target in ("software", "benchmark"):
+            with self.subTest(target=target):
+                self._replace_predecessor(target)
+
+    def _replace_predecessor(self, target):
+        begin = pilot_execution.begin_attempt
+        fixture = pilot_case(self)
+        root = fixture.base / ".continuum"
+        attempts = []
+
+        def substitute(experiment, prepared, state, directory, **kwargs):
+            if experiment.run.targets == (target,):
+                path = root / "experiment_lock.json"
+                prior, _ = load_lock(path)
+                provider = replace(prior.provider, config={
+                    **prior.provider.config, "delete_on_exit": True,
+                })
+                changed = prepare_lock(replace(prior, provider=provider))
+                self.assertEqual(prepared.resume_fingerprint, changed.resume_fingerprint)
+                self.assertNotEqual(path.read_bytes(), changed.serialized)
+                path.write_bytes(changed.serialized)
+                attempts.append(directory)
+            return begin(experiment, prepared, state, directory, **kwargs)
+
+        expected = pilot_execution.PhaseLegFailure if target == "software" else ValueError
+        with patch.object(pilot_execution, "begin_attempt", substitute):
+            with self.assertRaisesRegex(expected, "predecessor lock changed"):
+                fixture.benchmark_continuation(producer="retained", produce_entries=True)
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse((attempts[0] / "predecessor_lock.json").exists())
+        marker = "phase_attempt.json" if target == "software" else "benchmark_attempt.json"
+        self.assertFalse((root / marker).exists())
+        events = fixture.continuation[0]
+        self.assertNotIn("sshd", events)
+        self.assertNotIn("destroy", events)
 
     def test_retained_benchmark_pre_attempt_rejections_preserve_guests_and_state(self):
         for failure in ("missing evidence", "existing attempt", "software identity", "config", "image",
@@ -912,7 +950,7 @@ class PilotExecutionTests(PilotCase):
             self.events.append("admit")
             if not self.deployment.known_hosts.exists():
                 write_private_receipt(self.deployment.known_hosts, b'public fixture pins\n', 'pins')
-            yield self.prior_state, self.deployment
+            yield self.prior_state, self.deployment, prepared
             self.events.append("final identity")
             if fail == "identity":
                 raise RuntimeError("final identity")

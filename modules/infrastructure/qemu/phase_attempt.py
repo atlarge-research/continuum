@@ -101,7 +101,9 @@ def read_attempt(started_path, completed_path, prepared, *, deployment_id,
     return started, completed
 
 
-def begin_attempt(experiment, prepared, state, directory: Path) -> PhaseAttempt:
+def begin_attempt(
+    experiment, prepared, state, directory: Path, *, predecessor_lock: bytes,
+) -> PhaseAttempt:
     """Preserve predecessors then durably start, before any resumed guest effects.
 
     The caller holds retained admission. This first slice refuses every existing
@@ -127,6 +129,8 @@ def begin_attempt(experiment, prepared, state, directory: Path) -> PhaseAttempt:
         raise ValueError("existing phase attempt requires separate recovery or reuse authority")
     lock = _private_bytes(root / "experiment_lock.json")
     state_raw = _private_bytes(root / "state.json")
+    if lock != predecessor_lock:
+        raise ValueError("attempt predecessor lock changed since retained admission")
     if state_raw != state_bytes(state):
         raise ValueError("attempt predecessor state changed since retained admission")
     write_private_receipt(directory / "predecessor_lock.json", lock, "predecessor lock")

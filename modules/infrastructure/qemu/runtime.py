@@ -778,16 +778,17 @@ def _load_retained_state(experiment, workspaces, allocations):
     ):
         raise ValueError("QEMU prior lock does not describe an intentionally retained prior leg")
     prepared = prepare_lock(experiment)
-    if prepare_lock(prior).resume_fingerprint != prepared.resume_fingerprint:
+    predecessor = prepare_lock(prior)
+    if predecessor.resume_fingerprint != prepared.resume_fingerprint:
         raise ValueError("QEMU prior lock is incompatible with the requested resume")
     _require_retained_file(state_file_path(experiment))
-    return load_resume_state(experiment, prepared, workspaces, allocations)
+    return load_resume_state(experiment, prepared, workspaces, allocations), predecessor
 
 
 @contextmanager
 def admit_retained(experiment, capacities, *, repo_root, reserved_ips, on_verified_exit=None,
                    on_guarded_exit=None, owner_admissions=(), local_admission=None):
-    """Hold the UID guard through retained identity verification and the caller's body.
+    """Yield the admitted state, deployment and predecessor lock under the UID guard.
 
     The caller must use the same source revision and establish separate authority
     for phase execution or recovery from a partially attempted phase. The optional
@@ -818,7 +819,7 @@ def admit_retained(experiment, capacities, *, repo_root, reserved_ips, on_verifi
         _inspect_workspace_root(launch)
         for owner in launch.workers:
             host_transport.query(owner, launch.config, 'retained', _owner_request(launch, owner))
-        state = _load_retained_state(experiment, workspaces, allocations)
+        state, predecessor = _load_retained_state(experiment, workspaces, allocations)
         _verify_retained_ssh_files(launch, workload_ips)
         domains = tuple(qemu.BoundDomain(
             row.owner_id, row.uuid, row.name, (str(row.overlay_path), str(row.cloud_init_path)),
@@ -837,7 +838,7 @@ def admit_retained(experiment, capacities, *, repo_root, reserved_ips, on_verifi
             _teardown_owners(launch, domains)
 
         try:
-            yield state, _deployment(launch, domains)
+            yield state, _deployment(launch, domains), predecessor
             check_guards()
             _verify_owners(launch, domains)
             _verify_guest_ssh(launch, timeout_seconds=30)

@@ -531,7 +531,9 @@ class PilotCase(unittest.TestCase):
             prior = replace(prior, run=replace(prior.run, targets=("software",),
                                                required_prior_phase="infrastructure"))
             prepared = prepare_lock(prior)
-            attempt = phase_attempt.begin_attempt(prior, prepared, state, directory)
+            attempt = phase_attempt.begin_attempt(
+                prior, prepared, state, directory, predecessor_lock=infra_lock.serialized,
+            )
         state = pilot_execution.advance_state(state, prior, prepared, deployment.owners,
             deployment.allocations, "software", pilot_execution.datetime.now(pilot_execution.timezone.utc))
         write_state(prior, prepared, deployment.owners, deployment.allocations, state)
