@@ -49,55 +49,6 @@ class MemoryResultTests(native.DenseReplayCase):
                     self.assertEqual(set(row['pods']), set(result['pod_uids']))
                     self.assertEqual(set(row['raw_commands']), {'node', 'pods', 'free', 'meminfo'})
 
-    def test_private_reader_rejects_stock_even_with_joint_points(self):
-        for size in (10, 100):
-            with self.subTest(pods=size), TemporaryDirectory() as tmp:
-                path = _path(Path(tmp)) if size == 10 else self._fixture('runc-python')
-                inputs, nodes, phases = dense_memory_replay.stock_inputs(path)
-                self.assertEqual(inputs.count, size)
-                self.assertEqual(len(nodes), 2)
-                self.assertTrue(all(report['joint_attempts'] for _, report in phases.values()))
-                with self.assertRaisesRegex(ValueError, 'private producer held'):
-                    study.read_producer_case(path, pods=size)
-
-    def test_private_reader_keeps_the_complete_verified_report(self):
-        experiment = PROJECT/'r12-runc-python-memory-pods100.yaml'
-        with TemporaryDirectory() as tmp:
-            path = _moved(Path(tmp), 'sorted', public=experiment, owner=native,
-                          build=lambda _: self._fixture('runc-python'))
-            inputs, nodes, _ = dense_memory_replay.stock_inputs(path)
-            # Only the project binding and propagation of exclusions are under test here.
-            report = {'status': 'discrete_windows_matched', 'holds': [],
-                      'operands': [{'storage_ordinals': [3, 5]}],
-                      'phases': {'loaded': {'attempts': [{'attempt': i} for i in (1, 2, 3)],
-                                             'joint_attempts': [2, 3]}}}
-            with patch.object(study.dense_producer_replay, 'producer_inputs',
-                              return_value=(inputs, nodes, report)) as replayed:
-                case = study.read_producer_case(path, pods=100)
-                replayed.assert_called_once_with(path, include_operands=True)
-                with self.assertRaisesRegex(ValueError, 'density differs'):
-                    study.read_producer_case(path, pods=400)
-            self.assertEqual(case['producer_replay'], report)
-            self.assertEqual(case['case'], 'r12-runc-python-pods100')
-            self.assertEqual(len(case['checkpoint_versions']), 101)
-            self.assertFalse(case['scientific_qualified'] or case['continuous_coverage']
-                             or case['producer_clock_qualified'])
-            self.assertNotIn('phases', case)
-
-    def test_ten_uses_the_private_membership_reader(self):
-        with TemporaryDirectory() as tmp:
-            path = _path(Path(tmp))
-            inputs, nodes, _ = dense_memory_replay.stock_inputs(path)
-            report = {'membership': {'loaded_running': 10}, 'holds': []}
-            with patch.object(study.producer_replay, 'producer_inputs',
-                              return_value=(inputs, nodes, report)) as replayed:
-                case = study.read_producer_case(path, pods=10)
-                replayed.assert_called_once_with(path, include_operands=True)
-            self.assertEqual(case['producer_replay'], report)
-            self.assertIsNone(case['checkpoint_versions'])
-            with self.assertRaisesRegex(ValueError, 'Invalid R12 producer density'):
-                study.read_producer_case(path, pods=10.0)
-
     def test_retained_attempt_outside_the_joint_window_does_not_contribute(self):
         with TemporaryDirectory() as tmp:
             _, _, phases = dense_memory_replay.stock_inputs(_path(Path(tmp)))
@@ -210,31 +161,6 @@ class MemoryComparisonTests(unittest.TestCase):
         self.assertEqual(values['kubernetes'], -1)
         self.assertEqual(values['linux'], -2)
         self.assertEqual(values['pod_metrics'], 3.5)
-
-    def test_private_metrics_count_distinct_producer_times_per_source(self):
-        # The API rounds all these distinct producer times to the same second.
-        def point(record):
-            wire = '2026-11-26T00:00:00Z'
-            offset = (study.timestamp(record['timestamp'])-study.timestamp(wire))//1000
-            return {'api_timestamp': wire,
-                    'producer_latest_timestamp_ns': study.timestamp(wire)+offset,
-                    'memory_quantity': record['memory_quantity']}
-
-        run = _operands()
-        rows = []
-        for phase, data in run.pop('phases').items():
-            for sample in data['joint']:
-                rows.append({'kind': 'linux-worker', 'phase': phase,
-                             'free_bytes': sample['free_bytes']})
-                rows.append({'kind': 'kubernetes-worker', 'phase': phase, **point(sample['node'])})
-                for name, pod in sample.get('pods', {}).items():
-                    rows.append({'kind': 'kubernetes-pod-container', 'phase': phase,
-                                 'pod_uid': run['pod_uids'][name], **point(pod)})
-        run['producer_replay'] = {'operands': rows}
-        self.assertEqual(study.measurements(run), study.measurements(_operands()))
-        del rows[-1]['producer_latest_timestamp_ns']
-        with self.assertRaises(KeyError):
-            study.measurements(run)
 
     def test_duplicate_timestamps_do_not_discard_a_linux_acquisition(self):
         run = _operands()
