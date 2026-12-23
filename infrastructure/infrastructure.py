@@ -198,63 +198,6 @@ using the --file option"""
     return machines_per_node
 
 
-def create_keypair(config, machines):
-    """Create the guest keypair on the controller and copy it to worker run roots."""
-    logging.info("Create SSH keys to be used with VMs")
-    key = config["ssh_key"]
-    key_dir = os.path.dirname(key)
-    keypair = [key, f"{key}.pub"]
-    batches = [[["mkdir", "-m", "700", "-p", key_dir]]]
-    if not os.path.isfile(key):
-        batches.append([["ssh-keygen", "-t", "rsa", "-b", "4096", "-f", key, "-N", "", "-q"]])
-    batches.append([["chmod", "600", path] for path in keypair])
-
-    # Machine.process without an SSH target always runs on the controller.
-    controller = machines[0]
-    for batch in batches:
-        for output, error in controller.process(config, batch):
-            if error or output:
-                logging.error("Controller guest key setup failed: %s", "\n".join(error + output))
-                sys.exit(1)
-
-    for machine in machines:
-        if machine.is_local:
-            continue
-        prepare = (
-            'test ! -L "$1" && mkdir -m 700 -p -- "$1" && chmod 700 -- "$1"'
-            ' && mktemp -d -- "$1/.upload.XXXXXXXX"'
-        )
-        output, error = machine.process_on_owner(
-            config, ["sh", "-c", prepare, "sh", key_dir], timeout_seconds=30,
-        )[0]
-        if error or len(output) != 1:
-            logging.error("Guest key staging on %s failed: %s", machine.name,
-                          "\n".join(error + output))
-            sys.exit(1)
-        staging = output[0]
-        if (os.path.normpath(os.path.dirname(staging)) != os.path.normpath(key_dir)
-                or not os.path.basename(staging).startswith(".upload.")):
-            logging.error("Invalid guest key staging path from %s: %r", machine.name, staging)
-            sys.exit(1)
-        output, error = machine.copy_to_worker(config, keypair, os.path.join(staging, ""))
-        if not (output or error):
-            # Keep the previous keys until both uploads have finished. The controller may see
-            # the same filesystem as this worker, so never truncate a source key in place.
-            install = (
-                'test ! -d "$3" && test ! -d "$4"'
-                ' && test -f "$1/$2" && test -f "$1/$2.pub"'
-                ' && mv -fT -- "$1/$2" "$3" && mv -fT -- "$1/$2.pub" "$4" && rmdir -- "$1"'
-            )
-            output, error = machine.process_on_owner(
-                config, ["sh", "-c", install, "sh", staging, os.path.basename(key), *keypair],
-                timeout_seconds=30,
-            )[0]
-        if output or error:
-            logging.error("Guest key transfer to %s failed: %s", machine.name,
-                          "\n".join(error + output))
-            sys.exit(1)
-
-
 def create_tmp_dir(config, machines):
     """Generate a temporary directory for generated files.
     This directory is located inside the benchmark git repository.

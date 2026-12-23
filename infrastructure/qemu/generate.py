@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import sys
 import socket
+import stat
 import struct
 import subprocess
 import tempfile
@@ -150,6 +151,29 @@ def _render_user_data(hostname, guest_user, ssh_key, *, host_key=None):
             "ssh_keys": {"ed25519_private": host_key.private, "ed25519_public": host_key.public},
         })
     return "#cloud-config\n" + yaml.safe_dump(data, sort_keys=False)
+
+
+def create_keypair(config):
+    """Keep the guest SSH client key on the coordinator that opens every connection."""
+    key = Path(config["ssh_key"])
+    public = key.with_name(key.name + ".pub")
+    if not config.get("ssh_pinned_host_keys") and os.path.lexists(key.parent):
+        # Only the legacy unpinned launcher reuses a workspace on a new start.
+        for path, mode in ((key.parent, stat.S_IFDIR | 0o700),
+                           (key, stat.S_IFREG | 0o600), (public, stat.S_IFREG | 0o600)):
+            info = path.lstat()
+            if (info.st_uid != os.geteuid() or info.st_mode != mode
+                    or (path != key.parent and info.st_nlink != 1)):
+                raise PermissionError(f"Unsafe guest SSH key path: {path}")
+        return
+
+    key.parent.mkdir(mode=0o700, parents=True)
+    subprocess.run(
+        ["ssh-keygen", "-q", "-t", "rsa", "-b", "4096", "-N", "", "-f", str(key)],
+        check=True, timeout=60, stdin=subprocess.DEVNULL,
+    )
+    key.chmod(0o600)
+    public.chmod(0o600)
 
 
 def prepare_host_keys(config, machines, guests):

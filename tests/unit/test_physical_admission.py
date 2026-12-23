@@ -12,7 +12,7 @@ import subprocess
 import unittest
 from unittest import mock
 
-from infrastructure.qemu import qemu as qemu_module
+from infrastructure.qemu import generate, qemu as qemu_module
 from infrastructure import ansible as infrastructure_ansible
 from infrastructure import infrastructure as infrastructure_module
 from infrastructure import machine as machine_module
@@ -476,7 +476,7 @@ class PhysicalPythonAdmissionTests(unittest.TestCase):
             mock.patch.object(qemu_module, "validate_canonical_base_install"),
             mock.patch.object(infrastructure_ansible, "admit_physical_python",
                               side_effect=ValueError("physical TLS failed")),
-            mock.patch.object(infrastructure_module, "create_keypair") as keys,
+            mock.patch.object(generate, "create_keypair") as keys,
             mock.patch.object(infrastructure_ansible, "AnsibleRunner") as runner,
             self.assertRaisesRegex(ValueError, "physical TLS failed"),
         ):
@@ -652,93 +652,44 @@ class QemuMachinePlaybookEnvTests(unittest.TestCase):
 
 
 class InfrastructureWorkspacePermissionTests(unittest.TestCase):
-    def test_create_keypair_creates_local_keys_without_shell_compound_command(self):
-        machine = mock.Mock()
-        machine.is_local = True
-        machine.process.side_effect = [
-            [([], [])],
-            [([], [])],
-            [([], []), ([], [])],
-        ]
-        config = {"ssh_key": "/tmp/continuum-smoke/.continuum/ssh/id_rsa_continuum"}
-
-        with mock.patch("infrastructure.infrastructure.os.path.isfile", return_value=False):
-            infrastructure_module.create_keypair(config, [machine])
-
-        mkdir_call, create_call, chmod_call = machine.process.call_args_list
-        self.assertEqual(
-            mkdir_call.args[1], [["mkdir", "-m", "700", "-p",
-                                 "/tmp/continuum-smoke/.continuum/ssh"]]
-        )
-        self.assertEqual(
-            create_call.args[1],
-            [
-                [
-                    "ssh-keygen",
-                    "-t",
-                    "rsa",
-                    "-b",
-                    "4096",
-                    "-f",
-                    "/tmp/continuum-smoke/.continuum/ssh/id_rsa_continuum",
-                    "-N",
-                    "",
-                    "-q",
-                ],
-            ],
-        )
-        self.assertNotIn("shell", create_call.kwargs)
-
-        self.assertEqual(
-            chmod_call.args[1],
-            [
-                ["chmod", "600", "/tmp/continuum-smoke/.continuum/ssh/id_rsa_continuum"],
-                ["chmod", "600", "/tmp/continuum-smoke/.continuum/ssh/id_rsa_continuum.pub"],
-            ],
-        )
-
-    def test_create_keypair_skips_regeneration_when_private_key_exists(self):
-        machine = mock.Mock()
-        machine.is_local = True
-        machine.process.side_effect = [
-            [([], [])],
-            [([], []), ([], [])],
-        ]
-        config = {"ssh_key": "/tmp/continuum-smoke/.continuum/ssh/id_rsa_continuum"}
-
-        with mock.patch("infrastructure.infrastructure.os.path.isfile", return_value=True):
-            infrastructure_module.create_keypair(config, [machine])
-
-        create_call = machine.process.call_args_list[0]
-        self.assertEqual(
-            create_call.args[1],
-            [["mkdir", "-m", "700", "-p", "/tmp/continuum-smoke/.continuum/ssh"]],
-        )
-
-    def test_fresh_key_directory_is_private_before_generation_under_group_umask(self):
-        """The real command path creates retained-trust-compatible directories under umask 002."""
+    def test_guest_client_key_is_private_even_under_group_umask(self):
+        """Fresh launches use a private pair. Only a legacy restart can reuse it."""
         with tempfile.TemporaryDirectory() as directory:
             key = pathlib.Path(directory) / "ssh" / "id_rsa_continuum"
-            config = {"ssh_key": str(key)}
-            machine = mock.Mock()
-            machine.is_local = True
-
-            def process(_config, batch):
-                for argv in batch:
-                    if argv[0] == "ssh-keygen":
-                        self.assertEqual(key.parent.stat().st_mode & 0o777, 0o700)
-                    completed = subprocess.run(argv, capture_output=True, text=True, check=True)
-                    yield completed.stdout.splitlines(), completed.stderr.splitlines()
-
-            machine.process.side_effect = process
+            public = key.with_suffix(".pub")
+            config = {"ssh_key": str(key), "ssh_pinned_host_keys": True}
             previous = os.umask(0o002)
             try:
-                infrastructure_module.create_keypair(config, [machine])
+                generate.create_keypair(config)
             finally:
                 os.umask(previous)
             self.assertEqual(key.parent.stat().st_mode & 0o777, 0o700)
             self.assertEqual(key.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(key.with_suffix(".pub").stat().st_mode & 0o777, 0o600)
+            self.assertEqual(public.stat().st_mode & 0o777, 0o600)
+            derived = subprocess.check_output(["ssh-keygen", "-y", "-f", str(key)], text=True)
+            self.assertEqual(derived.split()[:2], public.read_text(encoding="utf-8").split()[:2])
+            with self.assertRaises(FileExistsError):
+                generate.create_keypair(config)
+            with mock.patch.object(subprocess, "run") as create:
+                generate.create_keypair({"ssh_key": str(key)})
+                create.assert_not_called()
+
+    def test_guest_client_key_never_replaces_or_follows_existing_files(self):
+        """A public key link cannot redirect generation or permission changes."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            key = root / "ssh" / "id_rsa_continuum"
+            key.parent.mkdir(mode=0o700)
+            key.touch(mode=0o600)
+            other = root / "other"
+            other.touch(mode=0o600)
+            other.write_text("unchanged", encoding="ascii")
+            key.with_suffix(".pub").symlink_to(other)
+            for pinned in (False, True):
+                with self.subTest(pinned=pinned), self.assertRaises(OSError):
+                    generate.create_keypair({"ssh_key": str(key), "ssh_pinned_host_keys": pinned})
+            self.assertEqual(key.read_bytes(), b"")
+            self.assertEqual(other.read_text(encoding="ascii"), "unchanged")
 
     def test_create_tmp_dir_uses_base_path_workspace(self):
         with tempfile.TemporaryDirectory() as tempdir:

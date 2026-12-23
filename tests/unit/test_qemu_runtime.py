@@ -1413,6 +1413,19 @@ class QemuRuntimeTests(unittest.TestCase):
                             reserved_ips=launch.addresses, libvirt_uid=999)
         inspect.assert_not_called()
 
+    def test_canonical_base_rejects_malformed_or_nonempty_prefetch_before_admission(self):
+        """Bypassing legacy registry logic still requires an empty preload list."""
+        owner = Mock(base_names=[])
+        for prefetch in (None, {}, ["image"]):
+            config = {"qemu_base_recipes": {}, "prefetch_image_requirements": prefetch}
+            with (
+                self.subTest(prefetch=prefetch),
+                patch.object(runtime.qemu.ansible, "admit_physical_python") as admit,
+                self.assertRaisesRegex(ValueError, "preloads"),
+            ):
+                runtime.qemu.start(config, (owner,))
+            admit.assert_not_called()
+
     def test_python_recipe_identity_accepts_only_all_exact_core_pins(self):
         experiment = _with_kubernetes(_experiment(Path("/allocation")))
         identity = dict(cache_identity())
@@ -1690,7 +1703,7 @@ class QemuRuntimeTests(unittest.TestCase):
             patch.object(qemu, "_owner_process",
                          side_effect=[[(["Domain base created from /domain.xml"], [])],
                                       [([], [])]]),
-            patch.object(qemu.infrastructure, "add_ssh"),
+            patch("infrastructure.infrastructure.add_ssh"),
             patch.object(qemu, "_wait_for_cloud_init"),
             patch.object(owner, "process", return_value=[([], [])]),
             patch.object(qemu, "_confirm_base_vms_stopped"),
@@ -1732,7 +1745,7 @@ class QemuRuntimeTests(unittest.TestCase):
             (None, [modern, empty, legacy]),
         ):
             config = {"infrastructure": {"base_path": "/allocation"},
-                      "ssh_pinned_host_keys": True}
+                      "ssh_pinned_host_keys": True, "prefetch_image_requirements": []}
             if recipes is not None:
                 config["qemu_base_recipes"] = recipes
             runner = Mock()
@@ -1758,8 +1771,9 @@ class QemuRuntimeTests(unittest.TestCase):
                 patch.object(qemu, "_base_install_playbooks_for_base_names", return_value=[]),
                 patch.object(qemu, "_verify_base_bindings") as verify,
                 patch.object(qemu, "_mahimahi_enabled", return_value=False),
-                patch.object(qemu.image_registry, "has_prefetch_requirements",
-                             side_effect=RuntimeError("stop after common")),
+                patch("infrastructure.image_registry.has_prefetch_requirements",
+                      return_value=False) as prefetch,
+                patch.object(owner, "process", side_effect=RuntimeError("stop after common")),
             ):
                 domains = tuple(qemu.BoundDomain("local", f"uuid-{index}", name, ())
                                 for index, name in enumerate((modern, empty, legacy)))
@@ -1767,6 +1781,7 @@ class QemuRuntimeTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "stop after common"):
                     qemu.base_image(config, (owner,), runner=runner, base_installer=Mock())
                 verify.assert_called_once_with(config, owner, set(), domains)
+                self.assertEqual(prefetch.call_count, int(recipes is None))
             calls = [item for item in runner.run_playbook.call_args_list
                      if item.args[0] == _COMMON]
             self.assertEqual(len(calls), bool(expected))

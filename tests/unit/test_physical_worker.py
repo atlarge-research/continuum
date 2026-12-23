@@ -13,63 +13,57 @@ import threading
 import unittest
 from unittest import mock
 
+import yaml
+
 from infrastructure import infrastructure, machine as machine_module
 from infrastructure.machine import Machine, make_machine_objects
 from infrastructure.qemu import qemu
 from modules.infrastructure.qemu import runtime
 from modules.infrastructure.qemu.placement import HostCapacity
+from tests.unit.test_qemu_guest_identity import _config, _placement
 from tests.unit.test_qemu_runtime import _experiment
 
 
 class PhysicalWorkerTests(unittest.TestCase):
-    def test_remote_only_placement_creates_controller_key_before_exact_worker_transfer(self):
-        owner = Machine("operator@worker.local", False)
-        key = "/run/.continuum/ssh/id_rsa_continuum"
-        config = {"ssh_key": key}
-        with (
-            mock.patch.object(infrastructure.os.path, "isfile", return_value=False),
-            mock.patch.object(owner, "process", return_value=[[[], []]]) as controller,
-            mock.patch.object(
-                owner, "process_on_owner",
-                side_effect=[[[["/run/.continuum/ssh/.upload.abc"], []]], [[[], []]]],
-            ) as prepare,
-            mock.patch.object(owner, "copy_to_worker", return_value=[[], []]) as transfer,
-        ):
-            calls = mock.Mock()
-            calls.attach_mock(controller, "controller")
-            calls.attach_mock(prepare, "prepare")
-            calls.attach_mock(transfer, "transfer")
-            infrastructure.create_keypair(config, [owner])
-        self.assertEqual(
-            [call[0] for call in calls.mock_calls],
-            ["controller", "controller", "controller", "prepare", "transfer", "prepare"],
-        )
-        self.assertEqual(controller.call_args_list[0].args[1][0][0], "mkdir")
-        self.assertEqual(controller.call_args_list[1].args[1][0][0], "ssh-keygen")
-        self.assertEqual(controller.call_args_list[2].args[1],
-                         [["chmod", "600", key], ["chmod", "600", key + ".pub"]])
-        transfer.assert_called_once_with(
-            config, [key, key + ".pub"], "/run/.continuum/ssh/.upload.abc/",
-        )
-
-    def test_failed_worker_transfer_never_replaces_the_existing_keypair(self):
-        owner = Machine("operator@worker.local", False)
-        key = "/run/.continuum/ssh/id_rsa_continuum"
-        with (
-            mock.patch.object(infrastructure.os.path, "isfile", return_value=True),
-            mock.patch.object(owner, "process", return_value=[[[], []]]),
-            mock.patch.object(
-                owner, "process_on_owner",
-                return_value=[[["/run/.continuum/ssh/.upload.abc"], []]],
-            ) as worker,
-            mock.patch.object(owner, "copy_to_worker", return_value=[[], ["connection closed"]])
-            as transfer,
-            self.assertRaises(SystemExit),
-        ):
-            infrastructure.create_keypair({"ssh_key": key}, [owner])
-        worker.assert_called_once()
-        self.assertNotIn("rm -f", worker.call_args.args[1][2])
-        transfer.assert_called_once()
+    def test_remote_only_start_keeps_client_key_local_and_stops_on_failed_seed_transfer(self):
+        """Generate real seeds, inspect both transfers and fail before VM launch."""
+        with tempfile.TemporaryDirectory() as root:
+            key = Path(root) / "ssh" / "id_rsa_continuum"
+            config = _config()
+            config["infrastructure"]["base_path"] = root
+            config.update(
+                base=root, tmp_dir=root, ssh_key=str(key), ssh_pinned_host_keys=True,
+                ssh_known_hosts_file=str(key.parent / "known_hosts"),
+                domains={"run": {"targets": ["infrastructure"]}, "software": {
+                    "modules": [{"id": "none", "type": "none", "config": {}}],
+                }},
+            )
+            workers = [Machine("operator@" + host, False) for host in ("one", "two")]
+            placements = [_placement(i, owner.name) for i, owner in enumerate(workers, 1)]
+            guests = qemu.set_placement_ip_names(config, workers, placements)
+            workers[0].copy_to_worker = mock.Mock(return_value=([], []))
+            workers[1].copy_to_worker = mock.Mock(return_value=([], ["connection closed"]))
+            with (
+                mock.patch.object(qemu, "ansible"),
+                mock.patch.object(Machine, "process", side_effect=AssertionError),
+                mock.patch.object(qemu, "start_vms") as launch,
+                self.assertRaises(SystemExit),
+            ):
+                qemu.start(config, workers, guests=guests, fresh_workspace=True,
+                           bridge_gateway=("br0", "192.168.100.1"))
+            launch.assert_not_called()
+            # A payload line remains recognizable even when YAML indents a multiline key.
+            private_line = key.read_bytes().splitlines()[1]
+            public = key.with_suffix(".pub").read_text(encoding="utf-8").strip()
+            for worker, guest in zip(workers, guests):
+                worker.copy_to_worker.assert_called_once()
+                sources = [Path(path) for path in worker.copy_to_worker.call_args.args[1]]
+                self.assertTrue({key, key.with_suffix(".pub")}.isdisjoint(sources))
+                self.assertFalse(any(private_line in source.read_bytes() for source in sources))
+                seed = Path(root) / f"user_data_{guest.name}.yml"
+                self.assertIn(seed, sources)
+                data = yaml.safe_load(seed.read_bytes())
+                self.assertEqual(data["users"][0]["ssh_authorized_keys"], [public])
 
     def test_resume_checks_physical_worker_before_guest_and_image_operations(self):
         username = pwd.getpwuid(os.geteuid()).pw_name

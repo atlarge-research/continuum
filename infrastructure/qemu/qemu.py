@@ -28,7 +28,7 @@ from xml.etree import ElementTree
 import yaml
 from jinja2 import Environment, StrictUndefined, TemplateError
 
-from infrastructure import ansible, image_registry, infrastructure
+from infrastructure import ansible
 from infrastructure import machine as m
 from infrastructure import network, orchestration_schema
 from input.configuration import config_access
@@ -1106,10 +1106,12 @@ def _expected_base_image_metadata(config, machines, raw_base_name, timezone=None
         copied_files, copied_inputs = _copied_base_recipe_inputs(config, roles, variables)
     source_files.extend(copied_files)
     recipe_inputs.update(copied_inputs)
-    recipe_inputs["preloaded_images"] = (
-        image_registry.qemu_base_preload_identities(config, machines, raw_base_name)
-        if recipe is None else []
-    )
+    recipe_inputs["preloaded_images"] = []
+    if recipe is None:
+        from infrastructure import image_registry  # pylint: disable=import-outside-toplevel
+        recipe_inputs["preloaded_images"] = image_registry.qemu_base_preload_identities(
+            config, machines, raw_base_name,
+        )
     fingerprints = _base_install_fingerprints(
         config, fingerprint_playbooks, additional_files=source_files, roles=roles)
     if variables is not None:
@@ -2005,7 +2007,7 @@ def validate_canonical_base_install(config, machines, base_installer):
     recipes = config["qemu_base_recipes"]
     if not isinstance(recipes, Mapping) or len(set(names)) != len(names) or set(recipes) != set(names):
         raise ValueError("Canonical QEMU base recipes must cover the exact base slots")
-    if config["prefetch_image_requirements"]:
+    if config.get("prefetch_image_requirements") != []:
         raise ValueError("Canonical QEMU base preloads require a separate pinned-image contract")
     slots = [_canonical_base_recipe(config, name) for name in names]
     if not callable(base_installer) and (
@@ -2342,6 +2344,7 @@ def _prepare_base_images(config, machines, runner, *, base_installer):
                 deadline=deadline, wait_for_boot=True,
             )
     else:
+        from infrastructure import infrastructure  # pylint: disable=import-outside-toplevel
         infrastructure.add_ssh(config, machines, base=base_ips)
         deadline = time.monotonic() + 600
         for (_, name, _, _), ip in zip(selected_entries, base_ips):
@@ -2380,13 +2383,11 @@ def _prepare_base_images(config, machines, runner, *, base_installer):
             },
         )
 
-    # Install docker containers if required
-    if image_registry.has_prefetch_requirements(config):
-        # Kubernetes/KubeEdge don't need docker images on the cloud/edge nodes
-        # These RM will automatically pull images, so we can skip this here.
-        # Only pull endpoint images instead
-        docker_base_names = image_registry.qemu_preload_base_names(config, rebuild_names)
-        image_registry.docker_pull(config, machines, docker_base_names)
+    if expected_by_slot is None:
+        from infrastructure import image_registry  # pylint: disable=import-outside-toplevel
+        if image_registry.has_prefetch_requirements(config):
+            docker_base_names = image_registry.qemu_preload_base_names(config, rebuild_names)
+            image_registry.docker_pull(config, machines, docker_base_names)
 
     # Reuse the exact timezone resolved before cache invalidation.
     command = ["sudo", "ln", "-sf", timezone, "/etc/localtime"]
@@ -2601,7 +2602,7 @@ def start(
         logging.debug(machine)
 
     logging.info("Generate configuration files for Infrastructure and Ansible")
-    infrastructure.create_keypair(config, machines)
+    generate.create_keypair(config)
     host_keys = (
         generate.prepare_host_keys(config, machines, guests) if guests is not None else None
     )
@@ -2635,6 +2636,7 @@ def start(
         inventory_options["base_installer"] = base_installer
     start_vms(config, machines, runner=runner, **inventory_options)
     if guests is None:
+        from infrastructure import infrastructure  # pylint: disable=import-outside-toplevel
         infrastructure.add_ssh(config, machines)
         deadline = time.monotonic() + 600
         for target in config["cloud_ssh"] + config["edge_ssh"] + config["endpoint_ssh"]:
