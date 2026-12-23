@@ -21,6 +21,7 @@ from tests.unit.test_knative_classification_contract import prepared_case
 from tests.unit.test_knative_classification_observations import (
     scaling_snapshot, snapshot, verify_scaling,
 )
+from tests.unit.workload_fixtures import KernelResources
 
 
 class KnativeClassificationRuntimeTests(unittest.TestCase):
@@ -174,10 +175,7 @@ class KnativeClassificationRuntimeTests(unittest.TestCase):
 
     def test_kernel_query_keeps_native_request_and_rejects_restricted_policy_or_oom(self):
         """The shared transport uses the fixed collector, then independently verifies raw bytes."""
-        from tests.unit.test_kernel_resources import KernelResourcesTests  # pylint: disable=import-outside-toplevel
-        fixture = KernelResourcesTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = KernelResources(self)
         original = fixture.collect()
         run = self.make_run(Path("/tmp") / ("a" * 32))
         for fault in (None, "ancestor", "oom"):

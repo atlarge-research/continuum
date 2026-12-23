@@ -7,17 +7,15 @@ import unittest
 from unittest.mock import patch
 
 from modules.benchmarks.image_classification import paired_runtime as paired
-from tests.unit import test_kernel_resources
 from tests.unit import test_paired_image_classification as paired_fixture
+from tests.unit.workload_fixtures import KernelResources
 
 
 class PairedKernelResourcesTests(unittest.TestCase):
     """Use synthetic kernel files but the actual process/cgroup policy verifier."""
 
     def setUp(self):
-        self.fixture = test_kernel_resources.KernelResourcesTests()
-        self.fixture.setUp()
-        self.addCleanup(self.fixture.doCleanups)
+        self.fixture = KernelResources(self)
         prepared = paired_fixture.prepared_pair()
         deployment, _staged, forwards = paired_fixture.deployment_inputs(prepared)
         deployment.guest_release = '22.04'

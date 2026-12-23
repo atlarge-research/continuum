@@ -3,6 +3,7 @@
 from copy import deepcopy
 from dataclasses import replace
 import hashlib
+import importlib
 from pathlib import Path
 import tempfile
 
@@ -64,6 +65,54 @@ def pinned_classification(experiment=None):
         }), endpoint),
         benchmark=replace(benchmark, config={**benchmark.config, "image_pins": vision}),
     )
+
+
+class KernelResources:
+    """Collect and verify guest observations against synthetic proc and cgroup files."""
+
+    def __init__(self, case):
+        self.module = importlib.import_module("modules.benchmarks.kernel_resources")
+        # pylint: disable-next=consider-using-with
+        self.root = Path(case.enterContext(tempfile.TemporaryDirectory()))
+        self.proc, self.cgroups = self.root / "proc", self.root / "cgroups"
+        self.cid, self.pod = "a" * 64, "00000000-0000-0000-0000-000000000001"
+        self.path = ("/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod"
+                     + self.pod.replace("-", "_") + ".slice/cri-containerd-" + self.cid + ".scope")
+        self.request = {"pid": 123, "container_id": self.cid, "runtime": "cri", "pod_uid": self.pod}
+        for name in ("self", "1"):
+            directory = self.proc / name / "ns"
+            directory.mkdir(parents=True)
+            (directory / "cgroup").symlink_to("cgroup:[42]")
+        (self.proc / "self/mountinfo").write_text(
+            "42 1 0:28 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n")
+        (self.proc / "123").mkdir()
+        (self.proc / "123/stat").write_text(
+            "123 (command with ) spaces) S " + "0 " * 18 + "321 " + "0 " * 30 + "\n")
+        (self.proc / "123/cgroup").write_text("0::" + self.path + "\n")
+        leaf = self.cgroups / self.path.lstrip("/")
+        leaf.mkdir(parents=True)
+        for directory in (leaf, *leaf.parents):
+            if directory == self.cgroups:
+                break
+            (directory / "cpu.max").write_text("max 100000\n")
+            (directory / "memory.max").write_text("max\n")
+        (leaf / "cpu.max").write_text("100000 100000\n")
+        (leaf / "memory.max").write_text("1073741824\n")
+        (leaf / "cpu.stat").write_text(
+            "usage_usec 200\nuser_usec 150\nsystem_usec 50\nnr_periods 3\n"
+            "nr_throttled 1\nthrottled_usec 5\n")
+        (leaf / "memory.current").write_text("2048\n")
+        (leaf / "memory.events").write_text("low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n")
+        self.leaf = leaf
+        self.allocation = {"cpu_millicores": 1000, "memory_bytes": 2**30}
+
+    def collect(self):
+        """Test-only roots never enter the guest command's JSON request contract."""
+        return self.module.collect(self.request, proc_root=self.proc, cgroup_root=self.cgroups)
+
+    def verify(self, record):
+        """Bind the native request and actual kernel limits to explicit resource units."""
+        return self.module.verify(record, self.request, self.allocation)
 
 
 class OrdinaryWorkload:

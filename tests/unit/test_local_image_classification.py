@@ -18,7 +18,7 @@ from modules.benchmarks.image_classification import (
     local_measurements, local_runtime, paired_runtime, runtime)
 from modules.benchmarks.result_bundle import load_result_bundle
 from tests.unit import test_paired_image_classification as paired_fixture
-from tests.unit import test_kernel_resources
+from tests.unit.workload_fixtures import KernelResources
 
 
 def local_logs(count=60):
@@ -72,9 +72,7 @@ class LocalDockerTranscript(paired_fixture.DockerTranscript):
 
 class LocalClassificationTests(unittest.TestCase):
     def test_jammy_kernel_point_reuses_real_verifier_and_preserves_mismatch(self):
-        fixture = test_kernel_resources.KernelResourcesTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = KernelResources(self)
         prepared = paired_fixture.prepared_pair(local=True)
         deployment, _staged, forwards = paired_fixture.deployment_inputs(prepared)
         deployment.guest_release = '22.04'

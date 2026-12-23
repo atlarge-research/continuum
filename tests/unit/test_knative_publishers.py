@@ -14,6 +14,7 @@ from modules.benchmarks.knative_image_classification.publishers import Publisher
 from modules.benchmarks.knative_image_classification import contract, runtime
 from modules.benchmarks.kernel_resources import ProcessDisappeared
 from tests.unit.test_knative_classification_contract import prepared_case
+from tests.unit.workload_fixtures import KernelResources
 
 
 class EndpointDocker:  # pylint: disable=too-few-public-methods
@@ -125,12 +126,9 @@ class KnativePublisherTests(unittest.TestCase):
 
     def test_collector_validation_survives_transport_and_cannot_be_hidden_by_exit(self):
         """Actual collector failures cross the normal raw command boundary with their category."""
-        from tests.unit.test_kernel_resources import KernelResourcesTests  # pylint: disable=import-outside-toplevel
         for fault in ("validation", "disappearance", "transport"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
-                fixture = KernelResourcesTests()
-                fixture.setUp()
-                self.addCleanup(fixture.doCleanups)
+                fixture = KernelResources(self)
                 directory = Path(temporary) / ("a" * 32)
                 (directory / "benchmark").mkdir(parents=True)
                 prepared = prepared_case()

@@ -10,16 +10,14 @@ from unittest.mock import patch
 
 from modules.benchmarks.image_classification import runtime
 from tests.unit.test_classification_resources import options
-from tests.unit import test_kernel_resources
+from tests.unit.workload_fixtures import KernelResources
 
 
 class ClassificationKernelObservationsTests(unittest.TestCase):
     """Real kernel verification consumes lightweight synthetic proc/cgroup observations."""
 
     def setUp(self):
-        self.fixture = test_kernel_resources.KernelResourcesTests()
-        self.fixture.setUp()
-        self.addCleanup(self.fixture.doCleanups)
+        self.fixture = KernelResources(self)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
