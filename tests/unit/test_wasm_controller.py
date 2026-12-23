@@ -243,7 +243,7 @@ class WasmControllerTests(WasmRuntimeCase):
             with patch.object(runtime.shared, '_bound_images', return_value=(
                     {1: run.controller, 2: run.worker}, {'worker': (None, image)})), \
                     patch.object(runtime, '_Run', return_value=run), \
-                    patch.object(run, 'node_identities'), patch.object(run, 'snapshot'), \
+                    patch.object(run, 'node_identities'), \
                     patch.object(run, 'command', return_value=b'{"status":{"id":"native"}}'), \
                     patch.object(runtime, 'check_cri_image'), \
                     patch.object(run, 'execute', side_effect=execute), \
@@ -274,12 +274,8 @@ class WasmControllerTests(WasmRuntimeCase):
                     run.save('commands.jsonl', b'{}\n')
                 return json.dumps({'status': {'id': PIN['config_digest'],
                                               'repoDigests': [REF]}}).encode()
-            def snapshot(phase):
-                events.append(phase)
-                run.save(phase+'.json', b'{"synthetic":true}\n')
             def execute():
                 events.append('execute')
-                snapshot('loaded')
                 run.completed = 10
                 run.cri = {str(index): {} for index in range(10)}
                 for role in ('running.json', 'runtime-proof.json', 'completed.json',
@@ -293,14 +289,13 @@ class WasmControllerTests(WasmRuntimeCase):
                     {1: run.controller, 2: run.worker}, {'worker': (declaration, image)})), \
                     patch.object(runtime, '_Run', return_value=run), \
                     patch.object(run, 'node_identities'), \
-                    patch.object(run, 'snapshot', side_effect=snapshot), \
+                    patch.object(run, 'snapshot', side_effect=AssertionError), \
                     patch.object(run, 'command', side_effect=command), \
                     patch.object(run, 'execute', side_effect=execute), \
                     patch.object(run, 'cleanup', side_effect=cleanup):
                 evidence = runtime.run_benchmark(lock.experiment, lock.plan, None, None,
                                                  (), None, run.directory)
-            self.assertEqual(events,
-                             ['pull', 'inspecti', 'baseline', 'execute', 'loaded', 'cleanup'])
+            self.assertEqual(events, ['pull', 'inspecti', 'execute', 'cleanup'])
             (run.directory/'experiment_lock.json').write_bytes(lock.serialized)
             completion = SimpleNamespace(primary_failure=None, benchmark=evidence,
                 directory=run.directory, phase_completed='benchmark', cleanup='verified',
@@ -315,6 +310,8 @@ class WasmControllerTests(WasmRuntimeCase):
             self.assertFalse(any('seconds' in key for key in result['metrics']))
             self.assertTrue(bundle)
             self.assertIn('startup-clock.json', result['expected_artifact_roles'])
+            self.assertTrue({'baseline.json', 'loaded.json'}.isdisjoint(
+                result['expected_artifact_roles']))
             clock = json.loads((run.directory/'benchmark/startup-clock.json').read_bytes())
             self.assertTrue(clock['errors'])
             self.assertIsNone(clock['observer'])
@@ -694,7 +691,7 @@ class WasmControllerTests(WasmRuntimeCase):
                 final[0]['status']['containerStatuses'][0]['state']['terminated']['exitCode'] = 1
             if fault == 'reverted':
                 final[0] = running[0]
-            observations = iter([pending, running, running, running, early, completed, final])
+            observations = iter([pending, running, running, early, completed, final])
             replies = [b'{"items":[]}', json.dumps(created).encode()]
             with patch.object(runtime._Run, 'kube', side_effect=replies) as api, \
                     patch.object(runtime._Run, 'get_job',
@@ -712,7 +709,7 @@ class WasmControllerTests(WasmRuntimeCase):
                     return
                 run.execute()
             self.assertEqual(bound.call_count, 1)
-            self.assertEqual(snapshot.call_args.args[0], 'loaded')
+            snapshot.assert_not_called()
             self.assertEqual(run.completed, 10)
             self.assertEqual(len(run.pod_uids), 10)
             self.assertIn('completed.json', run.artifacts)

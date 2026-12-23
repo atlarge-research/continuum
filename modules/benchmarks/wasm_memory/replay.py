@@ -614,7 +614,8 @@ class _StoredRun(runtime._Run):
         self.pre_pull()
         if self.dense_memory:
             self.dense_idle_empty = self.dense_memory_empty()
-        self.snapshot('baseline')
+        if self.memory:
+            self.snapshot('baseline')
         self.execute()
         nodes = self.node_identities()
         if self.membership is not None:

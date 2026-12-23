@@ -697,21 +697,18 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
             node = {'metadata': {'name': worker}, 'timestamp': '2026-11-23T12:00:00Z',
                     'window': '15s', 'usage': {'cpu': '1m', 'memory': '200Ki'}}
             present = json.dumps({'items': [node]}).encode()
-            run.nodes = {run.worker.vm_id: {'name': worker}}
-            with (patch.object(run, 'node_identities'),
-                  patch.object(runtime.time, 'sleep') as sleep,
+            with (patch.object(runtime.time, 'sleep') as sleep,
                   patch.object(runtime.execution, 'capture', side_effect=[
-                      (0, empty, b''), (0, present, b''), (0, empty, b''),
-                      (0, b'Mem: 1000 200 500 0 300 700\n', b''), (0, b'', b'')]) as capture):
-                run.snapshot('baseline')
+                      (0, empty, b''), (0, present, b'')]) as capture):
+                observed = runtime.worker_metrics(run.kube, worker, runtime.time.monotonic()+20,
+                                                  baseline=True, pause=run._pause)
             sleep.assert_called_once()
             self.assertLessEqual(capture.call_args_list[0].args[2], 20)
             self.assertEqual((run.directory/'benchmark/command-0001.stdout').read_bytes(), empty)
             self.assertEqual((run.directory/'benchmark/command-0002.stdout').read_bytes(), present)
-            observed = json.loads((run.directory/'benchmark/baseline.json').read_bytes())
-            self.assertEqual(observed['node_metrics'], node)
+            self.assertEqual(observed, node)
 
-    def test_snapshot_fails_closed_on_missing_loaded_worker_or_invalid_node_metrics(self):
+    def test_worker_metrics_reject_missing_loaded_worker_or_invalid_node_metrics(self):
         from modules.benchmarks.wasm_memory import runtime
         for phase, code, kind in (('loaded', 0, 'missing'), ('baseline', 0, 'duplicate'),
                                   ('baseline', 0, 'malformed'), ('baseline', 1, 'command')):
@@ -720,24 +717,23 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
                 worker = {'metadata': {'name': runtime.shared._hostname(run.worker)}}
                 rows = {'duplicate': [worker, worker], 'malformed': {}}.get(kind, [])
                 reply = json.dumps({'items': rows}).encode()
-                with patch.object(run, 'node_identities'), patch.object(runtime.time, 'sleep'), \
-                        patch.object(runtime.execution, 'capture', return_value=(
-                            code, reply, b'')) as capture, self.assertRaises(ValueError):
-                    run.snapshot(phase)
+                with (patch.object(runtime.execution, 'capture', return_value=(
+                        code, reply, b'')) as capture, self.assertRaises(ValueError)):
+                    runtime.worker_metrics(run.kube, worker['metadata']['name'], run.deadline,
+                                           baseline=phase == 'baseline', pause=run._pause)
                 capture.assert_called_once()
-                self.assertNotIn(phase+'.json', run.artifacts)
 
     def test_baseline_worker_metrics_wait_expires_within_the_run_deadline(self):
         from modules.benchmarks.wasm_memory import runtime
         with tempfile.TemporaryDirectory() as temporary:
             run = run_fixture(Path(temporary))
             run.deadline = 103
-            with (patch.object(run, 'node_identities'),
-                  patch.object(runtime.time, 'sleep') as sleep,
-                  patch.object(runtime.time, 'monotonic', side_effect=[100, 100, 102.5, 103]),
+            with (patch.object(runtime.time, 'sleep') as sleep,
+                  patch.object(runtime.time, 'monotonic', side_effect=[100, 102.5, 103]),
                   patch.object(run, 'kube', return_value=b'{"items":[]}') as query,
                   self.assertRaisesRegex(ValueError, 'acquisition deadline exceeded')):
-                run.snapshot('baseline')
+                runtime.worker_metrics(run.kube, 'worker', run.deadline,
+                                       baseline=True, pause=run._pause)
             query.assert_called_once_with('get', '--raw', '/apis/metrics.k8s.io/v1beta1/nodes',
                                           timeout=3)
             sleep.assert_called_once_with(0.5)

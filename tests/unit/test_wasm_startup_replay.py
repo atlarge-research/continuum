@@ -205,28 +205,13 @@ def _responses(run):
         row['spec']['nodeName'] = worker
     job = job_reply(run)
     completed = {**job, 'status': {'succeeded': 10}}
-    metric = {'timestamp': '1970-01-01T00:00:10Z', 'window': '15s'}
-    usage = {'memory': '200Ki', 'cpu': '1m'}
-
-    def snapshot(rows):
-        yield nodes
-        yield {'items': [{**metric, 'metadata': {'name': worker}, 'usage': usage}]}
-        yield {'items': [{**metric, 'metadata': {'name': row['metadata']['name'],
-                                                 'namespace': 'default'},
-                          'containers': [{'name': 'empty', 'usage': usage}]} for row in rows]}
-        yield b'Mem: 1000 200 500 0 300 700\n'
-        yield b''
-        yield nodes
-
     yield nodes
     yield b'Pulled'
     yield {'status': {'id': run.config_digest, 'repoDigests': [run.reference]}}
-    yield from snapshot([])
     yield from (b'', empty, job, job, {'items': active})
     yield from _bindings(run, active)
     yield {'items': active}
-    yield from snapshot(active)
-    yield from ({'items': active}, completed, {'items': done})
+    yield from (completed, {'items': done})
     for pod in done:
         yield _log(pod, done=True)
     yield from ({'items': done}, nodes, completed, job, b'', empty, empty, {'containers': []},
@@ -249,7 +234,6 @@ def _native_bundle(root):
         run.record_protocol(source.result['resolved_inputs'])
         nodes = run.node_identities()
         run.pre_pull()
-        run.snapshot('baseline')
         run.execute()
         run.node_identities()
         run.cleanup(require_delete=True)
@@ -321,6 +305,8 @@ class StartupProfileTests(unittest.TestCase):
                                    ('shim-wasmedge', 400, True), ('crun-python', 400, False)):
             with self.subTest(arm=arm):
                 source = _profile(self.root/arm, arm, count, shared=shared)
+                self.assertTrue({'baseline.json', 'loaded.json'}.isdisjoint(
+                    source.result['expected_artifact_roles']))
                 moved = source.directory.rename(self.root/(arm+'-moved'))
                 profile = replay._workload(dense_memory_replay.Inputs(moved))
                 self.assertEqual(profile['directory'].name, UUID(UID).hex)

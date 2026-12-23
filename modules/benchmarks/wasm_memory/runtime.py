@@ -46,15 +46,16 @@ from modules.software.wasm_runtime import runtime as wamr
 from resource_manager.owned_plan import ModuleInvocation
 
 CONTAINERD = '/run/containerd/containerd.sock'
-ROLES = ('protocol.json', 'qualification.json', 'commands.jsonl', 'baseline.json', 'loaded.json',
-         'running.json', 'runtime-proof.json', 'completed.json', 'cleanup.json')
-DENSE_ROLES = ('protocol.json', 'qualification.json', 'commands.jsonl', 'baseline.json',
+ROLES = ('protocol.json', 'qualification.json', 'commands.jsonl', 'running.json',
+         'runtime-proof.json', 'completed.json', 'cleanup.json')
+DENSE_ROLES = ('protocol.json', 'qualification.json', 'commands.jsonl',
                'dense-capacity.json', 'dense-concurrency.json', 'dense-proofs.json',
                'submission.json', 'completed.json', 'cleanup.json')
 STARTUP_ROLES = (*ROLES, 'submission.json', startup_clock.ROLE)
 DENSE_400_STARTUP_ROLES = (*DENSE_ROLES, 'dense-worker-headroom.json', startup_clock.ROLE)
 STARTUP_ROLES_BY_COUNT = {10: STARTUP_ROLES, 100: DENSE_ROLES, 400: DENSE_400_STARTUP_ROLES}
-MEMORY_ROLES = (*ROLES, 'memory-window.json', 'after.runtime-proof.json')
+MEMORY_ROLES = (*ROLES, 'baseline.json', 'loaded.json', 'memory-window.json',
+                'after.runtime-proof.json')
 DENSE_MEMORY_ROLES = (*MEMORY_ROLES, 'dense-capacity.json', 'dense-proofs.json',
                       'dense-memory-checkpoints.json')
 DENSE_400_ROLES = (*DENSE_MEMORY_ROLES, 'dense-worker-headroom.json')
@@ -2019,13 +2020,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             self.started = 10
             self.execute_memory()
             return
-        loaded = self.pods()
-        require(len(loaded) == 10 and all(map(running_container, loaded)),
-                'loaded Pod membership/concurrency differs')
-        self.snapshot('loaded')
-        loaded = self.pods()
-        require(len(loaded) == 10 and all(map(running_container, loaded)),
-                'loaded observation straddled container completion')
+        bound = self.pods()
+        require(len(bound) == 10 and all(map(running_container, bound)),
+                'Pod membership/concurrency differs after runtime binding')
         while time.monotonic() < deadline:
             record = self.get_job()
             succeeded = self.job_completions(record)
@@ -2964,41 +2961,15 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
 
     def snapshot(self, phase):
         """Capture native resource responses between exact current-set readbacks."""
-        require(phase in ('baseline', 'loaded'), 'unknown resource phase')
-        if self.memory:
-            if phase == 'baseline' and self.worker_metrics_warmup:
-                # Keep worker scrape reappearance outside the measured idle phase and
-                # leave the ordinary attempt cadence and cleanup ledger reserve intact.
-                deadline = min(self.deadline, time.monotonic()+WORKER_METRICS_WARMUP_SECONDS)
-                worker_metrics(self.kube, shared._hostname(self.worker), deadline,
-                               baseline=True, poll_seconds=WORKER_METRICS_POLL_SECONDS,
-                               pause=self._pause)
-            self.memory_samples(phase)
-            return
-        self.node_identities()
-        names = set(self.pod_uids) if phase == 'loaded' else set()
-        worker = shared._hostname(self.worker)
-        deadline = min(self.deadline, time.monotonic()+20)
-        node = worker_metrics(self.kube, worker, deadline, baseline=phase == 'baseline',
-                              pause=self._pause)
-        while True:
-            pods = analysis.decode(self.kube('get', '--raw',
-                                       '/apis/metrics.k8s.io/v1beta1/namespaces/default/pods'))
-            if names <= {row['metadata']['name'] for row in pods['items']}:
-                break
-            require(phase == 'loaded' and time.monotonic() < deadline,
-                    'current Pod metrics coverage missing')
-            current = self.pods()
-            require(len(current) == 10 and all(map(running_container, current)),
-                    'Pod metrics unavailable during concurrent Running interval')
-            self._pause(1)
-        free = self.command(self.worker, ('/usr/bin/env', 'LC_ALL=C', '/usr/bin/free', '--bytes'))
-        self.command(self.worker, ('/usr/bin/cat', '/proc/meminfo'))
-        observation = resource_observation(node, pods, free, worker, names)
-        observation.update(phase=phase, node=self.nodes[self.worker.vm_id],
-                           pod_uids=dict(self.pod_uids) if phase == 'loaded' else {})
-        self.node_identities()
-        self.save(phase+'.json', canonical_json(observation))
+        require(self.memory and phase in ('baseline', 'loaded'), 'invalid memory phase')
+        if phase == 'baseline' and self.worker_metrics_warmup:
+            # Keep worker scrape reappearance outside the measured idle phase and
+            # leave the ordinary attempt cadence and cleanup ledger reserve intact.
+            deadline = min(self.deadline, time.monotonic()+WORKER_METRICS_WARMUP_SECONDS)
+            worker_metrics(self.kube, shared._hostname(self.worker), deadline,
+                           baseline=True, poll_seconds=WORKER_METRICS_POLL_SECONDS,
+                           pause=self._pause)
+        self.memory_samples(phase)
 
     def memory_job(self, *, active=None):
         """Verify exact owned Job liveness and an optional reported active count."""
@@ -3509,7 +3480,8 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
             dense_capture.observe('before')
         if run.dense_memory:
             run.dense_idle_empty = run.dense_memory_empty()
-        run.snapshot('baseline')
+        if run.memory:
+            run.snapshot('baseline')
         status = 'execution_failed'
         if not run.memory and run.count in startup_clock.DENSITIES:
             timing = startup_clock.Capture()
