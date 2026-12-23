@@ -662,6 +662,9 @@ class PilotCase(unittest.TestCase):
                 rows = [node(g.name.replace("_", ""), g.ip) for g in clouds]
                 for row in rows:
                     row["status"]["nodeInfo"] = {"kubeletVersion": "v1.27.0"}
+                events.append("nodes")
+                if fail == "kubelet" and events.count("nodes") == 1:
+                    rows[0]["status"]["nodeInfo"]["kubeletVersion"] = "v1.27.1"
                 value = json.dumps({"items": rows})
             elif "inspecti" in args:
                 image = next(i for i in images.values() if args[-1] in i[:2])

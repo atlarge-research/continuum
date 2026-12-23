@@ -15,6 +15,7 @@ from unittest.mock import patch
 from uuid import UUID
 
 from modules.software.kubernetes import cri_profile as cri
+from tests.unit.scoped_software_fixtures import node
 
 
 def digest(raw):
@@ -570,8 +571,9 @@ class CRIProfileTests(unittest.TestCase):
                         return [json.dumps({key: {"gitVersion": "v1.27.0"}
                                             for key in ("clientVersion", "serverVersion")})]
                     if "nodes" in arguments:
-                        return [json.dumps({"items": [{"status": {"nodeInfo": {
-                            "kubeletVersion": "v1.27.0"}}}]})]
+                        row = node(guest.name.replace("_", ""), guest.ip)
+                        row["status"]["nodeInfo"] = {"kubeletVersion": "v1.27.0"}
+                        return [json.dumps({"items": [row]})]
                     raise AssertionError("unexpected stock read-only query")
 
                 for module, name, value in (
@@ -580,7 +582,6 @@ class CRIProfileTests(unittest.TestCase):
                     (cri, "snapshot", lambda *_args: self.fail("retained prepare is forbidden")),
                     (runtime, "retained_kubernetes_assets", lambda *_args, **_kwargs: assets),
                     (runtime, "retained_query", query),
-                    (runtime, "_readiness", lambda *_args, **_kw: None),
                     (runtime, "_check_guest_images",
                      lambda *_args, modern=False: self.assertFalse(modern)),
                     (runtime, "_check_installed_pods", lambda *_args, **_kw: None),

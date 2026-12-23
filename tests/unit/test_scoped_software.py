@@ -31,7 +31,6 @@ from modules.software.kubernetes.runtime_assets import (
     retained_kubernetes_assets,
     prepare_kubernetes_assets,
 )
-from resource_manager.kubernetes.kubernetes import check_scoped_nodes
 from tests.unit.pilot_fixtures import successful_play
 from tests.unit.scoped_software_fixtures import (
     ScopedSoftwareCase, flannel_fixture, node, software_case,
@@ -526,6 +525,18 @@ class ScopedSoftwareTests(ScopedSoftwareCase):
         self.assertEqual(list(self.root.iterdir()), [unrelated])
         self.runner.run_scoped_playbook.assert_called_once()
 
+    def test_stock_readiness_rejects_trace_stderr_even_with_ready_nodes(self):
+        """Only KubeControl admits its verified kubectl trace format."""
+        def command(argv, **kwargs):
+            output, errors = self.command(argv, **kwargs)
+            return output, ["[CONTINUUM] 0400"] if "nodes" in argv else errors
+
+        self.runner.run_command.side_effect = command
+        with patch("modules.software.kubernetes.runtime.time.sleep"), self.assertRaisesRegex(
+            ValueError, "verified Kubernetes command failed"
+        ):
+            self.execute()
+
     def test_readiness_retries_only_bounded_ssh_commands_and_fails(self):
         def readiness_timeout(argv, **kwargs):
             if "nodes" in argv:
@@ -533,7 +544,7 @@ class ScopedSoftwareTests(ScopedSoftwareCase):
             return self.command(argv, **kwargs)
 
         self.runner.run_command.side_effect = readiness_timeout
-        with patch("resource_manager.kubernetes.kubernetes.time.sleep") as sleep:
+        with patch("modules.software.kubernetes.runtime.time.sleep") as sleep:
             with self.assertRaisesRegex(ValueError, "did not become Ready"):
                 self.execute()
         attempts = [call for call in self.runner.run_command.call_args_list
@@ -598,18 +609,31 @@ class ScopedAnsibleCommandTests(unittest.TestCase):
 
 
 class ScopedReadinessTests(unittest.TestCase):
+    def test_fresh_modern_timeout_still_retries_but_retained_deadline_stops(self):
+        """The modern SSH timeout is transient only for a fresh cluster."""
+        names = {"cloud1": "192.168.100.2"}
+        nodes = {"items": [node("cloud1", names["cloud1"])]}
+        query = Mock(side_effect=[TimeoutError(), [json.dumps(nodes)], TimeoutError()])
+        with patch("modules.software.kubernetes.runtime.time.sleep") as sleep:
+            self.assertEqual(kubernetes_runtime.ready_nodes(
+                query, "controller", names, attempts=5, retry_timeouts=True,
+            ), nodes)
+            with self.assertRaises(TimeoutError):
+                kubernetes_runtime.ready_nodes(query, "controller", names)
+        sleep.assert_called_once_with(5)
+
     def test_requires_exact_unique_ready_nodes_and_internal_ips(self):
         expected = {"cloud1": "192.168.100.2", "cloud2": "192.168.100.3"}
         first = node("cloud1", expected["cloud1"])
         second = node("cloud2", expected["cloud2"])
-        check_scoped_nodes({"items": [second, first]}, expected)
+        kubernetes_runtime.check_scoped_nodes({"items": [second, first]}, expected)
         for rows in (
             [first], [first, first], [first, second, node("extra", "192.168.100.4")],
             [first, node("cloud2", "192.168.100.4")],
             [first, node("cloud2", expected["cloud2"], "False")],
         ):
             with self.subTest(rows=rows), self.assertRaises(ValueError):
-                check_scoped_nodes({"items": rows}, expected)
+                kubernetes_runtime.check_scoped_nodes({"items": rows}, expected)
 
 
 class RetainedQueryTests(unittest.TestCase):

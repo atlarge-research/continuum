@@ -215,6 +215,7 @@ class PilotExecutionTests(PilotCase):
         result = case.benchmark_continuation(producer="fresh", delete=True)
         self.assertTrue(result.is_file())
         self.assertEqual(case.continuation[0].count("stage"), 1)
+        self.assertEqual(case.continuation[0].count("nodes"), 1)
 
     def test_retained_benchmark_bundle_survives_predecessor_and_source_removal(self):
         case = pilot_case(self)
@@ -234,7 +235,7 @@ class PilotExecutionTests(PilotCase):
 
     def test_retained_benchmark_pre_attempt_rejections_preserve_guests_and_state(self):
         for failure in ("missing evidence", "existing attempt", "software identity", "config", "image",
-                        "lock drift", "version", "service",
+                        "lock drift", "version", "kubelet", "service",
                         "duplicate evidence"):
             with self.subTest(failure=failure):
                 case = pilot_case(self)

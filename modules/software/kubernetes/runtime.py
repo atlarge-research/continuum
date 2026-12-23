@@ -21,12 +21,11 @@ from modules.software.kubernetes.runtime_assets import (
 )
 from modules.software.phase_execution import retained_query
 from modules.software.kubernetes import cri_profile
-from resource_manager.kubernetes.kubernetes import check_scoped_nodes, wait_for_scoped_cluster
 
 _KUBE_PLAYBOOK = "playbooks/resource_manager/k8s_cluster.yml"
 _KUBE_REGISTRY = "playbooks/resource_manager/k8s_registry.yml"
 _MODERN_KUBE_REGISTRY = "modules/software/kubernetes/modern_registry.yml"
-_READINESS_COMMAND_TIMEOUT = 30
+_NODE_QUERY = ("kubectl", "--request-timeout=10s", "get", "nodes", "-o", "json")
 STOCK_K8S_PACKAGE_VERSION = "1.27.0-2.1"
 STOCK_CONTAINERD_PACKAGE_VERSION = "1.7.27-1"
 _POD_SUBNET = "10.244.0.0/16"
@@ -220,25 +219,6 @@ def _query(runner, guest, ssh_key, known_hosts, arguments, *, timeout=30, assets
     return output
 
 
-def _readiness(runner, controller, names, ssh_key, known_hosts, *, query=None, attempts=1):
-    if query is not None:
-        wait_for_scoped_cluster(
-            lambda: (query(controller, ("kubectl", "--request-timeout=10s", "get",
-                                        "nodes", "-o", "json")), []), names, attempts=attempts,
-        )
-        return
-    command = _guest_command(
-        controller, ssh_key, known_hosts,
-        ("kubectl", "--request-timeout=10s", "get", "nodes", "-o", "json"),
-    )
-    wait_for_scoped_cluster(
-        lambda: runner.run_command(
-            command, check=False, timeout_seconds=_READINESS_COMMAND_TIMEOUT
-        ),
-        names,
-    )
-
-
 def _preflight_kubeadm(query, controller, version, assets, *, expected_binary_version=None):
     query(controller, ("sudo", "-n", "test", "!", "-e", "/etc/kubernetes/admin.conf"))
     expected = version if expected_binary_version is None else expected_binary_version
@@ -254,6 +234,53 @@ def _preflight_kubeadm(query, controller, version, assets, *, expected_binary_ve
 
 def _json(query, guest, arguments):
     return json.loads("\n".join(query(guest, arguments)))
+
+
+def check_scoped_nodes(payload, expected):
+    """Require exactly the assigned Kubernetes names, InternalIPs, and Ready conditions."""
+    if not expected:
+        raise ValueError("expected Kubernetes node set is empty")
+    try:
+        rows = payload["items"]
+        if not isinstance(rows, list):
+            raise ValueError("Kubernetes node list has an invalid items field")
+        seen = set()
+        for row in rows:
+            name = row["metadata"]["name"]
+            if not isinstance(name, str) or name not in expected or name in seen:
+                raise ValueError(f"unexpected or duplicate Kubernetes node {name!r}")
+            seen.add(name)
+            status = row["status"]
+            addresses = [
+                address["address"]
+                for address in status["addresses"] if address["type"] == "InternalIP"
+            ]
+            ready = [
+                condition["status"]
+                for condition in status["conditions"] if condition["type"] == "Ready"
+            ]
+            if addresses != [expected[name]] or ready != ["True"]:
+                raise ValueError(f"Kubernetes node {name!r} has unexpected InternalIP or readiness")
+        if seen != set(expected):
+            raise ValueError(f"Kubernetes nodes missing: {sorted(set(expected) - seen)}")
+    except (KeyError, TypeError) as exc:
+        raise ValueError("Kubernetes node list has invalid identity or status fields") from exc
+
+
+def ready_nodes(query, controller, names, *, attempts=1, retry_timeouts=False):
+    """Return the exact Ready node list on which subsequent version checks must operate."""
+    retryable = (ValueError, TimeoutError) if retry_timeouts else (ValueError,)
+    failure = None
+    for attempt in range(attempts):
+        try:
+            nodes = _json(query, controller, _NODE_QUERY)
+            check_scoped_nodes(nodes, names)
+            return nodes
+        except retryable as exc:
+            failure = exc
+        if attempt + 1 < attempts:
+            time.sleep(5)
+    raise ValueError(f"assigned Kubernetes nodes did not become Ready: {failure}") from failure
 
 
 def _pod_networks(nodes, names, capacity):
@@ -288,8 +315,7 @@ def _check_pod_capacity(query, controller, names, targets, capacity):
     """Wait for Flannel on Ready nodes, then verify every guest's native subnet."""
     previous = None
     for attempt in range(5):
-        nodes = _json(query, controller, ("kubectl", "--request-timeout=10s", "get", "nodes",
-                                          "-o", "json"))
+        nodes = _json(query, controller, _NODE_QUERY)
         networks, pending = _pod_networks(nodes, names, capacity)
         if previous is not None and networks != previous:
             raise ValueError("assigned Kubernetes PodCIDRs changed while waiting for Flannel")
@@ -415,8 +441,7 @@ def prepare(context, *, expected_binary_version=None, kubectl_stderr_policy=None
                 cri_profile.verify_activation(context, query)
             _check_guest_images(query, context.targets, assets, pull=True, modern=modern)
         else:
-            _readiness(context.runner, controller, names, context.ssh_key, context.known_hosts,
-                       query=query if kubectl_stderr_policy is not None else None, attempts=5)
+            ready_nodes(query, controller, names, attempts=5, retry_timeouts=modern)
             _check_guest_images(query, context.targets, assets, modern=modern)
             _check_installed_pods(query, controller, names, context.targets, assets)
             if "pod_capacity" in context.selection.config:
@@ -461,9 +486,7 @@ def verify_retained(context, prior_evidence):
     expected = context.selection.config["kube_version"]
     if any(version[key]["gitVersion"] != expected for key in ("clientVersion", "serverVersion")):
         raise ValueError("retained Kubernetes configured version differs")
-    _readiness(context.runner, controller, names, context.ssh_key, context.known_hosts, query=query)
-    nodes = _json(query, controller,
-                  ("kubectl", "--request-timeout=10s", "get", "nodes", "-o", "json"))
+    nodes = ready_nodes(query, controller, names)
     if any(row["status"]["nodeInfo"]["kubeletVersion"] != expected for row in nodes["items"]):
         raise ValueError("retained Kubernetes kubelet version differs")
     _check_guest_images(query, context.targets, assets,

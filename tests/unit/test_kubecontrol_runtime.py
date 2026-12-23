@@ -258,7 +258,7 @@ class KubecontrolRuntimeTests(unittest.TestCase):
         with mock.patch.object(runtime, "verify_node_artifact", return_value=self.artifact()), \
                 mock.patch('modules.software.phase_execution.subprocess.Popen',
                            side_effect=local_query), \
-                mock.patch('resource_manager.kubernetes.kubernetes.time.sleep'), \
+                mock.patch('modules.software.kubernetes.runtime.time.sleep'), \
                 mock.patch("modules.software.kubernetes.runtime_assets.FLANNEL_MANIFEST_SHA256",
                            hashlib.sha256(fixture.flannel_source).hexdigest()):
             prepared = runtime.prepare(context)

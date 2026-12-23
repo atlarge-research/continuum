@@ -313,6 +313,7 @@ class KubeEdgeReadinessTests(unittest.TestCase):
         with patch.object(kubeedge_runtime, '_verify_namespace_pods') as verify:
             kubeedge_runtime._verify_ready(None, query, names['controller'], names)  # pylint: disable=protected-access
         self.assertEqual(verify.call_count, 3)
+        self.assertEqual([guest for guest, args in calls if 'nodes' in args], [names['controller']])
         self.assertIn((names['edge'],
                        ('sudo', '-n', 'sha256sum', '/usr/local/bin/edgecore')), calls)
         self.assertFalse(any(arguments[:3] == ('sudo', '-n', 'edgecore')

@@ -11,13 +11,12 @@ from infrastructure.qemu.qemu import BaseRecipe
 from modules.runtime_dispatch import PreparedSoftware, SoftwareRuntime
 from modules.software.kubeedge.descriptor import CLUSTER_PLAYBOOK, REGISTRY_PLAYBOOK
 from modules.software.kubeedge.runtime_assets import EDGECORE_SHA256, prepare_assets
-from modules.software.kubernetes.runtime import base_recipe as stock_base_recipe
+from modules.software.kubernetes.runtime import base_recipe as stock_base_recipe, ready_nodes
 from modules.software.kubernetes.runtime_assets import (
     check_containerd_config, check_cri_image, check_pause_container, ready_sandbox_ids,
     static_mirror_native_uid,
 )
 from modules.software.phase_execution import retained_query
-from resource_manager.kubernetes.kubernetes import check_scoped_nodes, wait_for_scoped_cluster
 
 
 _COMPONENTS = {
@@ -120,11 +119,8 @@ def _verify_images(context, assets, query, *, pull):
 
 def _verify_ready(assets, query, controller, names):
     """Verify edgecore's own node version instead of treating it as an ordinary kubelet."""
-    arguments = ('kubectl', '--request-timeout=10s', 'get', 'nodes', '-o', 'json')
-    wait_for_scoped_cluster(lambda: (query(controller, arguments), []),
-                            {name: guest.ip for name, guest in names.items()}, attempts=60)
-    nodes = json.loads('\n'.join(query(controller, arguments)))
-    check_scoped_nodes(nodes, {name: guest.ip for name, guest in names.items()})
+    expected_ips = {name: guest.ip for name, guest in names.items()}
+    nodes = ready_nodes(query, controller, expected_ips, attempts=60)
     for node in nodes['items']:
         guest = names[node['metadata']['name']]
         if query(guest, ('sha256sum', '/usr/local/bin/keadm')) != [
