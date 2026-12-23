@@ -16,10 +16,10 @@ from unittest import mock
 
 import yaml
 
-from infrastructure import infrastructure, machine as machine_module
+from infrastructure import machine as machine_module
 from infrastructure.machine import Machine, make_machine_objects
 from infrastructure.qemu import qemu
-from modules.infrastructure.qemu import runtime
+from modules.infrastructure.qemu import host_transport, runtime
 from modules.infrastructure.qemu.placement import HostCapacity
 from tests.unit.test_qemu_guest_identity import _config, _placement
 from tests.unit.test_qemu_runtime import _experiment
@@ -199,10 +199,20 @@ class PhysicalWorkerTests(unittest.TestCase):
         for owner in owners:
             self.assertEqual(owner.process_on_owner.call_count, 6)
 
+    def test_idle_worker_rejected_before_assigning_guest_or_base_addresses(self):
+        """Every configured owner must participate in the admitted placement."""
+        local = Machine("local", True)
+        worker = Machine("operator@worker.local", False)
+        with self.assertRaisesRegex(ValueError, "only active owners"):
+            qemu.set_placement_ip_names(_config(), [local, worker], [_placement(1, local.name)])
+        for owner in (local, worker):
+            self.assertEqual(owner.cloud_names, [])
+            self.assertEqual(owner.base_ips, [])
+
     def test_workspace_rejects_unverified_worker_using_fresh_ssh(self):
         owner = Machine("operator@worker.local", False)
-        config = {"infrastructure": {"base_path": "/run path"}}
-        for action in (infrastructure.delete_old_content, infrastructure.create_continuum_dir):
+        request = {"root": "/run path"}
+        for action in ("inspect", "create", "retained"):
             with (
                 self.subTest(action=action),
                 mock.patch.object(
@@ -210,9 +220,9 @@ class PhysicalWorkerTests(unittest.TestCase):
                     return_value=[[[], ["Host key verification failed."]]],
                 ) as run,
                 mock.patch.object(machine_module.subprocess, "Popen", side_effect=AssertionError),
-                self.assertRaises(SystemExit),
+                self.assertRaisesRegex(RuntimeError, "Host key verification failed"),
             ):
-                action(config, [owner])
+                host_transport.query(owner, {}, action, request)
             argv = run.call_args.args[0]
             self.assertIn("StrictHostKeyChecking=yes", argv)
             self.assertIn("ControlPath=none", argv)

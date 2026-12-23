@@ -885,39 +885,6 @@ def make_machine_objects(config):
     ]
 
 
-def remove_idle(machines, nodes_per_machine):
-    """Remove (physical) machines that won't be used.
-
-    Args:
-        machines (list(Machine object)): List of machine objects representing physical machines
-        nodes_per_machine (list(set)): List of 'cloud', 'edge', 'endpoint' sets containing
-            the number of those machines per physical node
-
-    Returns:
-        tuple(list(Machine object), list(set)): Tuple containing the updated list of physical
-            machines and the updated list of 'cloud', 'edge', 'endpoint' sets containing the number
-            of those machines per physical node
-    """
-    logging.info("Update machine list based on whether they will actually be used")
-    new_machines = []
-    new_nodes_per_machine = []
-    for machine, nodes in zip(machines, nodes_per_machine):
-        if nodes["cloud"] + nodes["edge"] + nodes["endpoint"] > 0:
-            new_machines.append(machine)
-            new_nodes_per_machine.append(nodes)
-
-    m1 = "" if len(machines) <= 1 else "s"
-    m2 = "" if len(new_machines) <= 1 else "s"
-    logging.debug(
-        "User offered %i machine%s, we will use %i machine%s",
-        len(machines),
-        m1,
-        len(new_machines),
-        m2,
-    )
-    return (new_machines, new_nodes_per_machine)
-
-
 def gather_ssh(config, machines):
     """Get a list of all VM name@ip for SSH, save to config for easy access
 
@@ -1146,23 +1113,3 @@ def gather_ips(config, machines):
     logging.debug("Edge IPs: %s", ", ".join(config["edge_ips"]))
     logging.debug("Endpoint IPs: %s", ", ".join(config["endpoint_ips"]))
     logging.debug("Base IPs: %s", ", ".join(config["base_ips"]))
-
-
-def print_schedule(machines):
-    """Print the VM to physical machine scheduling"""
-    logging.info("-" * 78)
-    logging.info("Schedule of VMs and containers on physical machines")
-    logging.info("-" * 78)
-
-    logging.info("%-30s %-15s %-15s %-15s", "Machine", "Cloud nodes", "Edge nodes", "Endpoints")
-
-    for machine in machines:
-        logging.info(
-            "%-30s %-15s %-15s %-15s",
-            machine.name,
-            machine.cloud_controller + machine.clouds,
-            machine.edges,
-            machine.endpoints,
-        )
-
-    logging.info("-" * 78)

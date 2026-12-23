@@ -5,7 +5,6 @@ import json
 import unittest
 from unittest import mock
 
-from infrastructure import infrastructure as infrastructure_module
 from infrastructure import image_registry as image_registry_module
 from infrastructure import machine as machine_module
 from infrastructure.machine import Machine
@@ -114,65 +113,6 @@ class ImagePrefetchFlowTests(unittest.TestCase):
         self.assertEqual(events, ["resolve", "registry"])
         resolve.assert_called_once_with(config)
         registry.assert_called_once_with(config, machines)
-
-    def test_fresh_infrastructure_prepares_images_before_provider_start(self):
-        config = {
-            "infrastructure": {
-                "provider": "qemu",
-                "cpu_pin": False,
-                "cloud_nodes": 1,
-                "edge_nodes": 0,
-                "endpoint_nodes": 0,
-                "cloud_cores": 1,
-                "edge_cores": 1,
-                "endpoint_cores": 1,
-                "network_emulation": False,
-                "netperf": False,
-            },
-            "module": {"provider": mock.Mock()},
-        }
-        controller = mock.Mock(cores=4, is_local=True)
-        machine = mock.Mock(cores=4, is_local=False)
-        idle_worker = mock.Mock(cores=4, is_local=False)
-        events = []
-        cleanup = config["module"]["provider"].cleanup_startup
-        cleanup.side_effect = lambda *_args: events.append("cleanup")
-        with mock.patch.object(
-            infrastructure_module.m,
-            "make_machine_objects",
-            return_value=[controller, machine, idle_worker],
-        ), mock.patch.object(
-            infrastructure_module.m,
-            "remove_idle",
-            return_value=([machine], [{"cloud": 1, "edge": 0, "endpoint": 0}]),
-        ), mock.patch.object(
-            infrastructure_module, "delete_vms"
-        ), mock.patch.object(
-            infrastructure_module, "create_tmp_dir"
-        ), mock.patch.object(
-            infrastructure_module, "delete_old_content"
-        ), mock.patch.object(
-            infrastructure_module, "create_continuum_dir"
-        ), mock.patch.object(
-            infrastructure_module, "set_ip_names"
-        ), mock.patch.object(
-            infrastructure_module.m, "print_schedule"
-        ), mock.patch.object(
-            infrastructure_module.image_registry,
-            "prepare_runtime_images",
-            side_effect=lambda *_args: events.append("prepare"),
-        ) as prepare, mock.patch.object(
-            infrastructure_module,
-            "start_provider",
-            side_effect=lambda *_args: events.append("provider"),
-        ) as provider:
-            result = infrastructure_module.start(config)
-
-        self.assertEqual(result, [machine])
-        self.assertEqual(events, ["cleanup", "prepare", "provider"])
-        cleanup.assert_called_once_with(config, [controller, machine])
-        prepare.assert_called_once_with(config, [machine])
-        provider.assert_called_once_with(config, [machine])
 
     def test_docker_registry_skips_when_no_requirements(self):
         machine = mock.Mock()

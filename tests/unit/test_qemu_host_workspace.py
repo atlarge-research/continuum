@@ -204,6 +204,18 @@ class QemuHostWorkspaceTests(unittest.TestCase):
                 self.assertEqual((images.parent / 'tmp').stat().st_mode & 0o777, 0o700)
                 self.assertEqual(identities, {p.name: p.stat().st_ino for p in images.iterdir()})
 
+    def test_fresh_cache_admission_preserves_existing_experiment_lock(self):
+        """A retained experiment cannot supply a fresh workspace, even beside a valid cache."""
+        with workspace() as (root, _alias, request):
+            images, request, native = self._cache_fixture(root, request)
+            lock = images.parent / 'experiment_lock.json'
+            lock.write_bytes(b'preserve')
+            with patch.object(host_workspace.subprocess, 'run', side_effect=native):
+                with self.assertRaisesRegex(ValueError, 'only an image cache'):
+                    host_workspace.create(request)
+            self.assertEqual(lock.read_bytes(), b'preserve')
+            self.assertFalse((images.parent / 'tmp').exists())
+
     def test_focal_source_only_uses_legacy_file_and_resize_marker(self):
         with workspace() as (root, _alias, request):
             _images, request, native = self._cache_fixture(root, request, pinned=False)
