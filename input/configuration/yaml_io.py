@@ -82,26 +82,19 @@ def sha256(path: Path) -> str:
 
 
 def resolve_profile_path(experiment_path: Path, profile_kind: str, ref: str) -> Path:
-    """Resolve a profile reference to an existing YAML path."""
-    ref_path = Path(ref).expanduser()
-    if ref_path.is_absolute() and ref_path.exists():
-        return ref_path
-
-    root = repo_root()
-    candidates = []
-    candidates.append((experiment_path.parent / ref).expanduser())
-    candidates.append((experiment_path.parent / ("%s.yaml" % ref)).expanduser())
-    candidates.append((experiment_path.parent / ("%s.yml" % ref)).expanduser())
-    candidates.append((root / ref).expanduser())
-    candidates.append((root / ("%s.yaml" % ref)).expanduser())
-    candidates.append((root / ("%s.yml" % ref)).expanduser())
-    candidates.append((root / "configs" / "profiles" / profile_kind / ("%s.yaml" % ref)))
-    candidates.append(
-        (Path.home() / ".continuum" / "configs" / "profiles" / profile_kind / ("%s.yaml" % ref))
-    )
+    """Resolve explicit paths in place and search for named profiles in order."""
+    path = Path(ref).expanduser()
+    explicit = path.is_absolute() or ref.startswith(("./", "../"))
+    repo = repo_root()
+    roots = (experiment_path.parent,) if explicit else (experiment_path.parent, repo)
+    suffixes = ("",) if explicit and path.suffix in (".yaml", ".yml") else ("", ".yaml", ".yml")
+    candidates = [root / f"{path}{suffix}" for root in roots for suffix in suffixes]
+    if not explicit:
+        profile = Path("configs") / "profiles" / profile_kind / f"{ref}.yaml"
+        candidates.extend((repo / profile, Path.home() / ".continuum" / profile))
 
     for candidate in candidates:
-        if candidate.exists() and candidate.is_file():
+        if candidate.is_file():
             return candidate
 
     raise FileNotFoundError("Could not resolve %s profile reference '%s'" % (profile_kind, ref))

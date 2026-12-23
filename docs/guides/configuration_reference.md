@@ -12,7 +12,9 @@ Start with the [one-VM walkthrough](developer_walkthrough.md) or a [study guide]
 | `ContinuumEnvironment` | `provider.name: qemu` and host-specific `provider.config` |
 | `ContinuumSoftware` | `software.modules` list, including `[]` for an ordinary infrastructure-only run |
 
-Both profiles are required. Use existing absolute paths or explicit experiment-relative files. For a name, lookup tries the experiment directory and then the repository root, each as written, with `.yaml` and with `.yml`. Then it tries `configs/profiles/<kind>/<name>.yaml` under the repository and finally under `~/.continuum/`. Check the three paths and hashes in `experiment_lock.json` for shadowed profiles.
+Both profiles are required. Use `./` or `../` to resolve a path only relative to the experiment, or use an absolute path or `~/`. An explicit YAML filename must exist at that location. If you omit the YAML extension, Continuum also tries appending `.yaml` and `.yml`.
+
+For a name such as `local-qemu-22.04`, lookup tries the experiment directory and then the repository root, each as written, with `.yaml` and with `.yml`. Then it tries `configs/profiles/<kind>/<name>.yaml` under the repository and finally under `~/.continuum/`. Check the three paths and hashes in `experiment_lock.json` for shadowed profiles.
 
 ### Choose phases
 

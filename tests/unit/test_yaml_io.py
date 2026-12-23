@@ -1,8 +1,10 @@
 """Unit tests for YAML I/O helpers."""
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from input.configuration import yaml_io
 
@@ -41,6 +43,39 @@ class YamlIoTests(unittest.TestCase):
 
             resolved = yaml_io.resolve_profile_path(experiment, "environment", "env")
             self.assertEqual(resolved, env_profile)
+
+    def test_explicit_profiles_never_select_a_name_from_another_directory(self):
+        """A missing file cannot silently select another host or a second YAML extension."""
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            repo = root / "repo"
+            experiment = root / "inputs" / "case" / "exp.yaml"
+            experiment.parent.mkdir(parents=True)
+            profile = repo / "configs/profiles/environment/local-qemu-22.04.yaml"
+            profile.parent.mkdir(parents=True)
+            profile.touch()
+            (root / "fallback.yml").touch()
+            (experiment.parent / "host.yaml.yaml").touch()
+            with patch.object(yaml_io, "repo_root", return_value=repo):
+                resolve = yaml_io.resolve_profile_path
+                self.assertEqual(resolve(experiment, "environment", "local-qemu-22.04"), profile)
+                for ref in ("./local-qemu-22.04", "../fallback.yml", "./host.yaml",
+                            str(experiment.parent / "host.yaml")):
+                    with self.subTest(ref=ref), self.assertRaises(FileNotFoundError):
+                        resolve(experiment, "environment", ref)
+
+    def test_explicit_profiles_keep_dotted_names_and_use_the_selected_location(self):
+        """Keep release numbers intact when appending the YAML extension."""
+        with tempfile.TemporaryDirectory() as tempdir, patch.dict(os.environ, HOME=tempdir):
+            root = Path(tempdir)
+            experiment = root / "case" / "exp.yaml"
+            experiment.parent.mkdir()
+            path = root / "host-22.04.yml"
+            path.touch()
+            for ref in ("../host-22.04", "~/host-22.04.yml", str(path)):
+                with self.subTest(ref=ref):
+                    resolved = yaml_io.resolve_profile_path(experiment, "environment", ref)
+                    self.assertEqual(resolved.resolve(), path)
 
     def test_resolve_profile_path_raises_for_missing_profile(self):
         with tempfile.TemporaryDirectory() as tempdir:
