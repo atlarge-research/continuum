@@ -345,7 +345,10 @@ from pathlib import Path
 class FrameworkOnly:
     @staticmethod
     def find_spec(fullname, *args):
-        if fullname.partition(".")[0] in {"projects", "scripts", "tests"}:
+        if (fullname.partition(".")[0] in {"projects", "scripts", "tests"}
+                or fullname in {"application.application",
+                                "application.image_classification.image_classification",
+                                "resource_manager.legacy_execution", "resource_manager.plans"}):
             raise AssertionError(f"Framework imports {fullname}")
 
 sys.meta_path.insert(0, FrameworkOnly)

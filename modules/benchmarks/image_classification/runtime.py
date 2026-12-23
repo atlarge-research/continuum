@@ -15,11 +15,8 @@ from ipaddress import IPv4Address
 from pathlib import Path
 from uuid import UUID
 
-from application.application import to_datetime
-from application.image_classification.image_classification import (
-    _endpoint_metric_fields,
-    gather_worker_metrics,
-)
+import numpy as np
+
 from infrastructure.ansible import scoped_ssh_options
 from infrastructure.orchestration_schema import guest_login_name
 from input.configuration.descriptor_discovery import ModuleKind
@@ -33,7 +30,9 @@ from modules.benchmarks.execution import (
 from modules.software.kubernetes.runtime_assets import check_cri_image
 from modules.software.kubeedge.runtime import preflight as kubeedge_preflight
 from modules.benchmarks.image_classification import resources as resource_policy
-from modules.benchmarks.image_classification.measurements import extract as extract_measurements
+from modules.benchmarks.image_classification.measurements import (
+    extract as extract_measurements, log_time, publisher_fields,
+)
 from modules.runtime_dispatch import BenchmarkRuntime
 from resource_manager.owned_plan import ModuleInvocation
 
@@ -396,7 +395,7 @@ def _percentile(values):
 
 
 def _publisher_metrics(lines, expected):
-    fields = [field for line in lines for field in _endpoint_metric_fields(line)]
+    fields = [field for line in lines for field in publisher_fields(line)]
     samples = {
         name: [number for metric, unit, number in fields
                if metric == label and unit == units and number >= 0]
@@ -414,7 +413,7 @@ def _publisher_metrics(lines, expected):
     _summary(lines, r"All ([0-9]+) images have been received back\s*$", expected)
     latency = _percentile(samples["received"])
     return len(samples["preparation"]), _finite({
-        "total_time": (to_datetime(lines[-1]) - to_datetime(lines[0])).total_seconds(),
+        "total_time": (log_time(lines[-1]) - log_time(lines[0])).total_seconds(),
         "proc_avg": statistics.mean(_percentile(samples["preparation"])) / 1e6,
         "data_avg": statistics.mean(samples["sent"]) / 1e3,
         "latency_avg": statistics.mean(latency) / 1e6,
@@ -422,29 +421,41 @@ def _publisher_metrics(lines, expected):
     })
 
 
+def _worker_metrics(worker, processing, delays):
+    start = next((line for line in worker if "Read image and apply ML" in line), None)
+    end = next((line for line in reversed(worker) if "Get item" in line), None)
+    if start is None or end is None:
+        raise ValueError("Missing subscriber timing markers")
+    metrics = {
+        "subscriber.total_time": round((log_time(end) - log_time(start)).total_seconds(), 2),
+        "subscriber.proc_avg": round(np.mean(_percentile(processing)), 2),
+    }
+    # The historical trim is empty for zero or one nonnegative observation.
+    if len(delays) >= 2:
+        retained = _percentile(delays)
+        metrics["subscriber.comm_delay_avg"] = round(np.mean(retained), 2)
+        metrics["subscriber.comm_delay_stdev"] = round(np.std(retained), 2)
+    return metrics
+
+
 def _metrics(worker, publishers, expected):
     total = expected * len(publishers)
-    processed = sum(bool(re.search(r"Processing \(ns\):\s*[0-9]+\s*$", line))
-                    for line in worker)
-    if processed != total:
+    processing = [round(int(match[1]) / 10**6, 4) for line in worker
+                  if (match := re.search(r"Processing \(ns\):\s*([0-9]+)\s*$", line))]
+    if len(processing) != total:
         raise ValueError("Subscriber per-image processed count differs from the plan")
     one_way = [int(match.group(1)) for line in worker
                if (match := re.search(r"\bLatency \(ns\):\s*([+-]?[0-9]+)\s*$", line))]
     if len(one_way) != total or sum(line.count("Latency") for line in worker) != total:
         raise ValueError("Subscriber per-image one-way measurements differ from the plan")
-    excluded = sum(sample < 0 for sample in one_way)
+    delays = [round(sample / 10**6, 4) for sample in one_way if sample >= 0]
     _summary(worker, r"Finished, processed images: ([0-9]+)\s*$", total)
     counts = {
-        "subscriber.processed": processed,
-        "subscriber.one_way_valid": len(one_way) - excluded,
-        "subscriber.one_way_clock_skew_excluded": excluded,
+        "subscriber.processed": total,
+        "subscriber.one_way_valid": len(delays),
+        "subscriber.one_way_clock_skew_excluded": total - len(delays),
     }
-    row, = gather_worker_metrics(None, None, [["subscriber", worker]], None)
-    metrics = {f"subscriber.{key}": value for key, value in row.items() if key != "worker_id"}
-    nonnegative_count = counts["subscriber.one_way_valid"]
-    if int(nonnegative_count * .05) == int(nonnegative_count * .90):
-        metrics.pop("subscriber.comm_delay_avg", None)
-        metrics.pop("subscriber.comm_delay_stdev", None)
+    metrics = _worker_metrics(worker, processing, delays)
     for vm_id, lines in sorted(publishers.items()):
         preparation_samples, values = _publisher_metrics(lines, expected)
         prefix = f"publisher.{vm_id}"

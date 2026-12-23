@@ -10,6 +10,7 @@ from datetime import datetime
 import hashlib
 import io
 import json
+import logging
 import math
 import re
 import statistics
@@ -27,6 +28,10 @@ _MARKER = re.compile(
     r"(?:\[(?P<process>ForkPoolWorker-[0-9]+)\]\s*)?"
     r"(?P<label>Preparation and preprocessing|Sending data|Queue wait|Processing|Latency)\b"
 )
+_METRIC_VALUE = re.compile(
+    r"\s*\(([^)]*)\):\s*([+-]?[0-9]+)\s*"
+    r"(?:(?:Published data\b|\[\s*16\s*\]\s+Received PUBLISH\b).*)?"
+)
 _STAMP = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)$")
 _COLUMNS = (
     "component", "role", "vm_id", "container_id", "process", "metric", "ordinal",
@@ -35,6 +40,37 @@ _COLUMNS = (
     "logical_line", "native_records", "text_start", "text_end", "recorder_timestamp",
     "image_manifest_digest", "image_config_digest",
 )
+
+
+def log_time(line):
+    """Match the original local wall time at microsecond precision."""
+    stamp = _STAMP.fullmatch(line.partition(" ")[0])
+    if not stamp or not stamp[2]:
+        raise ValueError("Missing timestamp with fractional seconds")
+    return datetime.fromisoformat(f"{stamp[1]}.{stamp[2]}")
+
+
+def publisher_fields(line):
+    """Read each named endpoint metric, including concurrent callback suffixes."""
+    fields = re.split(
+        r"(Preparation and preprocessing|Preparation, preprocessing and processing|"
+        r"Sending data|Latency)",
+        line,
+    )
+    for metric, value in zip(fields[1::2], fields[2::2]):
+        match = _METRIC_VALUE.fullmatch(value)
+        if match is None:
+            # Preserve the existing suppression for malformed sending/MQTT output.
+            if not ("Sending data" in line and "Received PUBLISH" in line):
+                logging.warning(
+                    "Got an error while parsing line: %s. Exception: %s",
+                    line,
+                    "expected an integer metric value",
+                )
+            continue
+
+        unit, number = match.groups()
+        yield metric, unit, int(number)
 
 
 def _records(raw, kind):
@@ -109,10 +145,7 @@ def _window(rows):
 def _sample(text, match, end, binding, logical_line, stamp, indices, ordinal):
     metric, expected_unit, clock = _LABELS[binding["role"]][match["label"]]
     tail = text[match.end():end]
-    parsed = re.fullmatch(
-        r"\s*\(([^)]*)\):\s*([+-]?[0-9]+)\s*"
-        r"(?:(?:Published data\b|\[\s*16\s*\]\s+Received PUBLISH\b).*)?", tail,
-    )
+    parsed = _METRIC_VALUE.fullmatch(tail)
     unit_match = re.match(r"\s*\(([^)]*)\)", tail)
     unit = unit_match[1] if unit_match else ""
     number, historical, reason = None, None, "invalid_integer"

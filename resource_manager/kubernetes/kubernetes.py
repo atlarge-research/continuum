@@ -8,7 +8,7 @@ import re
 import sys
 import time
 from input.configuration import config_access
-from resource_manager import orchestrator_options, plans
+from resource_manager import orchestrator_options
 
 
 _NONZERO_RETURN_CODE_PREFIX = "Command exited with non-zero return code "
@@ -116,6 +116,9 @@ def build_phase_plan(config):
     Returns:
         list[PlanEntry]: Ordered software-phase execution entries.
     """
+    # Keep the legacy planner out of scoped readiness checks.
+    from resource_manager import plans  # pylint: disable=import-outside-toplevel
+
     observability_owner = None
     if config_access.has_addon(config, "observability"):
         observability_owner = config_access.software_module_by_type(config, "observability")

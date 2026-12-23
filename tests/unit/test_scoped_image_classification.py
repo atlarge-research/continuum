@@ -324,6 +324,38 @@ class WorkloadEvidenceTests(unittest.TestCase):
                 self.assertIn("subscriber.proc_avg", metrics)
                 self.assertIn("publisher.3.latency_avg", metrics)
 
+    def test_native_mqtt_timing_and_merged_callbacks(self):
+        """Keep the original trim, timing markers, rounding and callback boundaries."""
+        # pylint: disable=protected-access
+        worker, publisher = _worker_logs(), _publisher_logs()
+        worker[1] = worker[1].replace("1000", "2675000")
+        worker[4] = worker[4].replace("1100", "3000000")
+        worker[2] = worker[2].replace("2000", "2675000")
+        worker[5] = worker[5].replace("2100", "3000000")
+        worker[7] = worker[7].replace("00.000008Z", "01.231567899Z")
+        worker.insert(0, worker[6])
+        publisher[0] = publisher[0].replace(".000001Z", ".000001999Z")
+        publisher[1] += "[ 16 ] Received PUBLISH (20 bytes)"
+        publisher[2:4] = [publisher[2] + "Sending data (bytes): 120"]
+        _, metrics = runtime._metrics(worker, {3: publisher}, 2)
+        self.assertEqual(metrics["subscriber.proc_avg"], 2.68)
+        self.assertEqual(metrics["subscriber.comm_delay_avg"], 2.68)
+        self.assertEqual(metrics["subscriber.comm_delay_stdev"], 0)
+        self.assertEqual(metrics["subscriber.total_time"], 1.23)
+        self.assertEqual(metrics["publisher.3.data_avg"], .11)
+        self.assertEqual(metrics["publisher.3.total_time"], .000007)
+        publisher[2] = publisher[2].replace("Published data", "Processing (ns): 1")
+        with self.assertRaisesRegex(ValueError, "send or return"):
+            runtime._metrics(worker, {3: publisher}, 2)
+
+    def test_missing_worker_interval_rejected(self):
+        """Per-image samples alone cannot supply worker elapsed time."""
+        # pylint: disable=protected-access
+        for marker in ("Get item", "Read image and apply ML"):
+            worker = [line for line in _worker_logs() if marker not in line]
+            with self.subTest(marker=marker), self.assertRaises(ValueError):
+                runtime._metrics(worker, {3: _publisher_logs()}, 2)
+
     def test_empty_one_way_trim_keeps_unrelated_finite_validation(self):
         """Unavailable one-way statistics cannot mask another invalid metric."""
         # pylint: disable=protected-access
@@ -331,9 +363,8 @@ class WorkloadEvidenceTests(unittest.TestCase):
         worker[1] = worker[1].replace("1000", "-1000")
         for metric in ("proc_avg", "total_time"):
             with self.subTest(metric=metric), mock.patch.object(
-                    runtime, "gather_worker_metrics", return_value=[{
-                        "proc_avg": 1, "total_time": 1, metric: float("nan"),
-                        "comm_delay_avg": float("nan"), "comm_delay_stdev": float("nan")}]), \
+                    runtime, "_worker_metrics",
+                    return_value={f"subscriber.{metric}": float("nan")}), \
                     self.assertRaises(ValueError):
                 runtime._metrics(worker, {3: _publisher_logs()}, 2)
 
