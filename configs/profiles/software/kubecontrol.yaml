@@ -2,10 +2,8 @@
 schema_version: 1
 kind: ContinuumSoftware
 
-# Operator template: copy outside Git as the columbo-r03-local software profile.
-# Complete mandatory node_artifact and image_pins from admitted prepared outputs.
-# No archive location, digest, source search or personal-path fallback is supplied.
-# See docs/projects/columbo.md for the closed inputs and normal CLI workflow.
+# Copy as software/columbo-r03-local.yaml and replace /INPUT with canonical private paths.
+# Use the R03 archives from docs/projects/columbo.md. R04 uses different binaries.
 software:
   modules:
     - id: kubecontrol-main
@@ -17,3 +15,30 @@ software:
         kube_version: "v1.27.0"
         kube_deployment: call
         cache_worker: true
+        node_artifact:
+          archive: /INPUT/node.tar.gz
+          manifest: /INPUT/expected.json
+          manifest_sha256: 6ae44bed6eff011129a13222b82913975762e978499bd234aeac18061ff08f4d
+          sha256: f243cb4940e2d8c967099280bb15884e0c19abf0dcfe5dacb0b4a12339a864d6
+        image_pins:
+          coredns:
+            config_digest: sha256:ead0a4a53df89fd173874b46093b6e62d8c72967bbf606d672c9e8c9b601a4fc
+            source_ref: registry.k8s.io/coredns/coredns@sha256:be7652ce0b43b1339f3d14d9b14af9f588578011092c1f7893bd55432d83a378
+          etcd:
+            config_digest: sha256:86b6af7dd652c1b38118be1c338e9354b33469e69a218f7e290a0ca5304ad681
+            source_ref: registry.k8s.io/etcd@sha256:8ae03c7bbd43d5c301eea33a39ac5eda2964f826050cb2ccf3486f18917590c9
+          kube-apiserver:
+            config_digest: sha256:a98ec41fb8c785d5ff4bfe6a4d3c3b35e04074ff17140ed9b2b28dbcde4a382f
+            source_ref: oci-archive:/INPUT/kube-apiserver/image.oci.tar@sha256:1436459cbe15b92606deef3f321d10052c699c101b276125de6cd0fb4f9b4ea7
+          kube-controller-manager:
+            config_digest: sha256:e308082307f2e73f13ae5d72b825874cf331ac2fc88b962e9825d5f8de485639
+            source_ref: oci-archive:/INPUT/kube-controller-manager/image.oci.tar@sha256:5a55dec045411619b324030d9f57be05d840f44576e5d4a1cf6cc30f181f4b66
+          kube-proxy:
+            config_digest: sha256:f65b5c2c8dc4cb68ca5e36ab231a5064e9bf86df95ac9694c5d4509033683ff5
+            source_ref: oci-archive:/INPUT/kube-proxy/image.oci.tar@sha256:5addfde50bba3d94620020e5092913b1800e4eb081e5ea4eda53fabeea3f881e
+          kube-scheduler:
+            config_digest: sha256:c893eb1fdae89b0e2977c4783f5af01f425d274130f4277c46af21d37b610e3a
+            source_ref: oci-archive:/INPUT/kube-scheduler/image.oci.tar@sha256:59a7b42fd505dcf0bab50b614b1ff8eed0ed13ec4b267a87807d4e6afb9fd9d1
+          pause:
+            config_digest: sha256:e6f1816883972d4be47bd48879a08919b96afcd344132622e4d444987919323c
+            source_ref: registry.k8s.io/pause@sha256:8d4106c88ec0bd28001e34c975d65175d994072d65341f62a8ab0754b0fafe10
