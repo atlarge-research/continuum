@@ -39,7 +39,7 @@ Ubuntu 22.04 is the physical-host baseline for this merge. Guest-image qualifica
 
 Use `continuum.py`, `input/configuration/` and `modules/` for the normal path. Check callers in `infrastructure/`, `resource_manager/` and `application/` during cutover. Workloads, studies, profiles and automation live under `applications/`, `projects/`, `configs/`, `playbooks/` and `roles/`. Legacy CFGs are historical. The Mahimahi role fetches into `<base_path>/.continuum/mahimahi`. Leave any root checkout alone unless explicitly targeted.
 
-Use Python 3.12 with `python3 -m pip install -r requirements.txt`. See the [walkthrough](docs/guides/developer_walkthrough.md) and applicable `.codex/skills/`. Choose a check that fits the change.
+Use Python 3.12 with `python3 -m pip install -r requirements.txt` for execution or `python3 -m pip install -r requirements-dev.txt` for development. See the [walkthrough](docs/guides/developer_walkthrough.md) and applicable `.codex/skills/`. Choose a check that fits the change.
 
 - Routine edit — run the affected offline test, for example `python3 -m unittest tests.integration.test_example_configs`, and applicable lint.
 - Documentation — run `python3 scripts/test/check_docs_paths.py` and independently check changed support and release claims against the source revision, configuration, native evidence and limitations.

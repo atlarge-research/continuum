@@ -12,6 +12,8 @@ python3 -m pip check
 python3 continuum.py --help
 ```
 
+For regression tests and linting, install [development dependencies](../../requirements-dev.txt) with `python3 -m pip install -r requirements-dev.txt`. This includes the controller packages. See [offline testing](operational_testing_strategy.md).
+
 ## Plan two VMs offline
 
 Inspect the [template](../../configs/experiments/template.yaml) without contacting a host or creating VMs. The resolver combines the experiment with its [environment](../../configs/profiles/environment/local-qemu.yaml) and [software](../../configs/profiles/software/k8s-endpoint-runtime.yaml) profiles. Use the same CLI for private configurations. With `--plan` it validates the input, resolves the requested phases and displays the VM specifications and resume fingerprint. It creates no invocation or result files. Use it separately from `--output-dir` and runner handoffs. The selected software includes the Kubernetes and Flannel pins. Supply operator paths before a live run. For a first launch use the [one-guest setup](#run-one-qemu-guest) below.

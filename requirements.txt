@@ -1,7 +1,5 @@
-# Controller and existing analysis dependencies for Python 3.12.
+# Controller and project analysis dependencies for Python 3.12.
 numpy==1.26.4
-pandas==2.2.2
 matplotlib==3.9.2
 ansible-core==2.21.6
-requests==2.32.3
 PyYAML==6.0.3
