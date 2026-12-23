@@ -46,4 +46,30 @@ This example uses the two preserved development runs on node2 (Xeon Silver 4210R
 
 Each arm has one invocation, 265 marginal rows, full ordered agreement and 53 finite samples per displayed mean. JSON/CSV preserve unrounded values. Processing uses the subscriber wall interval, RTT runs from publisher source stamp to reply, and preparation from publisher loop start through publish. These intervals can overlap. Queue timing is missing, `marginal_records_complete` is false and MQTT supplies no unique-message guarantee. Negative exclusions cannot establish clock improvement. Focal kernel metrics are unsupported. XML, affinity and bandwidth samples establish discrete checkpoints only. Avoid inferences about causality, run-to-run variation or translation quality.
 
-The [replay matrix](../development/reproduction_inventory.md#cellular-trace-replay) separately requires Verizon LTE/EVDO, KPN LTE and both 5G presets, a custom pair, cloud/edge paths, core delays, traversal, management bypass, failure cleanup and ordinary netperf. The translation observation covers workload routing and cleanup on Verizon LTE only. Check both procedures offline with `PYTHONPATH=. python3 -m unittest tests.unit.project_cases.test_cellular_network_analysis tests.unit.test_scoped_text_translation`.
+The translation observation covers application traffic and cleanup on Verizon LTE only. Check both procedures offline with `PYTHONPATH=. python3 -m unittest tests.unit.project_cases.test_cellular_network_analysis tests.unit.test_scoped_text_translation`.
+
+## Exercise both replay paths
+
+Use this separate [network case](../development/reproduction_inventory.md#cellular-trace-replay) to check cloud and edge routes from one endpoint. The translation runs above keep Netperf disabled.
+
+1. Copy the [three-tier experiment](../../configs/experiments/parity/qemu/04_infraonly_all.yaml), [QEMU environment](../../configs/profiles/environment/local-qemu-delete-on-exit.yaml) and [empty software profile](../../configs/profiles/software/none.yaml) into an owner-only directory as `experiment.yaml`, `environment.yaml` and `software.yaml`.
+2. In the environment use a [fresh allocation](../guides/NETWORK.md) on one QEMU host. Set the bridge, gateway, addresses, exclusive workspace and the two [guest Python paths](../guides/configuration_reference.md#configure-the-qemu-environment). Select Focal guests (`guest_release: "20.04"`), `netperf: true`, `delete_on_exit: true` and `cpu_pin: false`.
+3. Set the experiment’s `use` to `{environment: ./environment.yaml, software: ./software.yaml}`. Change the endpoint VM count to one. Replace the entire `network` section under `infrastructure` with the following.
+
+```yaml
+  network:
+    emulation: true
+    wireless_preset: 5g_obstacled_nl_kpn_mahimahi
+    overrides:
+      cloud_location: eu_west_3
+      edge_location: aws_vodafone_edge
+```
+
+From the checkout run `python3 continuum.py "$INPUTS/experiment.yaml" --output-dir "$RESULTS"` with the private input directory and a fresh results path. Use the same procedure with the other [fixed presets or your own pinned trace pair](../guides/configuration_reference.md#br23-replay-trace-declarations). Core delays and trace selection are independent.
+
+In the directory containing the printed `phase_leg.json` file, match the guest bindings across both reports.
+
+- `network_validation.json` records the [ordinary network](../../modules/infrastructure/qemu/directed_links.py) before trace replay, including the effective core policy. Six directed links give twelve Netperf measurements across the three guests.
+- `replay_validation.json` records [replay](../../modules/infrastructure/qemu/replay.py) with the build recipe and both trace identities. The finite check observes traffic to both targets in both directions and checks that management SSH leaves the replay queues unchanged. The ordinary replay session repeats the twelve measurements. Check `status: complete`, verified cleanup for both sessions and guest teardown. These measurements do not certify bandwidth fidelity.
+
+The five preset runs and a supplied pair covered both targets. The supplied pair reused the Verizon LTE bytes. These runs exercise the platform features used by the thesis. The wider thesis evaluation remains outside the selected translation comparison.
