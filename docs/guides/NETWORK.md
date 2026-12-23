@@ -10,6 +10,24 @@ ip route show
 
 Check coordinator reservations, live inventory, ARP and ping before launch. A silent address can still be occupied. Stop on conflict. If attachment, forwarding, firewall or bridge netfilter policy prevents connectivity, preserve the observations and involve the operator. Do not repair shared host networking from a test or bypass it with fictitious profile values.
 
+## Run Netperf across two hosts
+
+Follow the [one-guest walkthrough](developer_walkthrough.md#run-one-qemu-guest) with the [two-VM experiment](../../configs/experiments/smoke/network_netperf_two_vm.yaml), [Netperf environment](../../configs/profiles/environment/local-qemu-netperf.yaml) and [empty software profile](../../configs/profiles/software/none.yaml). Keep `./environment.yaml` and `./software.yaml` as the private references. Use Jammy guests, `delete_on_exit: true`, the guest Python files on the coordinator and a separate empty local directory at the same `base_path` on each host.
+
+Set these fields under `provider.config`. Replace both occurrences of `login@worker` with the verified SSH target using the coordinator's login name.
+
+```yaml
+external_physical_machines: ["login@worker"]
+placement:
+  "1": local
+  "2": "login@worker"
+netperf: true
+```
+
+Use the same bridge name on both hosts. Reserve suffixes `.2` and `.3` in both the workload and base ranges. All four addresses and the gateway must be on the bridge subnet and share a `/16`. On each host use the bridge address or the gateway of its default route.
+
+Plan and launch once from the coordinator with a new private output directory. In `invocation.json` check both owners and all four addresses. In `deployment_state.json` check VM 1 on the coordinator and VM 2 on the worker. Expect round-trip time and throughput in both directions in `network_validation.json`. Check [the link policy](#verify-the-intended-link) and verify teardown on **both** hosts.
+
 ## Verify the intended link
 
 1. Read the [static profile and pair fields](configuration_reference.md#describe-vms-and-links) or [replay declarations](configuration_reference.md#br23-replay-trace-declarations). Verify the resolved VM IDs, allocation and both traffic directions. Zero delay can still require route evidence.

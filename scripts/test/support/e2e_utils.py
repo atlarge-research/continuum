@@ -474,11 +474,12 @@ def canonical_case_mapping(selection, manifest, *, historical=False, for_launch=
     entries = manifest.get('experiments', {}) if manifest else {}
     key = Path(selection).as_posix()
     entry = entries.get(key)
-    # Saved runs keep their original binding. Standalone launches need a private workspace.
+    # Public selections describe the protocol. Launch only the operator's separate copy.
+    operational = is_operational_case(selection)
     case = Path(selection).resolve() if for_launch else None
-    if case in (NETWORK_CASE, MONITORING_CASE) and (
-            entry is None or Path(entry['experiment']).resolve() == case):
-        raise ValueError('manifest requires a private experiment for '+key)
+    if for_launch and (operational or case in (NETWORK_CASE, MONITORING_CASE)):
+        if entry is None or Path(entry['experiment']).resolve() == case:
+            raise ValueError('manifest requires a private experiment for '+key)
     if entry is None:
         if entries:
             raise ValueError('manifest lacks the selected case experiment: '+key)
@@ -503,7 +504,6 @@ def canonical_case_mapping(selection, manifest, *, historical=False, for_launch=
     if (selected.run.required_prior_phase is None and not selected.run.prepare_for_resume):
         # Fresh matrix children explicitly request teardown through the existing wrapper flag.
         locators.add('delete_on_exit')
-    operational = is_operational_case(selection)
     if operational:
         from input.configuration.resolved_lock import prepare_lock
 

@@ -4,7 +4,7 @@ kind: ContinuumExperiment
 
 use:
   environment: local-qemu-netperf
-  software: operational-none
+  software: none
 
 run:
   targets: [infrastructure]

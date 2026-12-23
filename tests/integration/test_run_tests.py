@@ -827,13 +827,17 @@ class RunSingleTestTests(unittest.TestCase):
                     run_tests_module.run_tests(selections, {}, manifest={"experiments": entries})
                 popen.assert_not_called()
 
-    def test_standalone_config_requires_a_real_mapping_before_any_launch(self):
+    def test_public_runner_cases_require_a_private_mapping_before_launch(self):
         """Neither direct execution nor the CLI can fall back to a public template."""
-        for case in (run_tests_module.test_utils.NETWORK_CASE,
-                     run_tests_module.test_utils.MONITORING_CASE):
+        utils = run_tests_module.test_utils
+        root = Path(__file__).resolve().parents[2]
+        cases = [root / path for paths in utils.OPERATIONAL_CASES.values() for path in paths]
+        for case in (*cases, utils.NETWORK_CASE, utils.MONITORING_CASE):
             with self.subTest(case=case.name), mock.patch.object(subprocess, "Popen") as popen:
-                result = run_tests_module.run_single_test(str(case), {})
-                self.assertIn("private experiment", result["error"])
+                for manifest in (None, {'experiments': {str(case): {'experiment': str(case)}}}):
+                    result = run_tests_module.run_single_test(str(case), {}, manifest=manifest)
+                    self.assertFalse(result["success"])
+                    self.assertIn("private experiment", result["error"])
                 with (
                     mock.patch.object(sys, "argv", ["run_tests.py", "--config", str(case)]),
                     mock.patch.object(sys, "stderr", new_callable=io.StringIO) as error,
@@ -844,18 +848,6 @@ class RunSingleTestTests(unittest.TestCase):
                 self.assertIn("private experiment", error.getvalue())
                 self.assertNotIn("Traceback", error.getvalue())
                 popen.assert_not_called()
-
-    def test_public_operational_case_without_mapping_cannot_launch_legacy_path(self):
-        path = Path(__file__).resolve().parents[2] / 'configs/experiments/smoke/infra_one_vm.yaml'
-        with (
-            tempfile.TemporaryDirectory() as home,
-            mock.patch.object(Path, 'home', return_value=Path(home)),
-            mock.patch.object(run_tests_module.subprocess, 'Popen') as popen,
-        ):
-            result = run_tests_module.run_single_test(str(path), {})
-        self.assertFalse(result['success'])
-        self.assertIn('operational-none', result['error'])
-        popen.assert_not_called()
 
     def test_canonical_input_change_or_legacy_criteria_refuses_launch(self):
         """Disallow silent input rewriting and legacy evidence-policy substitution."""

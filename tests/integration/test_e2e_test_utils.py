@@ -151,10 +151,6 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
         self.enterContext(mock.patch('modules.pilot_execution.RegctlTransport'))
         self.enterContext(mock.patch('modules.pilot_execution._read_flannel', return_value=b'fixture'))
         self.enterContext(mock.patch.object(yaml_io.Path, 'home', return_value=fixture.root))
-        empty = fixture.root / '.continuum/configs/profiles/software/operational-none.yaml'
-        empty.parent.mkdir(parents=True)
-        empty.write_text(yaml.safe_dump({'kind': 'ContinuumSoftware', 'schema_version': 1,
-                                         'software': {'modules': []}}))
         for case in (test_utils.NETWORK_CASE, test_utils.MONITORING_CASE):
             with self.subTest(case=case.name):
                 network = case == test_utils.NETWORK_CASE
@@ -211,10 +207,6 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
         self.enterContext(mock.patch('modules.pilot_execution._read_flannel', return_value=b'fixture'))
         with tempfile.TemporaryDirectory() as temporary:
             private = Path(temporary)
-            none = private / '.continuum/configs/profiles/software/operational-none.yaml'
-            none.parent.mkdir(parents=True)
-            none.write_text(yaml.safe_dump({'kind': 'ContinuumSoftware', 'schema_version': 1,
-                                           'software': {'modules': []}}))
             cases = [*sorted((root / 'configs/experiments/smoke').glob('*.yaml')),
                      *sorted((root / 'configs/experiments/benchmark_smoke').glob('*.yaml'))]
             self.assertEqual(len(cases), 6)
@@ -229,13 +221,12 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                     environment['provider']['config']['base_path'] = str(authority.base)
                     tool_names = ('guest_python_bundle', 'guest_python_manifest')
                     software_name = document['use']['software']
-                    if software_name != 'operational-none':
+                    if software_name != 'none':
                         tool_names += ('regctl', 'flannel_manifest')
                         environment['provider']['config']['registry_port'] = 15300
                     environment['provider']['config']['tools'] = authority.tools(*tool_names)
-                    software = (yaml.safe_load(none.read_bytes()) if software_name == 'operational-none'
-                                else yaml.safe_load((root / 'configs/profiles/software' /
-                                     (software_name+'.yaml')).read_bytes()))
+                    source = root / 'configs/profiles/software' / (software_name+'.yaml')
+                    software = yaml.safe_load(source.read_bytes())
                     for module in software['software']['modules']:
                         if module['type'] == 'kubernetes':
                             module['config']['image_pins'] = pilot_pin_fixture()[0]
@@ -262,7 +253,7 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                         binding = test_utils.canonical_case_mapping(str(case), manifest)
                         self.assertEqual(binding, test_utils.canonical_case_mapping(
                             str(case), manifest, for_launch=True))
-                        if software_name == 'operational-none':
+                        if software_name == 'none':
                             environment['provider']['config']['registry_port'] = 15300
                             profile = private / f'{index}-environment.yaml'
                             profile.write_text(yaml.safe_dump(environment))
@@ -289,7 +280,7 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                             test_utils.canonical_case_mapping(str(case), manifest)
                         publisher['config_digest'] = original
                     else:
-                        if software_name != 'operational-none':
+                        if software_name != 'none':
                             software['software']['modules'][0]['config'].pop('image_pins')
                             (private / f'{index}-software.yaml').write_text(yaml.safe_dump(software))
                             with mock.patch.object(yaml_io.Path, 'home', return_value=private), \

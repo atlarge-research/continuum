@@ -96,10 +96,6 @@ class ExampleConfigTests(unittest.TestCase):
             relative = path.relative_to(CASES).as_posix()
             with self.subTest(case=relative), tempfile.TemporaryDirectory() as directory:
                 home = Path(directory)
-                if path.parent.name in ('smoke', 'network_validation'):
-                    profile = home / '.continuum/configs/profiles/software/operational-none.yaml'
-                    profile.parent.mkdir(parents=True)
-                    profile.write_bytes((PROFILES / 'software/none.yaml').read_bytes())
                 prepared = self._operator_plan(path, home)
                 experiment = prepared.experiment
                 self.assertEqual(experiment.provider.descriptor.name, 'qemu')
@@ -167,7 +163,10 @@ class ExampleConfigTests(unittest.TestCase):
         cases = {'infra_only.yaml': 'none', 'parity/qemu/01_infraonly_cloud.yaml': 'none',
                  'parity/qemu/02_infraonly_edge.yaml': 'none-edge',
                  'parity/qemu/03_infraonly_endpoint.yaml': 'none-endpoint',
-                 'parity/qemu/04_infraonly_all.yaml': 'none'}
+                 'parity/qemu/04_infraonly_all.yaml': 'none',
+                 'smoke/infra_one_vm.yaml': 'none',
+                 'smoke/network_netperf_two_vm.yaml': 'none',
+                 'network_validation/bench_net_4g.yaml': 'none'}
         for name, profile in cases.items():
             with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
                 prepared = _prepare(CASES / name, Path(directory))

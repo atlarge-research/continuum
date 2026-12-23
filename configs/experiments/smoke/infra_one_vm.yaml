@@ -5,7 +5,7 @@ kind: ContinuumExperiment
 use:
   # Operational execution uses an equivalent private experiment mapping in --manifest.
   environment: local-qemu
-  software: operational-none
+  software: none
 
 run:
   targets: [infrastructure]
