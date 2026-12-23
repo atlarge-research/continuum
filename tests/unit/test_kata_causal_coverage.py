@@ -21,6 +21,35 @@ from tests.unit import test_kata_timing_inputs as fixtures
 class KataCausalCoverageTests(unittest.TestCase):
     """Authenticate native frame pins and both finite node observers after relocation."""
 
+    def test_complete_export_uses_one_verified_run_for_all_four_csvs(self):
+        with patch.object(trace, '_R04Inputs') as load, \
+                patch.object(trace, '_r04_coverage') as replay, \
+                patch.object(trace, '_r04_deployment_bounds_csv', return_value='deployment'), \
+                patch.object(trace, '_r04_kata_operands_csv', return_value='kata'), \
+                patch.object(resource_replay, 'metrics_resource_csv', return_value='metrics'), \
+                patch.object(resource_replay, 'os_resource_csv', return_value='os') as system:
+            inputs = load.return_value
+            inputs.receipt = {'acceptance': {'passed': True},
+                              'deployment_teardown': {'status': 'succeeded'}}
+            self.assertEqual(trace.r04_csvs('run'), {
+                'deployment-bounds.csv': 'deployment', 'kata-operands.csv': 'kata',
+                'kubernetes-resource-operands.csv': 'metrics', 'os-resource-operands.csv': 'os'})
+            load.assert_called_once_with('run')
+            replay.assert_called_once_with(inputs)
+            system.assert_called_once_with(replay.return_value, inputs.artifacts)
+            system.side_effect = ValueError('missing OS observations')
+            with self.assertRaisesRegex(ValueError, 'missing OS observations'):
+                trace.r04_csvs('run')
+
+    def test_complete_export_requires_acceptance_and_actual_teardown(self):
+        for passed, status in ((False, 'succeeded'), (True, 'not_requested')):
+            with self.subTest(passed=passed, status=status), \
+                    patch.object(trace, '_R04Inputs') as load:
+                load.return_value.receipt = {'acceptance': {'passed': passed},
+                                             'deployment_teardown': {'status': status}}
+                with self.assertRaisesRegex(ValueError, 'acceptance and teardown'):
+                    trace.r04_csvs('run')
+
     def test_metrics_csv_operands_preserve_exact_units_and_encoded_end_uncertainty(self):
         text = '2026-11-26T16:58:44Z'
         stamp = analysis.timestamp(text)

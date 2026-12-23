@@ -67,6 +67,9 @@ class ExampleConfigTests(unittest.TestCase):
             if kata:
                 config = prepared.experiment.benchmark.config
                 self.assertEqual(config['applications_per_worker'], 100)
+                self.assertEqual(selected.config['resource_metrics'],
+                                 {'kubelet_insecure_tls': True})
+                self.assertNotIn('clock_witness', selected.config)
             procedure = 'empty_kata' if kata else 'empty'
         elif path in (test_ops_serverless_retained.SEED, test_ops_serverless_retained.BENCHMARK):
             yaml_io.load_yaml_source(path)

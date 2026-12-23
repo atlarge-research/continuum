@@ -2,6 +2,8 @@
 schema_version: 1
 kind: ContinuumSoftware
 
+# Copy as software/kata-r04-local.yaml and replace /INPUT with canonical private paths.
+# Use the R04 successor and stock Metrics Server. See docs/projects/kube_kata_on_continuum.md.
 software:
   modules:
     - id: kube-kata-main
@@ -15,3 +17,41 @@ software:
         runtime: kata-qemu
         runtime_filesystem: overlayfs
         cache_worker: true
+        node_artifact:
+          archive: /INPUT/node.tar.gz
+          manifest: /INPUT/expected.json
+          manifest_sha256: 3ced1e3c3b523bf227cff953c1ba58dd65b25755057c554e16c7c23bcdc618d3
+          sha256: 1a93540528d0b68c41294f997d09c75ad682d383693d0470254571de7781b2b7
+        kata_artifact:
+          archive: /INPUT/kata-static-3.1.3-x86_64.tar.xz
+          sha256: 266c906222c85b67867dea3c9bdb58c6da0b656be3a29f9e0bed227c939f3f26
+        resource_metrics:
+          kubelet_insecure_tls: true
+        image_pins:
+          coredns:
+            config_digest: sha256:ead0a4a53df89fd173874b46093b6e62d8c72967bbf606d672c9e8c9b601a4fc
+            source_ref: registry.k8s.io/coredns/coredns@sha256:be7652ce0b43b1339f3d14d9b14af9f588578011092c1f7893bd55432d83a378
+          etcd:
+            config_digest: sha256:86b6af7dd652c1b38118be1c338e9354b33469e69a218f7e290a0ca5304ad681
+            source_ref: registry.k8s.io/etcd@sha256:8ae03c7bbd43d5c301eea33a39ac5eda2964f826050cb2ccf3486f18917590c9
+          jaeger:
+            config_digest: sha256:fff73fa2c692ad543c12e1a356e6f6783d60858430e08841eb3cccb04d8bf1f6
+            source_ref: jaegertracing/all-in-one@sha256:232e9d012ed3d9cffd304b74539e4c8792cee70042283de9975d9195578541bf
+          kube-apiserver:
+            config_digest: sha256:1b76f835add4f543cd4c63564cd54ddfa266b4fc4ba25ef17a3b0c1f4895a9b6
+            source_ref: oci-archive:/INPUT/kube-apiserver/image.oci.tar@sha256:8176f53b16914867f521bef2d870f8b7006f08bf0a831a0a2d491fc5d622c654
+          kube-controller-manager:
+            config_digest: sha256:a1f77f2ff6bd007bb6f00d6b3af489ff21534dee3d98cce63e7ee6f45a639ff1
+            source_ref: oci-archive:/INPUT/kube-controller-manager/image.oci.tar@sha256:3b2564ebe54985613df8546f0186113addf6b13ce77bb86929eae40e9ed2a8ad
+          kube-proxy:
+            config_digest: sha256:6c4284a63e1d30258d62b25907fea0d63aff824a99600dd3f37765daa7ea9bc4
+            source_ref: oci-archive:/INPUT/kube-proxy/image.oci.tar@sha256:315831b27d81beb90e325f48dead5697148594855495927d100626b6d23e2ccf
+          kube-scheduler:
+            config_digest: sha256:207d19d45482bdefc3fc9522a3898f6dca05d46448ebf67ab0cff8d49b4b7b94
+            source_ref: oci-archive:/INPUT/kube-scheduler/image.oci.tar@sha256:e7c93f7c5149598031aef3269670d3d9f4c2390b8eeddb23fc0e672b7a350f85
+          metrics-server:
+            config_digest: sha256:48d9cfaaf3904a3821b1e71e50d7cbcf52fb19d5286c59e0f86b1389d189b19c
+            source_ref: registry.k8s.io/metrics-server/metrics-server@sha256:78e46b57096ec75e302fbc853e36359555df5c827bb009ecfe66f97474cc2a5a
+          pause:
+            config_digest: sha256:e6f1816883972d4be47bd48879a08919b96afcd344132622e4d444987919323c
+            source_ref: registry.k8s.io/pause@sha256:8d4106c88ec0bd28001e34c975d65175d994072d65341f62a8ab0754b0fafe10

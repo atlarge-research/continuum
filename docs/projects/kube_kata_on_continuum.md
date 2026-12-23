@@ -6,7 +6,7 @@ R04 is the independent 100-Pod startup gate. R07 is the [thesis study](#br23-the
 
 ## Canonical maintained software inputs
 
-Under [private software profiles](../guides/configuration_reference.md#file-model) assign one [`kube_kata` module](../../modules/software/kube_kata/descriptor.py) to the controller and all cloud workers. Use `kube_version: v1.27.0`, `kube_deployment: pod` and `cache_worker: true` for these cases. Supply [the correct node archive, manifest, seven Kubernetes pins and Flannel inputs](columbo_on_continuum.md#provenance-and-retrieval). Verify installed binaries and actual component identities. Source and timing differ from the historical shared archive.
+Assign one [`kube_kata` module](../../modules/software/kube_kata/descriptor.py) to the controller and all cloud workers. The [R04 software template](../../configs/profiles/software/kube-kata.yaml) selects the Kubernetes 1.27.0 [R04 successor](columbo_on_continuum.md#provenance-and-retrieval), `pod` deployment, `cache_worker: true`, Kata-QEMU/overlayfs, Jaeger and stock Metrics Server. R03 uses different component binaries.
 
 | `runtime` | `runtime_filesystem` | Additional requirements and current scope |
 | --- | --- | --- |
@@ -16,103 +16,72 @@ Under [private software profiles](../guides/configuration_reference.md#file-mode
 
 R07 [startup pilots](../rework_kickoff.md#r07-startup-pilots) passed on one, two and four workers for runc, QEMU/overlayfs and Firecracker. These three arms also passed [CPU](../rework_kickoff.md#r07-cpu-pilots) and [100-Pod memory](../rework_kickoff.md#r07-memory-pilots) pilots. Memory used one worker. QEMU/devmapper adds two separate startup controls at 100 Pods on one and two workers.
 
-Use the [Kata 3.1.3 x86_64 archive](https://github.com/kata-containers/kata-containers/releases/download/3.1.3/kata-static-3.1.3-x86_64.tar.xz) from the tag resolving to `ee57732fe08504773b1b5474f2248834ae1fbd66`. Verify 149,377,196 bytes and the computed acquisition hash. The upstream release provided no publisher checksum. [SCOPE](../development/rework_release_handoff.md) `kata-3.1.3-jaeger1.47-inputs-20261117/` retains the metadata, archive and Jaeger 1.47 Linux/AMD64 evidence. Merge this fragment into the module’s `config` and keep one complete `image_pins` mapping.
-
-```yaml
-runtime: kata-qemu
-runtime_filesystem: overlayfs
-kata_artifact:
-  archive: /absolute/operator/path/kata-static-3.1.3-x86_64.tar.xz
-  sha256: 266c906222c85b67867dea3c9bdb58c6da0b656be3a29f9e0bed227c939f3f26
-image_pins:
-  # Include all seven Kubernetes image roles alongside this additional worker input.
-  jaeger:
-    source_ref: jaegertracing/all-in-one@sha256:232e9d012ed3d9cffd304b74539e4c8792cee70042283de9975d9195578541bf
-    config_digest: sha256:fff73fa2c692ad543c12e1a356e6f6783d60858430e08841eb3cccb04d8bf1f6
-```
-
-Verify the guest copy before extraction. Preserve registry and pause settings. Require nested KVM and guest `/dev/kvm` for Kata, Ready nodes and Flannel, matching containerd configuration, selected RuntimeClass, executable identity and worker Jaeger queries. Check bounded retries and exact trace identity. The old parser assumed two StartVM spans and could accept incomplete control-plane data. A Running count alone cannot establish trace coverage.
+Use the [Kata 3.1.3 x86_64 archive](https://github.com/kata-containers/kata-containers/releases/download/3.1.3/kata-static-3.1.3-x86_64.tar.xz) from the tag resolving to `ee57732fe08504773b1b5474f2248834ae1fbd66`. Verify 149,377,196 bytes and the computed acquisition hash. The upstream release provided no publisher checksum. [SCOPE](../development/rework_release_handoff.md) `kata-3.1.3-jaeger1.47-inputs-20261117/` retains the metadata, archive and Jaeger 1.47 Linux/AMD64 evidence. The [template](../../configs/profiles/software/kube-kata.yaml) includes the archive digest and Jaeger image pins. The installer checks the guest copy before extraction. Kata requires nested KVM and guest `/dev/kvm`.
 
 <a id="optional-resource-metrics-for-r04"></a>
 
 ### Resource metrics for R04
 
-For the [four R04 CSVs](#r04-csv-qualification) enable the stock [Metrics Server option](../../modules/software/kube_kata/metrics.py) and include its image pin alongside the existing pins. All four runtime and filesystem combinations support it. R12 and stress also require metrics. Private diagnostics are optional.
+Use the [stock Metrics Server](../../modules/software/kube_kata/metrics.py) and the [vendored v0.7.2 manifest](../../modules/software/kube_kata/metrics-server-v0.7.2.yaml) for the four CSVs. The template includes the public pin. The manifest uses 15-second resolution. The software phase checks rollout, the Metrics API and data for the Nodes and control plane before proceeding.
 
-```yaml
-resource_metrics:
-  kubelet_insecure_tls: true
-image_pins:
-  # Keep the complete existing Kubernetes/Jaeger roles for the selected arm.
-  metrics-server:
-    source_ref: registry.k8s.io/metrics-server/metrics-server@sha256:78e46b57096ec75e302fbc853e36359555df5c827bb009ecfe66f97474cc2a5a
-    config_digest: sha256:48d9cfaaf3904a3821b1e71e50d7cbcf52fb19d5286c59e0f86b1389d189b19c
-```
-
-Check the vendored [4,307-byte manifest](../../modules/software/kube_kata/metrics-server-v0.7.2.yaml), SHA-256 `f103539a54ed72efe66616afc74a8bfaed651703cb3918797599046af5617441` and [Apache-2.0 license](../../modules/software/kube_kata/metrics-server-v0.7.2.LICENSE) against [v0.7.2](https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.7.2/components.yaml), source `096960107da4a1b2e2ec83b2ac3424248cfc0ad5`. The renderer binds the verified loopback image and explicit TLS choice, adding capture variables only for private images. Preserve 100m/200Mi requests, probes, RBAC, security, ports and 15-second resolution.
-
-`kubelet_insecure_tls: true` reproduces the test cohort. Use false with an already trusted kubelet certificate chain. The supplied APIService’s `insecureSkipTLSVerify: true` concerns aggregation-server TLS separately. Within the 600-second readiness budget verify rollout, current Deployment/Pod/CRI/image, available `v1beta1.metrics.k8s.io`, assigned Node and control-plane component metrics and both `kubectl top nodes` and `kubectl top pods -n kube-system`.
-
-**Optional R04 producer diagnostics.** The private capture path requires fresh 100-Pod Kata-QEMU/overlayfs with `resource_metrics.r04_selection_capture: true`, one controller and one worker. Replace the stock metrics pin with the exact admitted local OCI archive and matching dual-node or transport config. Bind node names in controller/worker order and preserve `/tmp/continuum-r04-selection.jsonl` from the mounted volume.
-
-**Private shim clock.** For `clock_witness` supply `path` and `sha256` for the [exact 51,253,928-byte shim](../../modules/software/kube_kata/artifact.py). Require all phases on one local owner with Kata-QEMU/overlayfs. A singleton uses absent metrics or only `kubelet_insecure_tls: true` with stock metrics. For 100 Pods require **all** of the following.
-
-- [R04 successor](columbo.md#r04-correlated-successor) node archive and manifest matching [the two exact pins](columbo_on_continuum.md#provenance-and-retrieval).
-- `resource_metrics: {kubelet_insecure_tls: true, r04_selection_capture: true}`.
-- Private transport archive with `R04_TRANSPORT_LEAF` and `R04_TRANSPORT_CONFIG` from [metrics.py](../../modules/software/kube_kata/metrics.py). Neither the public image nor the earlier private dual-node image satisfies this route.
-
-Find the private shim under SCOPE `r04-kata-witness-nov30.g9WRuwMI/kata-shim-clock-witness` and the transport image under `r04-metrics-transport-build-20261127.Je8FYpKg/r04-private-dual-transport-observer.oci.tar`. Recheck hashes in the [`8373ad2` archive](../development/rework_release_handoff.md) at lines 469 and 712.
+`kubelet_insecure_tls: true` skips kubelet certificate verification in the isolated test cluster. Use `false` with a trusted kubelet certificate chain. The supplied APIService’s `insecureSkipTLSVerify: true` concerns aggregation-server TLS separately. The standard [R07](kata-isolation.md) and [R12](wasm-memory.md) metrics routes also use stock inputs.
 
 ## R04 startup procedure
 
-After [normal-user host admission](../guides/smoke_runner_isolation.md) supply `kata-r04-local.yaml` under both `~/.continuum/configs/profiles/environment/` and `~/.continuum/configs/profiles/software/`. Avoid a same-named file beside the experiment that shadows both profiles. Set `cpu_pin: true`, `delete_on_exit: true`, `guest_release: "22.04"`, `netperf: false` and private workspace, addresses and tools. The [case](../../configs/experiments/parity/qemu_kube_kata_empty_startup/01_kube_kata_empty_pod.yaml) uses two full-quota 8-vCPU/64-GiB guests without emulation. Verify allocatable physical cores, available RAM and nested KVM on each assigned host. Match the benchmark and software assignments. Use the successor to capture all thirteen markers. Select measurement inputs before launch.
+1. Follow [host admission](../guides/smoke_runner_isolation.md). The [case](../../configs/experiments/parity/qemu_kube_kata_empty_startup/01_kube_kata_empty_pod.yaml) uses two full-quota cloud guests, each with eight pinned vCPUs and 64 GiB. Allow room for the base and host. Check nested KVM, Pod slots, IPv4 capacity, runtime overhead and worker resources. The 100 application requests alone total 5 CPUs and 50,000 MiB.
+2. In `~/.continuum/configs/profiles/` copy [local QEMU](../../configs/profiles/environment/local-qemu-cpupin-delete-on-exit.yaml) to `environment/kata-r04-local.yaml`. Set `guest_release: "22.04"`, an exclusive QEMU workspace, bridge, placement, addresses, registry port and [tool paths](../guides/configuration_reference.md) under `provider.config.tools` for `guest_python_bundle`, `guest_python_manifest`, `regctl` and `flannel_manifest`. Keep CPU pinning and teardown enabled and Netperf and emulation disabled.
+3. Copy the [template](../../configs/profiles/software/kube-kata.yaml) to `software/kata-r04-local.yaml`. Replace the seven paths under `/INPUT` with actual absolute paths to the node archive, manifest, four component OCI archives and Kata archive. Preserve the digests. Keep the two [profiles](../guides/configuration_reference.md#file-model) in their separate directories. A same-named file beside the experiment would shadow both.
+4. Run all three phases from the checkout root with a separate owner-only results directory.
 
 ```sh
 python3 continuum.py configs/experiments/parity/qemu_kube_kata_empty_startup/01_kube_kata_empty_pod.yaml --output-dir /absolute/private/fresh-results
 ```
 
-1. Check worker Pod slots, IPv4 PodCIDR after gateway and allocations, CPU and memory requests after existing demand and current available memory. Reserve 5 CPUs and 50,000 MiB for 100 × 50m/500Mi. Account for runtime overhead separately. Verify the pinned `ansk/empty` image and independent warmup (one Pod, four CPUs requested, 500 MiB, ten-second sleep) and its cleanup.
-2. The [collector](../../modules/benchmarks/empty_kata/runtime.py) atomically creates the measured Job with parallelism and explicit completions 100, `backoffLimit: 0`, 180-second sleep and 2,400-second deadline. The archived workqueue omitted completions. Preserve this change in comparisons. A zero Job retry limit still allows the kubelet to retry sandbox creation for the same Pod. Check the original journal for earlier syncs even with CRI attempt zero.
-3. For each initial Running Pod bind UID, attempt-zero container and sandbox IDs (CID/SID), exact VMM and shim processes and executable hashes. The 100-Pod route checks matching VMM PID from container and Ready sandbox. The singleton also checks the task list. Require matching native CRI and API Start and End messages, successful exits, trace anchors and guarded Job, Pod, sandbox and process cleanup. Verify deployment teardown separately. Record peak sampled Running independently of 100 completions.
-4. Preserve `worker-capacity.json`, `measured.snapshots.json`, `measured.completed.json`, `measured.cleanup.json`, `runtime-proof.json`, `trace-proof.json`, `timing-inputs.json` and raw commands. Keep functional, trace, resource and clock outcomes separate. Replacement, missing live identity or uncertain cleanup holds the affected proof.
+The [collector](../../modules/benchmarks/empty_kata/runtime.py) runs and cleans up one warmup Pod. It submits the measured `ansk/empty` Job with parallelism 100, a 180-second sleep, `backoffLimit: 0` and a 2,400-second deadline. It specifies 100 completions explicitly. The archived workqueue omitted that field. Even with zero Job retries the kubelet can retry sandbox creation for the same Pod.
 
-### Clock and resource collection
-
-The [timing collector](../../modules/benchmarks/empty_kata/timing_inputs.py) retains `causal-inputs.json`, two guest clocks, controller brackets and authenticated attempt-zero Starts. Each observer requests 3 ms spacing during the first ten owner-monotonic seconds from its first valid sample, then 15 ms. R03 uses 1 ms. Check actual spacing and submission stagger.
-
-- Start separate resource observers after warmup cleanup. Each observer waits 20 ms between clock requests for its first 90 seconds and then 100 ms, plus request time. This samples the baseline more closely before the causal observers join. Report actual spacing in both periods and account for the extra early SSH and CPU load when comparing older captures. Allow a 45-second settle after both are ready. Capture baseline before timing preflight. Use at least 45 seconds between ordinary acquisition starts. After success allow at most one right-edge sample at the cutoff after rechecking the Job UID and 100 completions. Respect the 900-second resource clock deadline, shutdown reserve within the 960-second observer limit, 32-sample cap, five-second sample and three-second command limits, 256 KiB response and 4 MiB read budgets.
-- `resource-inputs.json` V2 binds eight commands per complete sample. Check Node UIDs and boots on both guests, API server, controller manager, scheduler and etcd Pod UIDs and containers before and after each read. Retain Metrics API quantities, timestamps and CPU windows, `/proc/stat`, `/proc/meminfo` and `free --bytes`. Use boot-bound owner `CLOCK_MONOTONIC_RAW` and guest raw/realtime brackets. Earlier seven-command V1 receipts lack worker OS observations. Never combine unverified clock domains.
-- Require at least two advancing scrapes per source. A changed creation timestamp alone leaves the same stale observation. Expose conflicting duplicates, regressions, missing sources and gaps. After a successful baseline at most two proved transport timeouts may resume at later boundaries with partial receipts kept and coverage held. A third timeout, failed baseline, invalid identity or failed owner clock read stops acquisition. If the optional resource clock observers fail to start, preserve the error and raw readings. The collector clears the clock deadline and still attempts acquisition after ten seconds. Hold clock qualification.
-- Only for existing private diagnostics bind both producer prefixes to the current Deployment, ReplicaSet, Pod, CRI image, process and live writer. Read after warmup cleanup before the resource window and again after closure before guarded Job deletion. Check prefix growth and preserve failed attempts and command references in `resource-metrics-producer.json`.
-
-### Replay private shim clocks offline
-
-The following diagnostics apply to private captures. Use the canonical directory containing `result.json` and `experiment_lock.json` in the intact portable bundle. Run from the repository root. All APIs here are under [`modules.benchmarks.empty_kata`](../../modules/benchmarks/empty_kata/).
-
-```sh
-python3 -c 'import json, sys; from modules.benchmarks.empty_kata.clock_replay import replay; print(json.dumps(replay(sys.argv[1])))' /absolute/path/to/invocation
-```
-
-- Start with `trace.r04_coverage(directory)`. Check the current 100-Pod union, unresolved codes, `causal`, `phase_export` and `resource_replay` where present. Authenticate ≤4,096 artifacts, 320 MiB aggregate and 32 MiB per file. Identity and CLOUD have a 64 MiB selected-read cap, with another 32 MiB for uncached KATA inputs. A failed projection can preserve earlier verified coverage.
-- Check `clock_replay.replay(directory)` status and holds. `enclosed` binds actual worker boot, CID/SID, VMM and shim generation and the five tagged Jaeger operands. Verify `owner_bounds_ns` from both observers on the same owner boot. Separate actual realtime reads from SDK-synthesized ends. In `worker_monotonic_raw_edges` a positive lower bound establishes strict local order. Check `ordered_edges` independently. This gives no global calibration.
-- `resource_producer_replay.replay(directory)` checks capture and phase bracketing separately, including V3 cutoff evidence and the measured Job deletion precondition. `resource_producer_values.replay(directory)` matches quantities to storage selections and decoder inputs. With `refine_clocks=True` check `clock_refinement.status` for `paired` and then each row. Require matching Nodes, boots and owner. Intersect resource and causal intervals where both cover an endpoint. Else retain the required resource interval. Disjoint intervals hold timing. A reproduced quantity can still have uncertain order.
+Check `result.json` for procedure `empty_kata`, 100 original completions, 100 bound sandboxes and 100 current trace anchors. Check workload cleanup and deployment teardown. The peak sampled Running count is a separate observation. Preserve the invocation including `experiment_lock.json`, the trace, runtime and timing inputs and all resource samples, including partial results on failure.
 
 ### R04 CSV qualification
 
-The [trace readers](../../modules/benchmarks/empty_kata/trace.py) export the four required CSV families. Verify the 100-Pod run, current trace identities, measured intervals, resource samples and cleanup. Report missing values and uncertain order where relevant. Optional producer and shim diagnostics do not gate these exports. See the [earlier results and limits](../development/rework_release_handoff.md#columbo-and-kata).
+Run this from the checkout root. Supply the canonical absolute directory containing `result.json` and a new private sibling directory. The [reader](../../modules/benchmarks/empty_kata/trace.py) checks one accepted run with successful teardown and prepares all four tables before writing. If a family is unavailable, inspect `trace.r04_coverage(directory)` and the individual readers below. A successful Job can still have incomplete timing or resource data.
 
-| Call with the invocation directory | Required evidence and historical comparison |
+```sh
+python3 - /absolute/private/invocation /absolute/private/r04-tables <<'PY'
+import sys
+from pathlib import Path
+from modules.benchmarks.empty_kata.trace import r04_csvs
+
+tables = r04_csvs(Path(sys.argv[1]))
+output = Path(sys.argv[2])
+output.mkdir(mode=0o700)
+for name, data in tables.items():
+    (output / name).write_text(data, encoding="utf-8")
+    print(name, len(data.splitlines()) - 1, "rows")
+PY
+```
+
+| Individual reader in `modules.benchmarks.empty_kata.trace` | Interpretation |
 | --- | --- |
-| `trace.r04_deployment_bounds_csv(directory)` | Require ordered boundaries for all 100 Pods. Emit fourteen elapsed bounds per Pod relative to the same `0400` origin, each with its source. The slots comprise thirteen markers plus application Start. |
-| `trace.r04_kata_operands_csv(directory)` | Four deployment slots and four Kata slots per Pod. Join exact UID, CID/SID and trace ID. Authenticate the loopback command, request and body. Verify `?raw=true` on all 100 exact-ID queries to avoid [Jaeger adjustment](https://github.com/jaegertracing/jaeger/blob/ee6cc41ef62ba8f04de8a16431b43b620bdf571c/cmd/query/app/http_handler.go#L423-L459). The old rank join mispaired eleven positions on `009e45c4`. |
-| `trace.r04_metrics_resource_csv(directory)` | Two Nodes and four control-plane sources. Keep producer windows, full timestamp precision, references, original quantities and gaps. Convert binary units explicitly and state rounding. The archive used 1,000 for Gi to Mi. The [decoder](https://github.com/kubernetes-sigs/metrics-server/blob/096960107da4a1b2e2ec83b2ac3424248cfc0ad5/pkg/scraper/client/resource/decode.go) may substitute request time. Producer identity and individual request attribution require separate checks. |
-| `trace.r04_os_resource_csv(directory)` | Per guest, preserve `free` used/total and adjacent [CPU counters](https://docs.kernel.org/filesystems/proc.html). Sum first eight aggregate deltas and subtract idle for non-idle ticks. Account for iowait and avoid counting guest time twice. Check boot, tick rate, nondecreasing counters, gaps and ordered brackets. The archive used `100 − top idle`. |
+| `r04_deployment_bounds_csv(directory)` | Fourteen boundaries per Pod including thirteen markers and application Start. Keep elapsed bounds relative to the same `0400` create origin. |
+| `r04_kata_operands_csv(directory)` | Four deployment and four Kata entries per Pod. The join uses Pod, container, sandbox and trace identities. The [raw Jaeger queries](https://github.com/jaegertracing/jaeger/blob/ee6cc41ef62ba8f04de8a16431b43b620bdf571c/cmd/query/app/http_handler.go#L423-L459) avoid clock adjustment. The old rank join mispaired eleven positions on `009e45c4`. |
+| `r04_metrics_resource_csv(directory)` | Two Nodes and four control-plane sources. Preserve quantities, timestamps, CPU windows and gaps. Convert binary units explicitly. The archive used 1,000 for Gi to Mi. The [decoder](https://github.com/kubernetes-sigs/metrics-server/blob/096960107da4a1b2e2ec83b2ac3424248cfc0ad5/pkg/scraper/client/resource/decode.go) may substitute request time. |
+| `r04_os_resource_csv(directory)` | Per guest, `free` used/total and adjacent [CPU counters](https://docs.kernel.org/filesystems/proc.html). Sum the first eight aggregate deltas and subtract idle for non-idle ticks, including iowait and avoiding double counting guest time. The archive used `100 − top idle`. |
 
 For the thirteen adjacent intervals per Pod inspect `trace.r04_coverage(directory)['causal']['stages']` and the verified CLOUD rows. Keep same-clock raw ns and cross-clock signed bounds `[after.lower − before.upper, after.upper − before.lower]`. Separate overlap, reversal and missing enclosure. Never clip elapsed values.
 
 Kata follows `2e1d6ed`. T0 is the unique earliest unreferenced rootSpan, T1/T2 first chronological StartVM start/end, T3 sole connect end, T4 second chronological ttrpc.StartContainer end. Preserve T1–T4 timestamps in microseconds, signed successive deltas from T0, spans and hashes. Keep these differences separate from worker-clock measurements.
 
-The [archived resource filters](https://github.com/atlarge-research/continuum/blob/2e1d6ed1022b660beb5b859fb8d21e327d8e97c7/resource_manager/kubernetes/kubernetes.py) used a controller `date` before apply. Declare the successor’s native `0400` create origin and verify its enclosure across all 100 traces. For both resource projections use the open interval from one second before origin to 200 seconds after the first poll reporting the target number Running or Succeeded. Check V3 population, cutoff and clock fences, including the earliest CPU window and last complete interval. Measurements inside a window leave continuous coverage unproved.
+The [archived resource filters](https://github.com/atlarge-research/continuum/blob/2e1d6ed1022b660beb5b859fb8d21e327d8e97c7/resource_manager/kubernetes/kubernetes.py) used a controller `date` before apply. The successor uses `0400`. Keep complete resource acquisitions inside the open interval from one second before this origin to 200 seconds after the first poll reporting the target number Running or Succeeded. Discrete samples leave activity between reads unknown.
+
+### Development example and limits
+
+On node2 (Xeon Silver 4210R), the stock Metrics Server pilot at `2dc6be15` used the R04 successor with `cache_worker: false`. It completed 100 applications and recorded 100 trace anchors. Reprocessing gave 1,400 deployment, 800 Kata, 30 Kubernetes and 18 OS rows. Resource row counts depend on the sampled window. The template enables worker caching, so keep its results separate.
+
+The later cached pilot at `30568d70` used a private shim and a modified Metrics Server. It produced all four tables. An uncached pilot on that revision left one of 100 deployment chains unordered and lacked a worker resource observation. See the [development evidence](../development/rework_release_handoff.md#columbo-and-kata). Neither private diagnostic is needed for the standard procedure.
+
+### Replay private shim clocks offline
+
+For an existing private capture, [`clock_replay.replay(directory)`](../../modules/benchmarks/empty_kata/clock_replay.py) checks worker-local clock bounds. [`resource_producer_replay.replay(directory)`](../../modules/benchmarks/empty_kata/resource_producer_replay.py) and [`resource_producer_values.replay(directory)`](../../modules/benchmarks/empty_kata/resource_producer_values.py) check sample selection and values. A reproduced quantity can still have uncertain order. Interpret clock domains separately.
 
 ## BR23 thesis reproduction
 

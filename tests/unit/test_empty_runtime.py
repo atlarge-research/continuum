@@ -92,17 +92,6 @@ def operator_profiles(root, *, kata=False):
         profiles/'environment/local-qemu-cpupin-delete-on-exit.yaml')
     environment['provider']['config'].update(base_path=str(root/'runtime'), guest_release='22.04')
     software, _ = yaml_io.load_yaml_source(profiles/f'software/{template}.yaml')
-    if kata:
-        options = control_options()
-        options['kata_artifact'] = {
-            'archive': '/operator/kata.tar.xz',
-            'sha256': '266c906222c85b67867dea3c9bdb58c6da0b656be3a29f9e0bed227c939f3f26'}
-        options['image_pins']['jaeger'] = {
-            'source_ref': 'jaegertracing/all-in-one@sha256:'
-                '232e9d012ed3d9cffd304b74539e4c8792cee70042283de9975d9195578541bf',
-            'config_digest': 'sha256:'
-                'fff73fa2c692ad543c12e1a356e6f6783d60858430e08841eb3cccb04d8bf1f6'}
-        software['software']['modules'][0]['config'].update(options)
     home, paths = root/'operator-home', {}
     for kind, document in (('environment', environment), ('software', software)):
         path = home/'.continuum/configs/profiles'/kind/f'{name}.yaml'

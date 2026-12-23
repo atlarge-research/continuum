@@ -1008,6 +1008,25 @@ def _r04_coverage(inputs):
         'scope': 'Offline native identity/coverage only; no new acceptance or calibrated timings'}
 
 
+def r04_csvs(directory):
+    """Export all four tables from a single verified run after teardown."""
+    # pylint: disable-next=import-outside-toplevel
+    from modules.benchmarks.empty_kata import resource_replay
+    inputs = _R04Inputs(directory)
+    receipt = inputs.receipt
+    require(receipt['acceptance']['passed']
+            and receipt['deployment_teardown']['status'] == 'succeeded',
+            'R04 complete export requires acceptance and teardown')
+    coverage = _r04_coverage(inputs)
+    return {
+        'deployment-bounds.csv': _r04_deployment_bounds_csv(coverage),
+        'kata-operands.csv': _r04_kata_operands_csv(coverage),
+        'kubernetes-resource-operands.csv': resource_replay.metrics_resource_csv(
+            coverage, inputs.artifacts),
+        'os-resource-operands.csv': resource_replay.os_resource_csv(coverage, inputs.artifacts),
+    }
+
+
 def r04_deployment_bounds_csv(directory):
     """Serialize successor deployment bounds from an authenticated portable result."""
     return _r04_deployment_bounds_csv(r04_coverage(directory))
