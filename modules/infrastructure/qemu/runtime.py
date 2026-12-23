@@ -669,12 +669,13 @@ def inspect(launch, *, bridge, gateway, reserved_ips, libvirt_uid, all_addresses
     return qemu.inspect_fresh_start(launch.config, launch.owner, required_vcpus=required_vcpus)
 
 
-def _verify_guest_ssh(launch, *, timeout_seconds=600):
+def _verify_guest_ssh(launch, *, timeout_seconds=600, wait_for_boot=False):
     """Verify each workload guest with its preseeded host key."""
     deadline = time.monotonic() + timeout_seconds
     for guest in launch.guests:
         qemu.verify_pinned_guest(
             launch.config, launch.owner, guest.name, guest.ip, deadline=deadline,
+            wait_for_boot=wait_for_boot,
         )
 
 
@@ -929,7 +930,7 @@ def deploy(launch, *, bridge, gateway, reserved_ips, libvirt_uid, base_installer
                 raise RuntimeError("QEMU domain verification failed: " + "; ".join(problems))
             deployment = _deployment(launch, bound)
             cpu_affinity.observe(launch, bound)
-            _verify_guest_ssh(launch)
+            _verify_guest_ssh(launch, wait_for_boot=True)
             observed, problems = _bind_owners(launch, baselines)
             if problems or set(observed) != set(bound):
                 raise RuntimeError("QEMU domain bindings changed during pinned SSH verification")

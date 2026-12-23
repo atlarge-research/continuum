@@ -88,11 +88,13 @@
       when: qemu_base_image_created.changed
 
     - name: Create cloud-init disk for base image
-      ansible.builtin.command: >
-        cloud-localds
-        {{ base_path }}/.continuum/images/user_data_{{ image_name }}.img
-        {{ base_path }}/.continuum/user_data_{{ image_name }}.yml
-      args:
+      ansible.builtin.command:
+        argv:
+          - cloud-localds
+          - --network-config
+          - "{{ base_path }}/.continuum/network_config_{{ image_name }}.yml"
+          - "{{ base_path }}/.continuum/images/user_data_{{ image_name }}.img"
+          - "{{ base_path }}/.continuum/user_data_{{ image_name }}.yml"
         creates: "{{ base_path }}/.continuum/images/user_data_{{ image_name }}.img"
       register: qemu_base_cloud_init_created
 

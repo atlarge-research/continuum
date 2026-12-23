@@ -92,22 +92,21 @@ class QemuGeneratorTests(unittest.TestCase):
         key = generate.HostKey("synthetic private key\n", "ssh-ed25519 TEST")
         self.assertNotIn("synthetic private key", repr(key))
         data = yaml.safe_load(generate._render_user_data(
-            "cloudoperator", "cloud_operator", "ssh-rsa authorized", "192.0.2.2",
-            "192.0.2.1", host_key=key,
+            "cloudoperator", "cloud_operator", "ssh-rsa authorized", host_key=key,
         ))
         self.assertEqual(data["ssh_keys"]["ed25519_private"], "synthetic private key\n")
         self.assertEqual(data["ssh_keys"]["ed25519_public"], "ssh-ed25519 TEST")
         self.assertTrue(data["ssh_deletekeys"])
-        self.assertEqual(data["ssh_genkeytypes"], [])
+        self.assertEqual(set(data["ssh_keys"]), {"ed25519_private", "ed25519_public"})
+        self.assertNotIn("ssh_genkeytypes", data)
+        self.assertEqual(data["users"][0]["ssh_authorized_keys"], ["ssh-rsa authorized"])
+        self.assertEqual(data["users"][0]["homedir"], "/home/cloud_operator")
         self.assertTrue(data["users"][0]["lock_passwd"])
         self.assertFalse(data["ssh_pwauth"])
         self.assertTrue(data["disable_root"])
         self.assertNotIn("chpasswd", data)
-        files = {row["path"]: row["content"] for row in data["write_files"]}
-        self.assertIn("192.0.2.2/16", files["/etc/netplan/new-config.yaml"])
-        self.assertIn("config: disabled", files["/etc/cloud/cloud.cfg.d/99-custom-networking.cfg"])
-        self.assertIn("rm -f -- /etc/netplan/50-cloud-init.yaml", data["runcmd"])
-        self.assertIn("netplan apply", data["runcmd"])
+        self.assertNotIn("write_files", data)
+        self.assertNotIn("runcmd", data)
 
     def test_placement_preflight_rejects_unrenderable_limits_and_pins(self):
         """Invalid canonical settings fail with the affected VM and limit."""
@@ -201,7 +200,19 @@ class QemuGeneratorTests(unittest.TestCase):
             self.assertEqual(base.findtext("memory"), "1048576")
             seed = root / "user_data_cloud_controller_operator.yml"
             seed_contents = seed.read_text(encoding="utf-8")
-            self.assertIn("192.168.1.8/16", seed_contents)
+            self.assertNotIn("192.168.1.8/16", seed_contents)
+            for name, ip in zip((*guest_names, "base0_operator"),
+                                ("192.168.1.8", "192.168.1.9", "192.168.90.2")):
+                path = root / f"network_config_{name}.yml"
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                network = yaml.safe_load(path.read_text())
+                self.assertEqual(set(network), {"version", "ethernets"})
+                self.assertEqual(network["version"], 2)
+                self.assertEqual(network["ethernets"], {"primary": {
+                    "match": {"name": "e*"}, "dhcp4": False, "addresses": [ip + "/16"],
+                    "routes": [{"to": "0.0.0.0/0", "via": "192.168.1.1"}],
+                    "nameservers": {"addresses": ["1.1.1.1", "8.8.8.8"], "search": []},
+                }})
             self.assertIn("private-cloud_controller_operator", seed_contents)
             self.assertNotIn("private-cloud9_operator", seed_contents)
             self.assertEqual(seed.stat().st_mode & 0o777, 0o600)
@@ -370,8 +381,8 @@ class QemuGatewayRenderingTests(unittest.TestCase):
             with self.subTest(bridge=bridge), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 self.render(root, bridge, [[([route], [])]])
-                data = (root / "user_data_cloud1_test.yml").read_text(encoding="utf-8")
-                self.assertIn("gateway4: 192.0.2.1\n", data)
+                data = (root / "network_config_cloud1_test.yml").read_text(encoding="utf-8")
+                self.assertIn("via: 192.0.2.1\n", data)
 
     def test_missing_gateway_stops_before_rendering_any_guest_files(self):
         """A usable bridge alone cannot justify writing domain or cloud-init files."""
@@ -383,20 +394,22 @@ class QemuGatewayRenderingTests(unittest.TestCase):
             self.assertIn("Could not find gateway address", "\n".join(logs.output))
             self.assertEqual(list(root.iterdir()), [root / "id.pub"])
 
-
-class QemuUserDataTests(unittest.TestCase):
-    def test_render_user_data_matches_primary_ethernet_by_pattern(self):
-        rendered = qemu.generate._render_user_data(
-            "base0continuum-smoke",
-            "base0_continuum-smoke",
-            "ssh-rsa TESTKEY continuum-smoke@test",
-            "192.168.90.2",
-            "192.168.1.99",
-        )
-
-        self.assertIn('name: "e*"', rendered)
-        self.assertIn("primary:", rendered)
-        self.assertNotIn("ens2:", rendered)
+    def test_legacy_user_data_leaves_networking_to_nocloud(self):
+        """Unpinned guests get the login key with no fixed password or late Netplan edits."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.render(root, "br0", [[(["default via 192.0.2.1 dev br0"], [])]])
+            rendered = yaml.safe_load((root / "user_data_cloud1_test.yml").read_bytes())
+        self.assertNotIn("runcmd", rendered)
+        self.assertNotIn("write_files", rendered)
+        user, = rendered["users"]
+        self.assertEqual(user["name"], "cloud1_test")
+        self.assertTrue(user["lock_passwd"])
+        self.assertFalse(rendered["ssh_pwauth"])
+        self.assertTrue(rendered["disable_root"])
+        self.assertEqual(user["ssh_authorized_keys"], ["ssh-rsa test-key"])
+        self.assertNotIn("ssh_keys", rendered)
+        self.assertNotIn("chpasswd", rendered)
 
 
 if __name__ == "__main__":

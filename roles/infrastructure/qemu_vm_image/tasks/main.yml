@@ -54,11 +54,13 @@
     label: "{{ item }}"
 
 - name: Create cloud-init disks for VM nodes
-  ansible.builtin.command: >
-    cloud-localds
-    {{ base_path }}/.continuum/images/user_data_{{ item }}.img
-    {{ base_path }}/.continuum/user_data_{{ item }}.yml
-  args:
+  ansible.builtin.command:
+    argv:
+      - cloud-localds
+      - --network-config
+      - "{{ base_path }}/.continuum/network_config_{{ item }}.yml"
+      - "{{ base_path }}/.continuum/images/user_data_{{ item }}.img"
+      - "{{ base_path }}/.continuum/user_data_{{ item }}.yml"
     creates: "{{ base_path }}/.continuum/images/user_data_{{ item }}.img"
   loop: "{{ vm_nodes }}"
   loop_control:

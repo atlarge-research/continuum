@@ -304,6 +304,7 @@ class QemuRuntimeTests(unittest.TestCase):
         )
         self.assertIn(_COMMON, {x['path'] for x in metadata['base_install_fingerprints']})
         self.assertNotIn("pinned_guest_seed_policy", metadata["base_recipe_inputs"])
+        self.assertEqual(metadata["base_recipe_inputs"]["legacy_guest_seed_policy"], 3)
 
     def test_core_default_sources_reject_before_host_admission(self):
         with _installed_base_fixture() as (root, _experiment_value, _prepared, _recipes):
@@ -920,7 +921,7 @@ class QemuRuntimeTests(unittest.TestCase):
                             execute()
                     else:
                         execute()
-                    verify.assert_called_once_with(launch)
+                    verify.assert_called_once_with(launch, wait_for_boot=True)
                     self.assertEqual(apply.call_args.args[1].bindings[0].uuid, domains[0].uuid)
                     destroy.assert_called_once_with(launch.config, launch.owner, domains)
 
@@ -1018,7 +1019,8 @@ class QemuRuntimeTests(unittest.TestCase):
                     else:
                         destroy.assert_not_called()
                         scrub.assert_not_called()
-                    self.assertEqual(ssh.call_count, 1 if delete else 2)
+                    self.assertEqual(ssh.call_args_list, [call(launch, wait_for_boot=True)]
+                                     + ([] if delete else [call(launch)]))
 
     def test_retained_producer_rechecks_exact_domains_after_publication(self):
         for drift in ("disappeared", "swapped"):
@@ -1081,6 +1083,81 @@ class QemuRuntimeTests(unittest.TestCase):
                     self.fail("incomplete recipe admitted")
         inspect.assert_not_called()
 
+    def test_seed_transfer_and_retirement_follow_each_owner(self):
+        """Both seed inputs must follow their owner through staging and cleanup."""
+        config = {"tmp_dir": "/run/inputs", "infrastructure": {"base_path": "/run/vms"}}
+        hosts = [runtime.Machine("operator@" + host, False) for host in ("one", "two")]
+        for owner, name in zip(hosts, ("base1", "base2")):
+            owner.base_names.append(name)
+            owner.copy_to_worker = Mock(return_value=([], []))
+            owner.process_on_owner = Mock(return_value=[([], [])])
+        runtime.qemu.copy(config, hosts)
+        for owner, name in zip(hosts, ("base1", "base2")):
+            names = [f"user_data_{name}.yml", f"network_config_{name}.yml"]
+            inputs = ["/run/inputs/" + leaf for leaf in [f"domain_{name}.xml", *names]]
+            owner.copy_to_worker.assert_called_once_with(config, inputs, "/run/vms/.continuum/")
+            with patch.object(runtime.qemu, "_unlink_seed"):
+                # Check remote deletion independently of live domain discovery.
+                # pylint: disable-next=protected-access
+                runtime.qemu._remove_seed_yaml(config, [name], owner)
+            self.assertEqual(owner.process_on_owner.call_args_list, [
+                call(config, ["rm", "-f", "--", "/run/vms/.continuum/" + leaf],
+                     timeout_seconds=30) for leaf in names
+            ])
+
+    def test_wrong_hostname_stops_before_boot_wait(self):
+        """Never continue with setup on a different guest."""
+        owner = Mock()
+        owner.process.return_value = [(["unexpected"], [])]
+        with self.assertRaisesRegex(RuntimeError, "guest identity"):
+            runtime.qemu.verify_pinned_guest(
+                {"ssh_pinned_host_keys": True}, owner, "cloud1_usr", "192.0.2.2",
+                deadline=runtime.time.monotonic() + 5, wait_for_boot=True,
+            )
+        owner.process.assert_called_once()
+
+    def test_initial_boot_wait_shares_pinned_hostname_deadline(self):
+        """An early SSH response does not imply a finished cloud-init run."""
+        owner = Mock()
+        config = {"ssh_pinned_host_keys": True}
+        status = json.dumps({"status": "done", "extended_status": "done"})
+        owner.process.side_effect = [
+            [([], ["Connection refused"])], [(["cloud1usr"], [])], [([status], [])],
+        ]
+        with patch.object(runtime.qemu.time, "monotonic", side_effect=[2, 3, 5, 6]), \
+                patch.object(runtime.qemu.time, "sleep"):
+            runtime.qemu.verify_pinned_guest(
+                config, owner, "cloud1_usr", "192.0.2.2", deadline=12, wait_for_boot=True,
+            )
+        ssh = "cloud1_usr@192.0.2.2"
+        self.assertEqual(owner.process.call_args_list, [
+            call(config, ["hostname"], ssh=ssh, timeout_seconds=10),
+            call(config, ["hostname"], ssh=ssh, timeout_seconds=7),
+            call(config, ["cloud-init", "status", "--wait", "--format", "json"],
+                 ssh=ssh, timeout_seconds=6),
+        ])
+
+    def test_boot_wait_rejects_bad_status_and_stops_at_deadline(self):
+        """Reject failed, missing and degraded status without extending the boot timeout."""
+        done = json.dumps({"status": "done", "extended_status": "done"})
+        for value, errors, expired in (
+            (done, ["Command timed out"], False), ("", [], False), ("invalid", [], False),
+            ("[]", [], False), ('{"status":"done"}', [], False),
+            ('{"status":"done","extended_status":"degraded done"}', [], False),
+            ('{"status":"disabled","extended_status":"disabled"}', [], False),
+            (done, [], True),
+        ):
+            with self.subTest(value=value, expired=expired):
+                owner = Mock()
+                owner.process.side_effect = [[(["cloud1usr"], [])], [([value], errors)]]
+                with patch.object(runtime.qemu.time, "monotonic", side_effect=[0, 5]), \
+                        self.assertRaisesRegex(RuntimeError, "cloud-init completion"):
+                    runtime.qemu.verify_pinned_guest(
+                        {"ssh_pinned_host_keys": True}, owner, "cloud1_usr", "192.0.2.2",
+                        deadline=5 if expired else 10, wait_for_boot=True,
+                    )
+                self.assertEqual(owner.process.call_count, 1 if expired else 2)
+
     def test_guest_host_key_mismatch_fails_without_retry_or_secret_output(self):
         """A different host key cannot be learned during guest verification."""
         launch = runtime.plan(
@@ -1098,7 +1175,7 @@ class QemuRuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Cannot verify pinned QEMU guest identity"):
                 runtime.qemu.verify_pinned_guest(
                     launch.config, launch.owner, guest.name, guest.ip,
-                    deadline=runtime.time.monotonic() + 5,
+                    deadline=runtime.time.monotonic() + 5, wait_for_boot=True,
                 )
         process.assert_called_once()
         sleep.assert_not_called()
@@ -1236,6 +1313,7 @@ class QemuRuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "base domain bindings changed"):
                 qemu.base_image(config, (owner,), runner=Mock(), base_installer=installer)
         verify.assert_called_once()
+        self.assertTrue(verify.call_args.kwargs['wait_for_boot'])
         installer.assert_not_called()
 
     def test_base_playbook_cannot_inherit_permissive_ansible_ssh_policy(self):
@@ -1475,13 +1553,13 @@ class QemuRuntimeTests(unittest.TestCase):
                         return qemu._base_image_cache_invalid_reason(
                             current, (owner,), name, owner, expected=expected)
 
-                self.assertEqual(inputs['pinned_guest_seed_policy'], 2)
+                self.assertEqual(inputs['pinned_guest_seed_policy'], 3)
                 self.assertEqual(reason(relocated, old, equivalent),
                                  'metadata base_recipe_inputs mismatch')
                 for marker in (old, ready):
                     self.assertIsNone(reason(original, marker, ready))
                     stale = {**marker, 'base_recipe_inputs': dict(marker['base_recipe_inputs'])}
-                    stale['base_recipe_inputs']['pinned_guest_seed_policy'] = 1
+                    stale['base_recipe_inputs']['pinned_guest_seed_policy'] = 2
                     self.assertEqual(reason(original, stale, ready),
                                      'metadata base_recipe_inputs mismatch')
                     del stale['base_recipe_inputs']['pinned_guest_seed_policy']
@@ -1564,7 +1642,7 @@ class QemuRuntimeTests(unittest.TestCase):
             name = owner.base_names[0]
             binding = qemu.BoundDomain("local", "base-uuid", name, ("disk", "seed"))
             slot = qemu.orchestration_schema.normalized_base_name(name)
-            errors = ["rm: cannot remove /etc/netplan/new-config.yaml: Permission denied"]
+            errors = ["rm: cannot remove /etc/netplan/50-cloud-init.yaml: Permission denied"]
             with (
                 patch.object(qemu, "_select_base_image_rebuilds",
                              return_value=([slot], [(owner, name, slot, "missing")])),
@@ -1584,7 +1662,7 @@ class QemuRuntimeTests(unittest.TestCase):
             self.assertEqual(command[:4], ["sudo", "-n", "sh", "-c"])
             seal, = shlex.split(command[4])
             netplan = [shlex.split(line) for line in seal.splitlines() if "netplan" in line]
-            self.assertEqual(netplan, [["rm", "-f", "--", "/etc/netplan/new-config.yaml"]])
+            self.assertEqual(netplan, [["rm", "-f", "--", "/etc/netplan/50-cloud-init.yaml"]])
             self.assertNotIn("/etc/cloud/cloud.cfg.d", seal)
 
     def test_changed_installer_inputs_prevent_canonical_ready_publication(self):
@@ -1613,6 +1691,7 @@ class QemuRuntimeTests(unittest.TestCase):
                          side_effect=[[(["Domain base created from /domain.xml"], [])],
                                       [([], [])]]),
             patch.object(qemu.infrastructure, "add_ssh"),
+            patch.object(qemu, "_wait_for_cloud_init"),
             patch.object(owner, "process", return_value=[([], [])]),
             patch.object(qemu, "_confirm_base_vms_stopped"),
             patch.object(qemu, "_write_base_image_metadata") as write,
@@ -1937,7 +2016,8 @@ def _fixture_seed_files(launch, names):
     temporary.mkdir()
     files = {}
     for name in names:
-        copies = tuple(path / f"user_data_{name}.yml" for path in (temporary, temporary.parent))
+        copies = tuple(path / f"{kind}_{name}.yml" for path in (temporary, temporary.parent)
+                       for kind in ("user_data", "network_config"))
         for path in copies:
             path.touch()
         files[name] = copies

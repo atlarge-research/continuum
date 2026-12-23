@@ -99,52 +99,20 @@ DOMAIN = """\
 </domain>
 """
 
-USER_DATA = """\
-#cloud-config
-hostname: %s
-fqdn: %s
-manage_etc_hosts: true
-users:
-  - name: %s
-    sudo: ALL=(ALL) NOPASSWD:ALL
-    groups: users, admin
-    home: /home/%s
-    shell: /bin/bash
-    lock_passwd: false
-    ssh-authorized-keys:
-      - %s
-ssh_pwauth: false
-disable_root: false
-chpasswd:
-  list: |
-     %s:password
-  expire: False
-write_files:
-- path: /etc/cloud/cloud.cfg.d/99-custom-networking.cfg
-  permissions: '0644'
-  content: |
-    network: {config: disabled}
-- path: /etc/netplan/new-config.yaml
-  permissions: '0644'
-  content: |
-    network:
-      version: 2
-      ethernets:
-        primary:
-          match:
-            name: "e*"
-          dhcp4: false
-          addresses: [%s/16]
-          gateway4: %s
-          nameservers:
-            addresses: [1.1.1.1, 8.8.8.8]
-            search: []
-runcmd:
- - rm -f -- /etc/netplan/50-cloud-init.yaml
- - netplan generate
- - netplan apply
-# written to /var/log/cloud-init-output.log
-final_message: "The system is finally up, after $UPTIME seconds"
+NETWORK_CONFIG = """\
+version: 2
+ethernets:
+  primary:
+    match:
+      name: "e*"
+    dhcp4: false
+    addresses: [%s/16]
+    routes:
+      - to: 0.0.0.0/0
+        via: %s
+    nameservers:
+      addresses: [1.1.1.1, 8.8.8.8]
+      search: []
 """
 
 
@@ -156,30 +124,31 @@ class HostKey:
     public: str
 
 
-def _render_user_data(hostname, guest_user, ssh_key, ip, gateway, *, host_key=None):
+def _render_user_data(hostname, guest_user, ssh_key, *, host_key=None):
     """Render cloud-init user-data for one generated QEMU guest."""
-    rendered = USER_DATA % (
-        hostname,
-        hostname,
-        guest_user,
-        guest_user,
-        ssh_key,
-        guest_user,
-        ip,
-        gateway,
-    )
-    if host_key is None:
-        return rendered
-    data = yaml.safe_load(rendered)
-    data["users"][0]["lock_passwd"] = True
-    data.pop("chpasswd")
-    data.update({
+    data = {
+        "hostname": hostname,
+        "fqdn": hostname,
+        "manage_etc_hosts": True,
+        "users": [{
+            "name": guest_user,
+            "sudo": "ALL=(ALL) NOPASSWD:ALL",
+            "groups": "users, admin",
+            "homedir": f"/home/{guest_user}",
+            "shell": "/bin/bash",
+            "lock_passwd": True,
+            "ssh_authorized_keys": [ssh_key],
+        }],
+        "ssh_pwauth": False,
         "disable_root": True,
-        "ssh_deletekeys": True,
-        "ssh_genkeytypes": [],
-        "ssh_quiet_keygen": True,
-        "ssh_keys": {"ed25519_private": host_key.private, "ed25519_public": host_key.public},
-    })
+        "final_message": "The system is finally up, after $UPTIME seconds",
+    }
+    if host_key is not None:
+        data.update({
+            "ssh_deletekeys": True,
+            "ssh_quiet_keygen": True,
+            "ssh_keys": {"ed25519_private": host_key.private, "ed25519_public": host_key.public},
+        })
     return "#cloud-config\n" + yaml.safe_dump(data, sort_keys=False)
 
 
@@ -447,18 +416,20 @@ def _write_guest(config, name, ip, limits, bridge, gateway, ssh_key, using_kata,
             limits.cores, limits.period, limits.quota, pins, escape(bridge, entities),
             base_path, xml_name, read, write, read, write, base_path, xml_name,
         ))
-    path = _tmp_path(config, f"user_data_{name}.yml")
-    rendered = _render_user_data(
+    user_data = _render_user_data(
         name.replace("_", ""), orchestration_schema.guest_login_name(name),
-        ssh_key, ip, gateway, host_key=host_key,
+        ssh_key, host_key=host_key,
     )
-    if host_key is None:
-        with open(path, "w", encoding="utf-8") as stream:
-            stream.write(rendered)
-    else:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(rendered)
+    network_config = NETWORK_CONFIG % (ip, gateway)
+    for kind, content in (("user_data", user_data), ("network_config", network_config)):
+        path = _tmp_path(config, f"{kind}_{name}.yml")
+        if host_key is None:
+            with open(path, "w", encoding="utf-8") as stream:
+                stream.write(content)
+        else:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(content)
 
 
 def start(config, machines, *, guests=None, bridge_gateway=None, host_keys=None):

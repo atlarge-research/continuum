@@ -1096,8 +1096,9 @@ def _expected_base_image_metadata(config, machines, raw_base_name, timezone=None
     image = guest_image(config["infrastructure"].get("guest_release", "20.04"))
     if image.release != "20.04":
         recipe_inputs["guest_image"] = image.identity()
-    if config.get("ssh_pinned_host_keys"):
-        recipe_inputs["pinned_guest_seed_policy"] = 2
+    seed_policy = ("pinned_guest_seed_policy" if config.get("ssh_pinned_host_keys")
+                   else "legacy_guest_seed_policy")
+    recipe_inputs[seed_policy] = 3
     source_files = []
     if recipe_inputs["mahimahi_enabled"]:
         source = os.path.join(
@@ -1898,7 +1899,9 @@ def copy(config, machines):
         sources = [
             os.path.join(tmp_dir, filename)
             for name in names
-            for filename in (f"domain_{name}.xml", f"user_data_{name}.yml")
+            for filename in (
+                f"domain_{name}.xml", f"user_data_{name}.yml", f"network_config_{name}.yml",
+            )
         ]
         if machine.is_local:
             results = machine.process(config, [["cp", "--", source, destination]
@@ -2062,7 +2065,27 @@ def _verify_canonical_base_snapshot(config, machines, entries, timezone, expecte
             raise RuntimeError(f"QEMU base recipe changed during preparation of {name}")
 
 
-def verify_pinned_guest(config, owner, name, ip, *, deadline):
+def _wait_for_cloud_init(config, owner, name, ip, deadline):
+    """Early networking can make SSH available before the guest finishes configuration."""
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        login = orchestration_schema.guest_login_name(name)
+        [(output, errors)] = owner.process(
+            config, ["cloud-init", "status", "--wait", "--format", "json"],
+            ssh=f"{login}@{ip}", timeout_seconds=remaining,
+        )
+        if not errors:
+            try:
+                status = json.loads("\n".join(output))
+            except json.JSONDecodeError:
+                status = None
+            if (isinstance(status, dict) and status.get("status") == "done"
+                    and status.get("extended_status") == "done"):
+                return
+    raise RuntimeError(f"Cannot confirm cloud-init completion for {name} at {ip}")
+
+
+def verify_pinned_guest(config, owner, name, ip, *, deadline, wait_for_boot=False):
     """Require the pinned host identity and expected hostname, without repair."""
     if not config.get("ssh_pinned_host_keys"):
         raise ValueError("Guest identity verification requires pinned SSH trust")
@@ -2071,7 +2094,11 @@ def verify_pinned_guest(config, owner, name, ip, *, deadline):
         [(output, errors)] = owner.process(
             config, ["hostname"], ssh=f"{login}@{ip}", timeout_seconds=min(10, remaining),
         )
-        if not errors and output == [name.replace("_", "")]:
+        if not errors:
+            if output != [name.replace("_", "")]:
+                break
+            if wait_for_boot:
+                _wait_for_cloud_init(config, owner, name, ip, deadline)
             return
         error_type = m._classify_ssh_error(errors, output)
         retryable = error_type in ("transient", "auth") or (
@@ -2094,7 +2121,7 @@ rm -f -- /root/.ssh/authorized_keys /root/.ssh/authorized_keys2
 rm -f -- /etc/sudoers.d/90-cloud-init-users /etc/ssh/ssh_host_*
 cloud-init clean --logs
 # Drop the base address for next boot without changing the active SSH connection.
-rm -f -- /etc/netplan/new-config.yaml
+rm -f -- /etc/netplan/50-cloud-init.yaml
 rm -rf -- /var/lib/cloud/seed /var/lib/cloud/instances /var/lib/cloud/instance /run/cloud-init
 printf 'uninitialized\n' > /etc/machine-id
 if [ ! -L /var/lib/dbus/machine-id ]; then rm -f -- /var/lib/dbus/machine-id; fi
@@ -2125,11 +2152,11 @@ def _unlink_seed(path):
 def _remove_seed_yaml(config, names, owner=None):
     workspace = os.path.join(config["infrastructure"]["base_path"], ".continuum")
     for name in names:
-        filename = f"user_data_{name}.yml"
-        for directory in (workspace, config["tmp_dir"]):
-            _unlink_seed(os.path.join(directory, filename))
-        if owner is not None and not owner.is_local:
-            _unlink_owner_seed(config, owner, os.path.join(workspace, filename))
+        for filename in (f"user_data_{name}.yml", f"network_config_{name}.yml"):
+            for directory in (workspace, config["tmp_dir"]):
+                _unlink_seed(os.path.join(directory, filename))
+            if owner is not None and not owner.is_local:
+                _unlink_owner_seed(config, owner, os.path.join(workspace, filename))
 
 
 def _retire_seed_trust(config, retired):
@@ -2325,10 +2352,13 @@ def _prepare_base_images(config, machines, runner, *, base_installer):
         for owner, name, _, _ in selected_entries:
             verify_pinned_guest(
                 config, owner, name, owner.base_ips[owner.base_names.index(name)],
-                deadline=deadline,
+                deadline=deadline, wait_for_boot=True,
             )
     else:
         infrastructure.add_ssh(config, machines, base=base_ips)
+        deadline = time.monotonic() + 600
+        for (_, name, _, _), ip in zip(selected_entries, base_ips):
+            _wait_for_cloud_init(config, machines[0], name, ip, deadline)
 
     # Install software concurrently (infra_only won't get anything installed)
     if expected_by_slot is not None:
@@ -2393,14 +2423,6 @@ def _prepare_base_images(config, machines, runner, *, base_installer):
             sys.exit(1)
 
     # Clean the VM
-    command = ["sudo", "cloud-init", "clean"]
-    sshs = []
-    for machine in machines:
-        for base_name, ip in zip(machine.base_names, machine.base_ips):
-            base_name_r = orchestration_schema.normalized_base_name(base_name)
-            if base_name_r in rebuild_names:
-                sshs.append("%s@%s" % (orchestration_schema.guest_login_name(base_name), ip))
-
     if pinned:
         transient = set(_domain_uuids(config, machines[0], "--transient"))
         for owner, name, _, _ in selected_entries:
@@ -2409,11 +2431,12 @@ def _prepare_base_images(config, machines, runner, *, base_installer):
                 raise RuntimeError(f"QEMU base identity changed before sealing {name}")
             _seal_pinned_base(config, owner, name, owner.base_ips[owner.base_names.index(name)])
     else:
-        results = machines[0].process(config, command, ssh=sshs)
-        results = _validated_process_results(results, len(sshs), "base VM cloud-init cleanup")
-        for ssh, (output, error) in zip(sshs, results):
-            logging.info("Check output for command [sudo cloud-init clean] on [%s]", ssh)
-            ansible.check_output((output, error))
+        for command in (["sudo", "cloud-init", "clean"],
+                        ["sudo", "rm", "-f", "--", "/etc/netplan/50-cloud-init.yaml"]):
+            results = machines[0].process(config, command, ssh=sshs)
+            results = _validated_process_results(results, len(sshs), "base VM cloud-init cleanup")
+            for output, error in results:
+                ansible.check_output((output, error))
 
     for machine, raw_base_name, _normalized_name, _invalid_reason in selected_entries:
         target = base_bindings[raw_base_name].uuid if pinned else raw_base_name
@@ -2628,3 +2651,7 @@ def start(
     start_vms(config, machines, runner=runner, **inventory_options)
     if guests is None:
         infrastructure.add_ssh(config, machines)
+        deadline = time.monotonic() + 600
+        for target in config["cloud_ssh"] + config["edge_ssh"] + config["endpoint_ssh"]:
+            name, ip = target.split("@")
+            _wait_for_cloud_init(config, machines[0], name, ip, deadline)

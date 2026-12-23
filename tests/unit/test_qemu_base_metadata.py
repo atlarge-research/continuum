@@ -575,6 +575,14 @@ class QemuBaseImageMetadataTests(unittest.TestCase):
                 if fail_operation == "timezone":
                     return [([], [synthetic])]
                 return [([], []) for _ in kwargs.get("ssh", [])]
+            if decoded_command == ["cloud-init", "status", "--wait", "--format", "json"]:
+                if fail_operation == "boot":
+                    return [([], [synthetic])]
+                return [(['{"status":"done","extended_status":"done"}'], [])]
+            if decoded_command == ["sudo", "rm", "-f", "--", "/etc/netplan/50-cloud-init.yaml"]:
+                if fail_operation == "netplan":
+                    return [([], [synthetic])]
+                return [([], []) for _ in kwargs["ssh"]]
             if decoded_command[:2] == ["sudo", "cloud-init"]:
                 if fail_operation == "cloud-init":
                     return [([], [synthetic])]
@@ -826,8 +834,10 @@ class QemuBaseImageMetadataTests(unittest.TestCase):
     def test_failed_machine_process_stages_prevent_publication(self):
         stages = (
             "create",
+            "boot",
             "timezone",
             "cloud-init",
+            "netplan",
             "shutdown",
             "list",
         )

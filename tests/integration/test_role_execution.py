@@ -23,7 +23,9 @@ class QemuBaseImageExecutionTests(unittest.TestCase):
         images.mkdir(parents=True)
         backing = source or "ubuntu2004.qcow2"
         (images / backing).write_bytes(b"backing")
-        (slot / ".continuum/user_data_base.yml").write_bytes(b"user-data")
+        for name in ("base", "first", "second"):
+            (slot / f".continuum/user_data_{name}.yml").write_bytes(b"user-data")
+            (slot / f".continuum/network_config_{name}.yml").write_bytes(b"network")
         binaries = root / "bin"
         binaries.mkdir()
         log = root / "calls.jsonl"
@@ -37,14 +39,19 @@ tool = Path(sys.argv[0]).name
 args = sys.argv[1:]
 images = Path(os.environ["TEST_SLOT"]) / ".continuum/images"
 if tool == "qemu-img":
-    assert args == ["create", "-f", "qcow2", "-F", "qcow2", "-b",
-                    os.environ["TEST_SOURCE"], str(images / "base.qcow2")], args
+    disk = Path(args[-1])
+    backing = os.environ["TEST_SOURCE"] if disk.stem == "base" else str(images / "base.qcow2")
+    assert args == ["create", "-f", "qcow2", "-F", "qcow2", "-b", backing,
+                    str(images / (disk.stem + ".qcow2"))], args
 elif tool == "cloud-localds":
-    assert args == [str(images / "user_data_base.img"),
-                    str(images.parent / "user_data_base.yml")], args
+    name = Path(args[2]).stem.removeprefix("user_data_")
+    assert args == ["--network-config", str(images.parent / f"network_config_{name}.yml"),
+                    str(images / f"user_data_{name}.img"),
+                    str(images.parent / f"user_data_{name}.yml")], args
+    assert Path(args[1]).is_file() and Path(args[3]).is_file()
 elif tool == "setfacl":
     assert args[:2] == ["-m", "g:kvm:rw"] and len(args) == 3, args
-    assert args[2] in [str(images / "base.qcow2"), str(images / "user_data_base.img")], args
+    assert Path(args[2]).parent == images and Path(args[2]).is_file(), args
 else:
     raise AssertionError(tool)
 with open(os.environ["TEST_CALLS"], "a") as filep:
@@ -53,7 +60,7 @@ if tool == os.environ.get("TEST_FAILURE"):
     print("simulated " + tool + " failure", file=sys.stderr)
     sys.exit(7)
 if tool != "setfacl":
-    target = Path(args[-1] if tool == "qemu-img" else args[0])
+    target = Path(args[-1] if tool == "qemu-img" else args[2])
     target.write_bytes(tool.encode())
     target.chmod(0o600)
 """ % sys.executable
@@ -105,6 +112,7 @@ if tool != "setfacl":
             calls = [json.loads(line) for line in log.read_text().splitlines()]
             self.assertEqual([call[0] for call in calls],
                              ["qemu-img", "setfacl", "cloud-localds", "setfacl"])
+            self.assertEqual([Path(calls[i][1][-1]) for i in (1, 3)], disks)
             for disk, mode in zip(disks, (0o640, 0o600)):
                 disk.chmod(mode)
             before = [(disk.read_bytes(), disk.stat()) for disk in disks]
@@ -117,6 +125,21 @@ if tool != "setfacl":
                 after = disk.stat()
                 self.assertEqual((after.st_uid, after.st_gid, after.st_mode),
                                  (metadata.st_uid, metadata.st_gid, metadata.st_mode))
+
+    def test_each_workload_gets_its_own_network_and_user_data(self):
+        """The fixture pairs each overlay with its own address and guest credentials."""
+        with tempfile.TemporaryDirectory() as tempdir:
+            images, log, play, env = self._fixture(Path(tempdir))
+            (images / "base.qcow2").write_bytes(b"base")
+            data = yaml.safe_load(play.read_text())
+            data[0]["roles"] = ["qemu_vm_image"]
+            data[0]["vars"].update(base_image_name="base", vm_nodes=["first", "second"])
+            play.write_text(yaml.safe_dump(data))
+            result = self._run(play, env)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual([args[2] for tool, args in calls if tool == "cloud-localds"],
+                             [str(images / f"user_data_{n}.img") for n in ("first", "second")])
 
     def test_jammy_base_names_its_same_directory_source(self):
         """The tool fixture checks the dated OS basename against its exact argv."""

@@ -12,7 +12,7 @@ For a valid peer preserve QCOW2 and cloud-init identity, owner, group, mode and 
 
 ## Baked inputs
 
-Pinned QEMU bases use seed policy 2. Before shutdown, the guest removes the generated `/etc/netplan/new-config.yaml` while keeping automatic cloud-init networking disabled. Each clone applies its own static configuration. A missing or older seed policy requires a rebuild because the base may still contain its address. Never change a marker to claim this work.
+QEMU seed policy 3 supplies each guest’s static address through [NoCloud network configuration](https://docs.cloud-init.io/en/latest/reference/datasources/nocloud.html#network-config) at boot. New guests use SSH keys with password login and root access over SSH disabled. The initial SSH check waits for cloud-init to finish before setup. Before shutdown a base removes `/etc/netplan/50-cloud-init.yaml` so clones start without the base address. Rebuild bases with an old or missing policy, including legacy bases. Never edit a marker to claim this work.
 
 The marker compares the RM execution playbooks and sorted content hashes for:
 
@@ -30,7 +30,7 @@ For the reviewed common-only, stock Kubernetes 1.27 and stock Kubernetes 1.35 so
 
 ## Prepared classroom seed
 
-**Import on hold.** The pinned Focal donor uses policy 1 and fails the destination recipe check. Rebuild and verify a donor under policy 2 and review its new pins before using this procedure.
+**Import on hold.** The pinned Focal donor uses policy 1 and fails the destination recipe check. Rebuild and verify a donor under policy 3 and review its new pins before using this procedure.
 
 Use the [course import command](../../projects/course/prepare_seed.py) with the ordinary composed two-cloud, stock Kubernetes 1.27 Focal course configuration, an empty owner-local workspace and separate private output. Supply the verified donor receipt and exact file paths. The selected seed comes from the sealed stock base. The importer verifies the portable backing relationship and disk contents and compares the destination’s effective recipe before writing its ready marker. The normal CLI subsequently creates the workload overlays and keys. Keep the import result, student login and Kubernetes readiness as separate observations. [Selected source evidence](../development/rework_release_handoff.md#classroom-and-monitoring)
 
