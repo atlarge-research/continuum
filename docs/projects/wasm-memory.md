@@ -42,17 +42,46 @@ Before dense runs check capacity after system workloads, Flannel addresses in th
 
 ### Rebuild embedded crun
 
-Collect the 20 regular files in [inputs.json](../../projects/wasm-memory/crun/inputs.json) under `$inputs` using the listed names and sources or an approved archive. Use the full engine libraries from those releases and private `libyajl.so.2` from the listed amd64 `libyajl2` package. The [builder](../../projects/wasm-memory/crun/build.py) checks local inputs, applies the pinned patches and writes all four executables only if they match the guest hashes. Supply the libraries separately.
-
-Use a separate Linux amd64 build environment with the Python requirements above. The verified build used Ubuntu 20.04, GCC `9.4.0-1ubuntu1~20.04.2`, binutils `2.34-6ubuntu1.11`, libc6-dev `2.31-0ubuntu9.18`, linux-libc-dev `5.4.0-216.236`, libseccomp-dev `2.5.1-1ubuntu1~20.04.2`, Autoconf 2.69, Automake 1.16.1, Libtool 2.4.6, GNU Make 4.2.1, pkg-config 0.29.1, Git, GNU patch, dpkg-deb and system Python 3.8.10.
+Set `inputs` to a private directory containing the 20 regular files named in [inputs.json](../../projects/wasm-memory/crun/inputs.json). Use an approved archive or download the files by their manifest names from the repository root.
 
 ```sh
 umask 077
-private=$(mktemp -d)
-PYTHONPATH=. python3 projects/wasm-memory/crun/build.py --inputs "$inputs" --output "$private/bin"
+inputs=$(mktemp -d) && python3 - "$inputs" <<'PY'
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+pins = json.loads(Path("projects/wasm-memory/crun/inputs.json").read_bytes())
+for name, item in pins.items():
+    with (Path(sys.argv[1])/name).open("xb") as target:
+        subprocess.run(["curl", "-q", "-fsSL", "--proto", "=https", item["url"]],
+                       stdout=target, check=True)
+PY
 ```
 
-Transfer the verified `$private/bin/crun-<engine>` files to `$runtime_files` on the CLI host. Start with clean guests. The [installer](../../modules/software/wasm_runtime/check_runtime.py) checks trusted paths and prevents competing handlers. The current executables look under the guest installation prefix for extra handlers. Earlier builds searched temporary build paths. WAMR runs on a joined thread whose stack can affect memory use. Preserve upstream notices including [libcrun’s LGPL 2.1 or later](../../projects/wasm-memory/crun/COPYING.libcrun) and YAJL’s ISC attribution. Original build contexts and redistribution rights remain unresolved.
+Use a separate Linux amd64 build environment with the Python requirements above. The verified build used Ubuntu 20.04, GCC `9.4.0-1ubuntu1~20.04.2`, binutils `2.34-6ubuntu1.11`, libc6-dev `2.31-0ubuntu9.18`, linux-libc-dev `5.4.0-216.236`, libseccomp-dev `2.5.1-1ubuntu1~20.04.2`, Autoconf 2.69, Automake 1.16.1, Libtool 2.4.6, GNU Make 4.2.1, pkg-config 0.29.1, Git, GNU patch, dpkg-deb and system Python 3.8.10.
+
+Run this block in Bash. The [builder](../../projects/wasm-memory/crun/build.py) verifies the inputs and patches and writes all four executables only if they match the guest hashes. Extract the full Wasmtime library and the regular files behind the WasmEdge and YAJL links.
+
+```bash
+private=$(mktemp -d) && (
+    set -eCu -o pipefail
+    umask 077
+    PYTHONPATH=. python3 projects/wasm-memory/crun/build.py --inputs "${inputs:?Set the input directory}" --output "$private/bin"
+    tar -xOf "$inputs/wasmtime-v23.0.1-x86_64-linux-c-api.tar.xz" \
+        wasmtime-v23.0.1-x86_64-linux-c-api/lib/libwasmtime.so > "$private/bin/libwasmtime.so"
+    tar -xOf "$inputs/wasmer-4.3.5-linux-amd64.tar.gz" lib/libwasmer.so > "$private/bin/libwasmer.so"
+    tar -xOf "$inputs/WasmEdge-0.14.0-ubuntu20.04_x86_64.tar.gz" \
+        WasmEdge-0.14.0-Linux/lib/libwasmedge.so.0.1.0 > "$private/bin/libwasmedge.so.0"
+    dpkg-deb --fsys-tarfile "$inputs/libyajl2_2.1.0-3ubuntu0.20.04.1_amd64.deb" |
+        tar -xOf - ./usr/lib/x86_64-linux-gnu/libyajl.so.2.1.0 > "$private/bin/libyajl.so.2"
+)
+```
+
+Only after the block succeeds, transfer the required executables and libraries from `$private/bin` to `$runtime_files` on the CLI host. Compare sizes and SHA-256 hashes with the [runtime pins](../../modules/software/wasm_runtime/descriptor.py). Obtain `libiwasm.so` for WAMR and `crun_exec` for Python [separately](#profiles-and-capacity).
+
+Start with clean guests. The [installer](../../modules/software/wasm_runtime/check_runtime.py) checks trusted paths and prevents competing handlers. The current executables look under the guest installation prefix for extra handlers. Earlier builds searched temporary build paths. WAMR runs on a joined thread whose stack can affect memory use. Preserve upstream notices including [libcrun’s LGPL 2.1 or later](../../projects/wasm-memory/crun/COPYING.libcrun) and YAJL’s ISC attribution. Original build contexts and redistribution rights remain unresolved.
 
 ### Create the software profiles
 
