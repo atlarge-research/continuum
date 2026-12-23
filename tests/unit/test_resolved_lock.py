@@ -27,7 +27,9 @@ ROOT = Path(__file__).resolve().parents[2]
 CASE = ROOT / "configs/experiments/parity/qemu_k8s_image/05_kubernetes_image_classification.yaml"
 
 
-class ResolvedLockTests(unittest.TestCase):
+class LockSourceCase(unittest.TestCase):
+    """Provide fresh experiment, environment and software inputs to lock readers."""
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -56,6 +58,10 @@ class ResolvedLockTests(unittest.TestCase):
         ):
             path.write_text(yaml.safe_dump(source), encoding="utf-8")
         return resolve_experiment(self.path)
+
+
+class ResolvedLockTests(LockSourceCase):
+    """Exercise lock publication, replay and integrity checks."""
 
     def rewrite_with_checksum(self, document):
         payload = document["payload"]

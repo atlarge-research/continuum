@@ -8,7 +8,6 @@ from dataclasses import FrozenInstanceError, asdict
 import hashlib
 import json
 from pathlib import Path
-import unittest
 
 from input.configuration.infrastructure_schema_validation import validate_network
 from input.configuration.resolved_lock import load_lock, prepare_lock, write_lock
@@ -37,14 +36,12 @@ BUILTINS = {
 }
 
 
-class ReplayConfigurationTests(unittest.TestCase):
+class ReplayConfigurationTests(lock_fixture.LockSourceCase):
     """Trace selection cannot disappear, change direction or depend on live input files."""
 
     def setUp(self):
-        self.fixture = lock_fixture.ResolvedLockTests()
-        self.fixture.setUp()
-        self.addCleanup(self.fixture.doCleanups)
-        self.network = self.fixture.source['infrastructure']['network']
+        super().setUp()
+        self.network = self.source['infrastructure']['network']
         self.network.update(emulation=True, overrides={})
 
     @staticmethod
@@ -58,7 +55,7 @@ class ReplayConfigurationTests(unittest.TestCase):
         for preset, (stem, up, down) in BUILTINS.items():
             with self.subTest(preset=preset):
                 self.network['wireless_preset'] = preset
-                original = self.fixture.resolve()
+                original = self.resolve()
                 pair = getattr(original.infrastructure.network, 'trace_pair', None)
                 self.assertIsNotNone(pair)
                 self.assertEqual(asdict(pair), {
@@ -66,7 +63,7 @@ class ReplayConfigurationTests(unittest.TestCase):
                     'downlink': {'path': f'/home/mahimahi/traces/{stem}.down',
                                  'sha256': 'sha256:'+down},
                 })
-                target = self.fixture.root/(preset+'.lock.json')
+                target = self.root/(preset+'.lock.json')
                 prepared = write_lock(target, original)
                 settings = json.loads(prepared.serialized)['payload']['settings']
                 self.assertEqual(settings['infrastructure']['network']['trace_pair'], asdict(pair))
@@ -79,16 +76,16 @@ class ReplayConfigurationTests(unittest.TestCase):
     def test_custom_paths_are_coordinator_relative_and_lock_replay_needs_no_trace_files(self):
         """Planning remains offline while later runtime staging must verify actual bytes."""
         self.network.update(wireless_preset='custom_mahimahi', trace_pair=self.custom_pair())
-        original = self.fixture.resolve()
+        original = self.resolve()
         pair = original.infrastructure.network.trace_pair
-        self.assertEqual(pair.uplink.path, str(self.fixture.root/'traces/up.trace'))
+        self.assertEqual(pair.uplink.path, str(self.root/'traces/up.trace'))
         self.assertFalse(Path(pair.uplink.path).exists())
-        prepared = write_lock(self.fixture.lock_path, original)
-        replayed, _ = load_lock(self.fixture.lock_path)
+        prepared = write_lock(self.lock_path, original)
+        replayed, _ = load_lock(self.lock_path)
         self.assertEqual(replayed, original)
         self.assertEqual(prepare_lock(replayed).serialized, prepared.serialized)
         self.network['trace_pair']['downlink']['sha256'] = 'sha256:'+'c'*64
-        changed = prepare_lock(self.fixture.resolve())
+        changed = prepare_lock(self.resolve())
         self.assertNotEqual(changed.resume_fingerprint, prepared.resume_fingerprint)
 
     def test_fixed_pin_overrides_unknown_presets_and_disabled_replay_are_rejected(self):
@@ -102,10 +99,10 @@ class ReplayConfigurationTests(unittest.TestCase):
         ]
         for changed in invalid:
             with self.subTest(changed=changed):
-                self.fixture.source['infrastructure']['network'] = {
+                self.source['infrastructure']['network'] = {
                     'emulation': True, 'overrides': {}, **changed}
                 with self.assertRaisesRegex(ValueError, 'wireless_preset|trace_pair|emulation'):
-                    self.fixture.resolve()
+                    self.resolve()
 
     def test_custom_pair_is_complete_strict_and_digest_pinned(self):
         """Malformed paths, missing directions and unpinned/extra fields fail in configuration."""
@@ -121,12 +118,12 @@ class ReplayConfigurationTests(unittest.TestCase):
             with self.subTest(pair=value):
                 self.network.update(wireless_preset='custom_mahimahi', trace_pair=value)
                 with self.assertRaisesRegex(ValueError, 'trace_pair'):
-                    self.fixture.resolve()
+                    self.resolve()
 
     def test_ordinary_and_legacy_network_contracts_remain_unchanged(self):
         """Ordinary locks omit trace metadata; legacy validation cannot silently discard it."""
         self.network['wireless_preset'] = '4g'
-        prepared = prepare_lock(self.fixture.resolve())
+        prepared = prepare_lock(self.resolve())
         self.assertNotIn('trace_pair', json.loads(prepared.serialized)[
             'payload']['settings']['infrastructure']['network'])
         with self.assertRaisesRegex(ValueError, 'trace_pair'):
@@ -142,8 +139,8 @@ class ReplayConfigurationTests(unittest.TestCase):
                 self.network.update(emulation=True, wireless_preset=preset, overrides={})
                 if preset == 'custom_mahimahi':
                     self.network['trace_pair'] = self.custom_pair()
-                target = self.fixture.root/(preset+'.lock.json')
-                prepared = write_lock(target, self.fixture.resolve())
+                target = self.root/(preset+'.lock.json')
+                prepared = write_lock(target, self.resolve())
                 document = json.loads(prepared.serialized)
                 network = document['payload']['settings']['infrastructure']['network']
                 network['trace_pair']['uplink']['sha256'] = 'sha256:'+'c'*64

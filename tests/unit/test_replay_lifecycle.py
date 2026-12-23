@@ -53,8 +53,8 @@ def spec():
     }
 
 
-class ReplayLifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-methods
-    """Exercise actual lifecycle logic with native process/network calls replaced by fixtures."""
+class ReplayGuestCase(unittest.TestCase):
+    """Provide one temporary replay directory and isolated namespace observations."""
 
     def setUp(self):
         actual_stat = os.stat
@@ -68,6 +68,10 @@ class ReplayLifecycleTests(unittest.TestCase):  # pylint: disable=too-many-publi
         self.enterContext(patch.object(replay, 'RUNTIME_ROOT', self.root))
         self.context = replay.Replay(spec())
         self.context.directory.mkdir(mode=0o700)
+
+
+class ReplayLifecycleTests(ReplayGuestCase):  # pylint: disable=too-many-public-methods
+    """Exercise actual lifecycle logic with native process/network calls replaced by fixtures."""
 
     def test_router_discovery_controls_only_the_bound_tun_and_retains_native_reads(self):
         """No physical, global or default knob is changed; negative kernel default is valid."""
@@ -741,14 +745,8 @@ class ReplayLifecycleTests(unittest.TestCase):  # pylint: disable=too-many-publi
               patch.object(replay.time, 'monotonic', side_effect=[0, 0.1, 0.2])):
             self.context.wait_ready()
 
-class ReplayValidationTests(unittest.TestCase):
-    """Reuse the existing inert guest layout for finite validation additions."""
-
-    def setUp(self):
-        fixture = ReplayLifecycleTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
-        self.root, self.context = fixture.root, fixture.context
+class ReplayValidationTests(ReplayGuestCase):
+    """Check optional validation in the same inert guest layout."""
 
     def test_only_internal_validation_adds_logs_limits_and_user_writable_queue_directory(self):
         """The ordinary service argv stays unlogged; finite validation has separate owned paths."""

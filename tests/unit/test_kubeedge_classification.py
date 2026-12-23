@@ -6,7 +6,6 @@ from dataclasses import replace
 import json
 from pathlib import Path
 from types import SimpleNamespace
-import unittest
 from unittest import mock
 
 from input.configuration.resolved_lock import prepare_lock
@@ -18,21 +17,18 @@ from tests.unit import test_scoped_image_classification as native_fixture
 from tests.unit.test_classification_resources import cri_record
 
 
-class KubeEdgeClassificationTests(unittest.TestCase):
+class KubeEdgeClassificationTests(edge_fixture.KubeEdgeCase):
     """Edge placement must retain exact software and workload ownership before effects."""
 
     def setUp(self):
-        self.fixture = edge_fixture.KubeEdgeRuntimeTests()
-        self.fixture.setUp()
-        self.addCleanup(self.fixture.doCleanups)
-        self.fixture.experiment['run']['targets'].append('benchmark')
-        self.fixture.experiment['infrastructure']['clusters'].append(
-            self.fixture.cluster('endpoint', 1))
-        self.fixture.software['software']['modules'].append({
+        super().setUp()
+        self.experiment['run']['targets'].append('benchmark')
+        self.experiment['infrastructure']['clusters'].append(self.cluster('endpoint', 1))
+        self.software['software']['modules'].append({
             'id': 'endpoints', 'type': 'endpoint_runtime',
             'assign_to': {'match': {'tier': 'endpoint'}}, 'config': {},
         })
-        self.fixture.experiment['benchmark'] = {
+        self.experiment['benchmark'] = {
             'id': 'classify', 'type': 'image_classification',
             'assign_to': {'match': {'tier': 'edge', 'role': 'worker'}},
             'config': {
@@ -45,11 +41,11 @@ class KubeEdgeClassificationTests(unittest.TestCase):
 
     def prepared(self):
         """Resolve the actual canonical YAML and compile its owned plan."""
-        return prepare_lock(self.fixture.resolve())
+        return prepare_lock(self.resolve())
 
     def two_edges(self):
         """Resolve the bounded managed two-worker/two-publisher topology."""
-        for cluster in self.fixture.experiment['infrastructure']['clusters'][1:]:
+        for cluster in self.experiment['infrastructure']['clusters'][1:]:
             cluster['resources']['vms']['count'] = 2
         return self.prepared()
 
@@ -73,7 +69,7 @@ class KubeEdgeClassificationTests(unittest.TestCase):
 
     def test_ten_edges_admit_only_selected_twenty_or_forty_publisher_groups(self):
         """The two larger study shapes reuse exact contiguous owned group planning."""
-        clusters = self.fixture.experiment['infrastructure']['clusters']
+        clusters = self.experiment['infrastructure']['clusters']
         clusters[1]['resources']['vms']['count'] = 10
         for endpoints in (20, 40):
             with self.subTest(endpoints=endpoints):
@@ -115,7 +111,7 @@ class KubeEdgeClassificationTests(unittest.TestCase):
             run.measurement_components.return_value = []
             runs.append(run)
             return run
-        directory = self.fixture.root/('a'*32)
+        directory = self.root/('a'*32)
         directory.mkdir()
         with (mock.patch.object(runtime, '_bound_images', return_value=(guests, {})),
               mock.patch.object(runtime, '_Run', side_effect=factory),
@@ -154,7 +150,7 @@ class KubeEdgeClassificationTests(unittest.TestCase):
 
     def test_multiple_edges_endpoints_and_mixed_cloud_workers_fail_before_effects(self):
         """Unequal and unreviewed groups cannot enter the bounded edge procedure."""
-        clusters = self.fixture.experiment['infrastructure']['clusters']
+        clusters = self.experiment['infrastructure']['clusters']
         for edges, endpoints in ((2, 1), (1, 0), (1, 9), (3, 3), (2, 4),
                                  (10, 10), (10, 30), (9, 36), (10, 41)):
             clusters[1]['resources']['vms']['count'] = edges
@@ -163,7 +159,7 @@ class KubeEdgeClassificationTests(unittest.TestCase):
                 runtime.preflight(self.prepared())
         for cluster in clusters[1:]:
             cluster['resources']['vms']['count'] = 1
-        clusters.append(dict(self.fixture.cluster('cloud', 1), id='extra-cloud'))
+        clusters.append(dict(self.cluster('cloud', 1), id='extra-cloud'))
         with self.assertRaises(ValueError):
             runtime.preflight(self.prepared())
 
@@ -171,15 +167,12 @@ class KubeEdgeClassificationTests(unittest.TestCase):
         """A correct worker label cannot replace the current node, Job UID or Pod UID."""
         for vm_id in (2, 3):
             with self.subTest(worker=vm_id):
-                fixture = native_fixture.ResourceLifecycleTests()
-                fixture.setUp()
-                self.addCleanup(fixture.doCleanups)
+                run = native_fixture.resource_run(self)
                 worker = SimpleNamespace(vm_id=vm_id, name=f'edge{vm_id}_user',
                                          ip=f'192.0.2.{vm_id}', uuid=native_fixture.UID)
-                run = fixture.run
                 run.scope.worker = worker
                 run.artifact_prefix = f'worker.{vm_id}'
-                (fixture.root/'benchmark'/run.artifact_prefix).mkdir()
+                (run.directory/'benchmark'/run.artifact_prefix).mkdir()
                 uid = f'a0000000-0000-0000-0000-{vm_id:012d}'
                 other_uid = f'a0000000-0000-0000-0000-{5-vm_id:012d}'
                 run.job_uid = uid
@@ -253,13 +246,10 @@ class KubeEdgeClassificationTests(unittest.TestCase):
 
     def test_edge_pod_and_cri_binding_preserve_native_placement_and_resources(self):
         """Native edge placement and container resources use the shared identity checks."""
-        fixture = native_fixture.ResourceLifecycleTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        run = native_fixture.resource_run(self)
         worker = SimpleNamespace(vm_id=2, name='edge2_matthijs', ip='192.0.2.2',
                                  uuid=native_fixture.UID)
-        fixture.scope.worker = worker
-        run = fixture.run
+        run.scope.worker = worker
         pod = {
             'metadata': {'name': 'pod-a', 'uid': native_fixture.UID, 'labels': run.labels,
                          'ownerReferences': [{'kind': 'Job', 'uid': run.job_uid,
@@ -290,14 +280,13 @@ class KubeEdgeClassificationTests(unittest.TestCase):
             run.check_subscriber(status)
         self.assertTrue(all(call.args[0] is worker for call in command.call_args_list))
         self.assertEqual(run.placements[0]['runtime_node'], 'edge2matthijs')
-        receipt = json.loads((fixture.root/'benchmark/subscriber.resources.json').read_bytes())
+        receipt = json.loads((run.directory/'benchmark/subscriber.resources.json').read_bytes())
         self.assertTrue(receipt['runtime_configuration_verified'])
 
     def test_edge_logs_use_the_existing_measurement_and_bundle_extractor(self):
         """Edge placement retains finite counts, measurements and portable result extraction."""
-        fixture = native_fixture.MeasurementArtifactTests()
-        self.addCleanup(fixture.doCleanups)
-        _directory, evidence, run, failure = fixture.run_fixture(worker_name='edge2_matthijs')
+        _directory, evidence, run, failure = native_fixture.measurement_run(
+            self, worker_name='edge2_matthijs')
         self.assertIsNone(failure)
         self.assertEqual(evidence.status, 'succeeded')
         self.assertEqual(evidence.counts['subscriber.processed'], 2)

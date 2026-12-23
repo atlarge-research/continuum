@@ -11,14 +11,12 @@ from modules.infrastructure.qemu.deployment_state import advance_state, write_st
 from tests.unit import test_qemu_runtime
 
 
-class PhaseAttemptTests(unittest.TestCase):
+class PhaseAttemptTests(test_qemu_runtime.RetainedPhaseCase):
+    """Exercise phase publication without setting up host access."""
+
     def setUp(self):
-        fixture = test_qemu_runtime.RetainedAdmissionTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
-        self.base, self.lock_path = fixture.base, fixture.lock_path
-        self.state, self.experiment = fixture.state, fixture.experiment
-        self.owners, self.allocations = fixture.deployment.owners, fixture.deployment.allocations
+        super().setUp()
+        self.owners, self.allocations = self.deployment.owners, self.deployment.allocations
         self.directory = self.base.parent / "evidence"
         self.directory.mkdir(mode=0o700)
         self.prepared = prepare_lock(self.experiment)

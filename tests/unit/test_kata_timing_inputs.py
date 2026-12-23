@@ -463,7 +463,9 @@ class KataOfflineCoverageTests(unittest.TestCase):
                             authenticate.assert_called_once_with(root)
 
 
-class KataTimingInputTests(unittest.TestCase):
+class KataTimingCase(unittest.TestCase):
+    """Give each test an isolated timing capture and its own guest identities."""
+
     def setUp(self):
         self.root = Path(self.enterContext(
             tempfile.TemporaryDirectory()))  # pylint: disable=consider-using-with
@@ -476,6 +478,10 @@ class KataTimingInputTests(unittest.TestCase):
         self.capture = timing_inputs.Capture(self.run, SimpleNamespace(config={}),
                                              None, (), None)
         self.capture.root.mkdir()
+
+
+class KataTimingInputTests(KataTimingCase):
+    """Check the inputs to startup and resource timing analysis."""
 
     def _successor_create(self, label='successor'):
         directory = self.root/label/('a'*32)

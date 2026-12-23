@@ -413,80 +413,84 @@ class WorkloadEvidenceTests(unittest.TestCase):
             runtime._owned_pod(pod, UID, {"run": TOKEN}, "worker2", REF)
 
 
-class MeasurementArtifactTests(unittest.TestCase):
-    """Use real measurement/summary extraction inside the normal procedure boundary."""
-
-    def run_fixture(self, *, queue=False, missing_processing=False, fail=False,
+def measurement_run(owner, *, queue=False, missing_processing=False, fail=False,
                     worker_name="cloud2", procedure=None, options=None,
                     worker_lines=None, publisher_lines=None):
-        procedure = runtime if procedure is None else procedure
-        root = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
-        directory = root / TOKEN
-        directory.mkdir(mode=0o700)
-        worker = SimpleNamespace(vm_id=2, name=worker_name, ip="192.0.2.2")
-        endpoint = SimpleNamespace(vm_id=3, name="endpoint3", ip="192.0.2.3")
-        image = SimpleNamespace(immutable_ref=REF, identity=SimpleNamespace(
-            manifest_digest=LEAF, config_digest=CONFIG,
-        ))
-        scope = SimpleNamespace(worker=worker, endpoints=(endpoint,),
-            options={**resource_options(), "duration": 1, "frequency": 2, **(options or {})},
-            images={role: (SimpleNamespace(source_ref=REF), image)
-                    for role in ("subscriber", "publisher")})
-        worker_lines = _worker_logs() if worker_lines is None else list(worker_lines)
-        publisher_lines = _publisher_logs() if publisher_lines is None else list(publisher_lines)
-        if queue:
-            with_queue = []
-            queue_count = 0
-            for line in worker_lines:
-                with_queue.append(line)
-                if "Processing (ns)" in line:
-                    queue_count += 1
-                    stamp = line.partition(" ")[0][:-1] + "500Z"
-                    with_queue.append(f"{stamp} [ForkPoolWorker-1] Queue wait (ns): {queue_count * 100}")
-            worker_lines = with_queue
-        if missing_processing:
-            worker_lines.pop(2)
-        native = b"".join((line.partition(" ")[0] + " stdout F "
-                            + line.partition(" ")[2] + "\n").encode() for line in worker_lines)
-        observed_runs = []
-        def prepare(run):
-            observed_runs.append(run)
-            run.cri_id = "c" * 64
-            run.observe("subscriber", worker, CONFIG)
-            publisher, = run.publishers
-            publisher.container_id = "d" * 64
-            publisher.verified = True
-            run.observe("publisher", endpoint, CONFIG)
-        def collect(run):
-            run.save("subscriber.cri", native)
-            run.save("publisher.3.stdout", ("\n".join(publisher_lines) + "\n").encode())
-            roles = getattr(procedure, 'expected_roles', runtime._expected_roles)(scope.endpoints)
-            for role in roles:
-                if role not in {*run.artifacts, "metrics.json", "samples.csv", "measurement.json",
-                                "outputs.json"}:
-                    run.save(role, b"offline bound fixture\n")
-            return []
-        with (
-            mock.patch.object(procedure, "_scope", return_value=scope),
-            mock.patch.object(procedure._Run, "prepare", prepare),
-            mock.patch.object(procedure._Run, "create_publishers"),
-            mock.patch.object(procedure._Run, "ready"),
-            mock.patch.object(procedure._Run, "execute", side_effect=RuntimeError("original failure") if fail else None),
-            mock.patch.object(procedure._Run, "collect", collect),
-            mock.patch.object(procedure._Run, "cleanup", return_value=[]),
-        ):
-            try:
-                evidence = procedure.run_benchmark(None, None, None, None, (), None, directory)
-            except runtime.BenchmarkFailure as exc:
-                return directory, exc.evidence, observed_runs[0], exc
-        return directory, evidence, observed_runs[0], None
+    """Collect offline worker and publisher logs through the selected benchmark procedure."""
+    procedure = runtime if procedure is None else procedure
+    # pylint: disable-next=consider-using-with
+    root = Path(owner.enterContext(tempfile.TemporaryDirectory()))
+    directory = root / TOKEN
+    directory.mkdir(mode=0o700)
+    worker = SimpleNamespace(vm_id=2, name=worker_name, ip="192.0.2.2")
+    endpoint = SimpleNamespace(vm_id=3, name="endpoint3", ip="192.0.2.3")
+    image = SimpleNamespace(immutable_ref=REF, identity=SimpleNamespace(
+        manifest_digest=LEAF, config_digest=CONFIG,
+    ))
+    scope = SimpleNamespace(worker=worker, endpoints=(endpoint,),
+        options={**resource_options(), "duration": 1, "frequency": 2, **(options or {})},
+        images={role: (SimpleNamespace(source_ref=REF), image)
+                for role in ("subscriber", "publisher")})
+    worker_lines = _worker_logs() if worker_lines is None else list(worker_lines)
+    publisher_lines = _publisher_logs() if publisher_lines is None else list(publisher_lines)
+    if queue:
+        with_queue = []
+        queue_count = 0
+        for line in worker_lines:
+            with_queue.append(line)
+            if "Processing (ns)" in line:
+                queue_count += 1
+                stamp = line.partition(" ")[0][:-1] + "500Z"
+                with_queue.append(
+                    f"{stamp} [ForkPoolWorker-1] Queue wait (ns): {queue_count * 100}")
+        worker_lines = with_queue
+    if missing_processing:
+        worker_lines.pop(2)
+    native = b"".join((line.partition(" ")[0] + " stdout F "
+                        + line.partition(" ")[2] + "\n").encode() for line in worker_lines)
+    observed_runs = []
+    def prepare(run):
+        observed_runs.append(run)
+        run.cri_id = "c" * 64
+        run.observe("subscriber", worker, CONFIG)
+        publisher, = run.publishers
+        publisher.container_id = "d" * 64
+        publisher.verified = True
+        run.observe("publisher", endpoint, CONFIG)
+    def collect(run):
+        run.save("subscriber.cri", native)
+        run.save("publisher.3.stdout", ("\n".join(publisher_lines) + "\n").encode())
+        roles = getattr(procedure, 'expected_roles', runtime._expected_roles)(scope.endpoints)
+        for role in roles:
+            if role not in {*run.artifacts, "metrics.json", "samples.csv", "measurement.json",
+                            "outputs.json"}:
+                run.save(role, b"offline bound fixture\n")
+        return []
+    with (
+        mock.patch.object(procedure, "_scope", return_value=scope),
+        mock.patch.object(procedure._Run, "prepare", prepare),
+        mock.patch.object(procedure._Run, "create_publishers"),
+        mock.patch.object(procedure._Run, "ready"),
+        mock.patch.object(procedure._Run, "execute",
+                          side_effect=RuntimeError("original failure") if fail else None),
+        mock.patch.object(procedure._Run, "collect", collect),
+        mock.patch.object(procedure._Run, "cleanup", return_value=[]),
+    ):
+        try:
+            evidence = procedure.run_benchmark(None, None, None, None, (), None, directory)
+        except runtime.BenchmarkFailure as exc:
+            return directory, exc.evidence, observed_runs[0], exc
+    return directory, evidence, observed_runs[0], None
+
+
+class MeasurementArtifactTests(unittest.TestCase):
+    """Use real measurement/summary extraction inside the normal procedure boundary."""
 
     def test_old_and_new_images_preserve_original_summaries_and_functional_counts(self):
         expected_counts, expected_metrics = runtime._metrics(_worker_logs(), {3: _publisher_logs()}, 2)
         for queue in (False, True):
             with self.subTest(queue=queue):
-                directory, evidence, _run, failure = self.run_fixture(queue=queue)
+                directory, evidence, _run, failure = measurement_run(self, queue=queue)
                 self.assertIsNone(failure)
                 self.assertEqual(evidence.status, "succeeded")
                 self.assertEqual(evidence.counts, expected_counts)
@@ -502,7 +506,8 @@ class MeasurementArtifactTests(unittest.TestCase):
     def test_partial_measurements_survive_count_failure_and_original_execution_failure(self):
         for fail in (False, True):
             with self.subTest(fail=fail):
-                directory, evidence, _run, failure = self.run_fixture(missing_processing=True, fail=fail)
+                directory, evidence, _run, failure = measurement_run(
+                    self, missing_processing=True, fail=fail)
                 self.assertIsNotNone(failure)
                 self.assertEqual(evidence.status, "execution_failed" if fail else "missing_required_data")
                 self.assertIn("original failure" if fail else "processed count", evidence.detail)
@@ -511,7 +516,7 @@ class MeasurementArtifactTests(unittest.TestCase):
                 self.assertTrue((directory / evidence.artifacts["samples.csv"]).is_file())
 
     def test_moved_bundle_verifies_native_and_measurement_artifact_hashes(self):
-        directory, evidence, _run, failure = self.run_fixture(queue=True)
+        directory, evidence, _run, failure = measurement_run(self, queue=True)
         self.assertIsNone(failure)
         result = bundle_result()
         result.update({"procedure_id": "image_classification", "observed_images": list(evidence.images),
@@ -649,28 +654,35 @@ class WorkloadLifecycleTests(unittest.TestCase):
         self.assertEqual(evidence.cleanup_detail, "publisher cleanup refused")
 
 
+def resource_run(owner):
+    """Build a native resource run whose bundle can move inside the test directory."""
+    # pylint: disable-next=consider-using-with
+    root = Path(owner.enterContext(tempfile.TemporaryDirectory())) / "bundle"
+    root.mkdir(mode=0o700)
+    (root / "benchmark").mkdir()
+    guest = SimpleNamespace(vm_id=3, name="endpoint3", ip="192.0.2.3", uuid=UID)
+    image = SimpleNamespace(immutable_ref=REF, identity=SimpleNamespace(
+        config_digest=CONFIG, manifest_digest=LEAF))
+    declaration = SimpleNamespace(source_ref=REF)
+    scope = SimpleNamespace(
+        options={**resource_options(), "duration": 30, "frequency": 2},
+        worker=guest, endpoints=(guest,),
+        images={"publisher": (declaration, image), "subscriber": (declaration, image)},
+    )
+    publisher = runtime._Publisher(guest, "owned-publisher", CONFIG, "c" * 64, attempted=True)
+    return runtime._Run(root, scope, None, None, TOKEN, publishers=(publisher,), job_uid=UID)
+
+
 class ResourceLifecycleTests(unittest.TestCase):
     """Bind native allocation records without adding resource policy to cleanup admission."""
 
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
-        (self.root / "benchmark").mkdir()
-        self.guest = SimpleNamespace(vm_id=3, name="endpoint3", ip="192.0.2.3", uuid=UID)
-        self.image = SimpleNamespace(immutable_ref=REF,
-                                     identity=SimpleNamespace(config_digest=CONFIG,
-                                                              manifest_digest=LEAF))
-        declaration = SimpleNamespace(source_ref=REF)
-        self.scope = SimpleNamespace(
-            options={**resource_options(), "duration": 30, "frequency": 2},
-            worker=self.guest, endpoints=(self.guest,),
-            images={"publisher": (declaration, self.image),
-                    "subscriber": (declaration, self.image)},
-        )
-        self.publisher = runtime._Publisher(self.guest, "owned-publisher", CONFIG, "c" * 64,
-                                            attempted=True)
-        self.run = runtime._Run(self.root, self.scope, None, None, TOKEN,
-                                publishers=(self.publisher,), job_uid=UID)
+        self.run = resource_run(self)
+        self.root = self.run.directory
+        self.scope = self.run.scope
+        self.guest = self.scope.worker
+        self.image = self.scope.images["publisher"][1]
+        self.publisher = self.run.publishers[0]
         self.record = {
             "Id": "c" * 64, "Name": "/owned-publisher", "Image": CONFIG,
             "Config": {"Image": REF, "Labels": self.run.publisher_labels(self.publisher)},
@@ -811,7 +823,6 @@ class ResourceLifecycleTests(unittest.TestCase):
                                          expected_artifact_roles=expected,
                                          artifact_paths=self.run.artifacts)
         moved = self.root.with_name(self.root.name + "-moved")
-        self.addCleanup(shutil.rmtree, moved)
         self.root.rename(moved)
         receipt = result_bundle.load_result_bundle(moved)
         self.assertTrue(receipt["acceptance"]["passed"])

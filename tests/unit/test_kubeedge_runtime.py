@@ -32,8 +32,9 @@ from tests.unit.scoped_software_fixtures import flannel_fixture, staged_images
 ROOT = Path(__file__).resolve().parents[2]
 
 
-class KubeEdgeRuntimeTests(unittest.TestCase):
-    """Resolve real software locks and reject unsupported plans before host effects."""
+class KubeEdgeCase(unittest.TestCase):
+    """Own the temporary YAML inputs for a cloud and edge experiment."""
+
     def setUp(self):
         self.root = Path(self.enterContext(
             tempfile.TemporaryDirectory()))  # pylint: disable=consider-using-with
@@ -77,6 +78,10 @@ class KubeEdgeRuntimeTests(unittest.TestCase):
         for name in ('environment', 'software', 'experiment'):
             (self.root/(name+'.yaml')).write_text(yaml.safe_dump(getattr(self, name)))
         return resolve_experiment(self.root/'experiment.yaml')
+
+
+class KubeEdgeRuntimeTests(KubeEdgeCase):
+    """Resolve real software locks and reject unsupported plans before host effects."""
 
     def test_real_lock_loads_exact_fresh_actions_images_and_base(self):
         """One through ten edges retain exact actions, image closure and stock packages."""

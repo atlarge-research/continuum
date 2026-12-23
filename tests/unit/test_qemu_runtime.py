@@ -2166,13 +2166,10 @@ def _deployment_options(launch):
     }
 
 
-class RetainedAdmissionTests(unittest.TestCase):
-    """Use typed receipts with mocked host admission, libvirt and guest SSH."""
+class RetainedPhaseCase(unittest.TestCase):
+    """Create the lock and deployment state used by retained phases."""
 
     def setUp(self):
-        physical = patch.object(runtime.ansible, 'admit_physical_python', return_value={})
-        physical.start()
-        self.addCleanup(physical.stop)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         root = Path(directory.name).resolve()
@@ -2224,6 +2221,22 @@ class RetainedAdmissionTests(unittest.TestCase):
         write_state(prior, prepared, self.deployment.owners, self.deployment.allocations,
                     self.state)
         self.experiment = self.resolve(["software"])
+
+    def resolve(self, targets, prepare=False):
+        """Resolve the same deployment for the requested phase."""
+        self.document["run"].update(targets=targets, prepare_for_resume=prepare)
+        self.source.write_text(yaml.safe_dump(self.document), encoding="utf-8")
+        self.environment_path.write_text(yaml.safe_dump(self.environment), encoding="utf-8")
+        return resolve_experiment(self.source)
+
+
+class RetainedAdmissionTests(RetainedPhaseCase):
+    """Use typed receipts with mocked host admission, libvirt and guest SSH."""
+
+    def setUp(self):
+        self.enterContext(patch.object(runtime.ansible, 'admit_physical_python', return_value={}))
+        super().setUp()
+        qemu = runtime.qemu
         key, trust = self.deployment.ssh_key, self.deployment.known_hosts
         key.parent.mkdir(mode=0o755)
         key.write_text("private fixture\n", encoding="ascii")
@@ -2246,12 +2259,6 @@ class RetainedAdmissionTests(unittest.TestCase):
         self.enterContext(patch.object(qemu, "verify_pinned_guest", self.check_ssh))
         self.enterContext(patch.object(runtime, "account_guard", self.guard))
         self.destroy = self.enterContext(patch.object(qemu, "destroy_bound_domains"))
-
-    def resolve(self, targets, prepare=False):
-        self.document["run"].update(targets=targets, prepare_for_resume=prepare)
-        self.source.write_text(yaml.safe_dump(self.document), encoding="utf-8")
-        self.environment_path.write_text(yaml.safe_dump(self.environment), encoding="utf-8")
-        return resolve_experiment(self.source)
 
     @contextmanager
     def guard(self):

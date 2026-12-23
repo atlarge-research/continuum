@@ -200,8 +200,6 @@ class ScopedTextTranslationTests(unittest.TestCase):
 
     def test_existing_lifecycle_collects_text_success_and_preserves_cleanup_on_failure(self):
         """Exercise the actual translation factory and shared completion/measurement tail."""
-        fixture = lifecycle_fixture.MeasurementArtifactTests()
-        self.addCleanup(fixture.doCleanups)
         row = FIXTURE['entries'][0]
         worker = ['[ForkPoolWorker-1] Latency (ns): 1000',
                   '[ForkPoolWorker-1] Translated text: '+row['output'],
@@ -214,8 +212,8 @@ class ScopedTextTranslationTests(unittest.TestCase):
                      'All 1 texts have been received back']
         stamp = '2026-11-16T00:00:00.000001Z '
         for fail in (False, True):
-            directory, evidence, run, error = fixture.run_fixture(
-                procedure=runtime, options={'frequency': 10, 'duration': 1}, fail=fail,
+            directory, evidence, run, error = lifecycle_fixture.measurement_run(
+                self, procedure=runtime, options={'frequency': 10, 'duration': 1}, fail=fail,
                 worker_lines=[stamp+line for line in worker],
                 publisher_lines=[stamp+line for line in publisher])
             self.assertIsInstance(run, runtime._Run)

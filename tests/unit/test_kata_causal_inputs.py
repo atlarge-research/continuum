@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
-import unittest
 from unittest.mock import patch
 
 from modules.benchmarks import result_bundle
@@ -22,14 +21,11 @@ from tests.unit.empty_clock_fixtures import observation
 from tests.unit import test_kata_timing_inputs as fixtures
 
 
-class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-public-methods
+class KataResourceInputTests(fixtures.KataTimingCase):  # pylint: disable=too-many-public-methods
     """Boundary resource reads never delay binding with a catch-up sampler."""
 
     def setUp(self):
-        peer = fixtures.KataTimingInputTests()
-        peer.setUp()
-        self.addCleanup(peer.doCleanups)
-        self.run, self.capture = peer.run, peer.capture
+        super().setUp()
         self.run.controller.name, self.run.worker.name = 'controller', 'worker'
         self.resources = timing_inputs.Resources(self.run, clocked=False)
         self.now, self.calls, self.guests, self.fault = [0], [], [], None
@@ -46,9 +42,9 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
                 'restartCount': 0, 'state': {'running': {}},
                 'containerID': 'containerd://'+f'{index+1:064x}'}]}}
             for index, role in enumerate(timing_inputs.RESOURCE_COMPONENTS)]}
-        self.addCleanup(patch.stopall)
-        patch.object(timing_inputs.time, 'monotonic', side_effect=lambda: self.now[0]).start()
-        patch.object(self.run, 'command', side_effect=self.command).start()
+        self.enterContext(patch.object(
+            timing_inputs.time, 'monotonic', side_effect=lambda: self.now[0]))
+        self.enterContext(patch.object(self.run, 'command', side_effect=self.command))
 
     def command(self, guest, arguments, *, timeout):
         if guest == self.run.worker:
@@ -870,14 +866,11 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
         self.assertIsNone(receipt['first_cpu_delta'])
 
 
-class KataCausalInputTests(unittest.TestCase):
+class KataCausalInputTests(fixtures.KataTimingCase):
     """Exercise the live collector using native record shapes and bounded batches."""
 
     def setUp(self):
-        peer = fixtures.KataTimingInputTests()
-        peer.setUp()
-        self.addCleanup(peer.doCleanups)
-        self.capture, self.run = peer.capture, peer.run
+        super().setUp()
         self.run.boot = 'worker-boot'
         self.window = SimpleNamespace(closed=False, files={}, observers=[], start=lambda: None)
         def finish():
