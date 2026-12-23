@@ -19,7 +19,7 @@ import yaml
 
 import continuum
 from infrastructure.oci_image_identity import BlobDescriptor, ImageIdentity, LeafManifest
-from infrastructure.pinned_image_registry import OwnedRegistry, PreparedImageBatch, StagedImage
+from infrastructure.pinned_image_registry import OwnedRegistry, StagedImage
 from infrastructure.qemu.qemu import BaseRecipe
 from infrastructure.registry_forwarding import RegistryForwards, _assigned_images
 from input.configuration.resolved_lock import prepare_lock
@@ -601,13 +601,10 @@ class PilotCase(unittest.TestCase):
             events.append("close " + name)
             if fail == name + " cleanup":
                 raise RuntimeError(name + " cleanup")
-        def metadata(declarations, _transport, *, mode):
-            declarations = tuple(declarations)
-            return PreparedImageBatch(declarations, mode, {
-                (item.source_ref, item.platform, item.expected_config_digest): ImageIdentity(
-                    LeafManifest(item.source_manifest_digest,
-                        BlobDescriptor(item.expected_config_digest, 1, "config"), ()), item.platform)
-                for item in declarations})
+        def metadata(_transport, item):
+            events.append("origin")
+            return ImageIdentity(LeafManifest(item.source_manifest_digest,
+                BlobDescriptor(item.expected_config_digest, 1, "config"), ()), item.platform)
         def stage(batch, registry, *_args, **_kwargs):
             events.append("stage")
             benchmark_phase, = (phase for phase in prepare_lock(current).plan.phases
@@ -814,7 +811,7 @@ class PilotCase(unittest.TestCase):
             for target, effect in {
                 "modules.runtime_dispatch.load_benchmark_runtime": load,
                 "modules.pilot_execution.RegctlTransport": lambda _path: resource("regctl", object()),
-                "modules.pilot_execution.preflight_pinned_images": metadata,
+                "infrastructure.pinned_image_registry._source_identity": metadata,
                 "modules.pilot_execution.preflight_owned_registry": Mock(),
                 "modules.pilot_execution._read_flannel": lambda _path: _flannel_fixture(),
                 "modules.pilot_execution.owned_registry": lambda *_args: resource("registry", self.registry),

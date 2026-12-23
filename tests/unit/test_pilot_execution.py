@@ -214,8 +214,12 @@ class PilotExecutionTests(PilotCase):
         case = pilot_case(self)
         result = case.benchmark_continuation(producer="fresh", delete=True)
         self.assertTrue(result.is_file())
-        self.assertEqual(case.continuation[0].count("stage"), 1)
-        self.assertEqual(case.continuation[0].count("nodes"), 1)
+        events = case.continuation[0]
+        plan = prepare_lock(case.experiment).plan
+        sources = {image.source_ref for image in plan.image_declarations}
+        self.assertEqual(events.count("origin"), len(sources))
+        self.assertEqual(events.count("stage"), 1)
+        self.assertEqual(events.count("nodes"), 1)
 
     def test_retained_benchmark_bundle_survives_predecessor_and_source_removal(self):
         case = pilot_case(self)

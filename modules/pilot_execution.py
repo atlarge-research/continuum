@@ -1655,12 +1655,10 @@ def _run_retained_benchmark(experiment, prepared, admission, *, repo_root, attes
         try:
             transport = _enter_owned(resources, RegctlTransport(admission.regctl), "regctl", progress)
             software, = (phase for phase in prepared.plan.phases if phase.phase == "software")
-            benchmark, = (phase for phase in prepared.plan.phases if phase.phase == "benchmark")
-            software_images = preflight_pinned_images(software.images, transport,
-                                                      mode=experiment.run.registry_refresh)
-            declarations = (*software.images, *benchmark.images)
+            declarations = prepared.plan.image_declarations
             batch = preflight_pinned_images(declarations, transport,
                                             mode=experiment.run.registry_refresh)
+            software_images = replace(batch, declarations=software.images)
             require_cold_blob_budget(batch, max_declared_blob_bytes=admission.max_declared_blob_bytes)
             _preflight_registry(admission, prepared)
             directory = admission.evidence_root / run_id.hex
