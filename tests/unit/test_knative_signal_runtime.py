@@ -13,7 +13,11 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import yaml
+
 from applications.signal_classification.src import protocol
+from input.configuration.resolve_experiment import resolve_experiment
+from input.configuration.resolved_lock import prepare_lock
 from modules.benchmarks.knative_image_classification import contract, observations, runtime
 from modules.benchmarks.result_bundle import load_result_bundle
 from modules.runtime_dispatch import load_benchmark_runtime
@@ -37,6 +41,26 @@ class KnativeSignalRuntimeTests(unittest.TestCase):
     def setUp(self):
         self.adapter = importlib.import_module(
             "modules.benchmarks.knative_signal_classification.runtime")
+
+    def test_tomato_template_plans_one_fixture_pass_with_knative(self):
+        """Check the operator copy with the shipped software and an offline QEMU profile."""
+        root = Path(__file__).resolve().parents[2]
+        template = root / "projects/edgeless-signal/r06-tomato-knative.yaml"
+        environment = root / "configs/profiles/environment/local-qemu-22.04.yaml"
+        with tempfile.TemporaryDirectory() as temporary:
+            experiment = Path(temporary) / template.name
+            experiment.write_bytes(template.read_bytes())
+            profile = yaml.safe_load(environment.read_bytes())
+            profile["provider"]["config"].update(netperf=True, delete_on_exit=True)
+            (experiment.parent / "r06-local.yaml").write_text(yaml.safe_dump(profile),
+                                                            encoding="utf-8")
+            prepared = prepare_lock(resolve_experiment(experiment))
+        adapter = load_benchmark_runtime(prepared, repo_root=root)
+        self.assertEqual(adapter.procedure_id, PROCEDURE)
+        config = prepared.experiment.benchmark.config
+        self.assertEqual((config["count"], config["frequency_hz"]), (32, 5))
+        network = prepared.experiment.infrastructure.network
+        self.assertEqual((network.emulation, network.wireless_preset), (True, "4g"))
 
     def test_real_resolved_module_dispatch_and_image_closure(self):
         """The selected installed runtime owns both pinned workload roles and bound providers."""

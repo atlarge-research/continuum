@@ -6,9 +6,16 @@ Edgardo Reinoso Campos’s Edgeless artifact omits the proprietary signal worklo
 
 ## Normal Knative pilot
 
-For `r06-tomato-knative` use the [normal CLI and Knative checks](../guides/configuration_reference.md#br23-knative-development-inputs). Assign `knative_signal_classification` to the complete provider and `endpoint_runtime` to the endpoint. Use one controller, one worker, one endpoint and one fixed replica. Set `count: 32`, `frequency_hz: 5`, `timeout_seconds: 300`, `min_scale: 1` and `max_scale: 1`. Omit `threads` to keep the persistent CPU command. The accepted pilot used a full-quota 4-vCPU/8-GiB controller and 2-vCPU/2-GiB worker, a half-quota 1-vCPU/1-GiB endpoint, 1 CPU/1 GiB for the function and 0.5 CPU/0.5 GiB for the publisher. Declare all four application resource values.
+Run one balanced fixture of 32 tomato sound samples. The [experiment template](../../projects/edgeless-signal/r06-tomato-knative.yaml) supplies the three VMs, 4G emulation, one persistent function replica and one endpoint offering 5 requests/s. The [software profile](../../configs/profiles/software/k8s-knative135.yaml) supplies Kubernetes 1.35, Knative Serving and the endpoint runtime. See the [platform requirements](../guides/configuration_reference.md#br23-knative-development-inputs).
 
-Supply `benchmark.config.image_pins` using the private [OCI archive syntax](fastcontinuum-2023.md#private-cached-classification-inputs) and these SIGNAL identities. Verify the [14,022-byte reference](../../applications/signal_classification/references/tomato-v1.json) before effects and require identical `references.json` in the bundle. Check resolved `input_set`, `reference_sha256`, `model_sha256` and `recipe_sha256`. The completion record’s provisional flags belong to the fit checkpoint.
+1. Obtain the two matching private OCI archives from an authorized operator or use the [image preparation instructions](#private-image-preparation). Check both archive hashes below with `sha256sum`. Running the experiment does not require retraining.
+2. Copy the experiment into a private directory. Replace the two paths starting with `/REPLACE_WITH_PRIVATE_INPUT/` with absolute archive paths. Keep the [OCI syntax](fastcontinuum-2023.md#private-cached-classification-inputs), manifest and config digests.
+3. Copy the [Jammy guest profile](../../configs/profiles/environment/local-qemu-22.04.yaml) beside it as `r06-local.yaml`. Under `provider.config` set `delete_on_exit: true`, `netperf: true` and keep `cpu_pin: false`. Set the [local paths, tools, bridge, gateway, registry port and addresses](../guides/configuration_reference.md#configure-the-qemu-environment). Use one host and a fresh workspace.
+4. [Plan offline](../guides/developer_walkthrough.md#plan-two-vms-offline), then complete [host admission](../guides/smoke_runner_isolation.md). From the repository root, run the private copy and set `RUN` to the directory containing the printed `result.json`.
+
+```sh
+python3 continuum.py "$PRIVATE/r06-tomato-knative.yaml" --output-dir "$RESULTS"
+```
 
 | Input | SHA-256 |
 | --- | --- |
@@ -22,7 +29,42 @@ Supply `benchmark.config.image_pins` using the private [OCI archive syntax](fast
 | Publisher leaf | `39f4472c4f1ad95314f31030c47ec901050a3ecbb97b444d661af624e31c0d7f` |
 | Publisher config | `f94d75c2984e586b731ee9d24b260983df9060d00784bddf22653d3b1d4450d0` |
 
-The normal `29e14ae` development run matched **32/32 reference predictions** and **24/32 dataset labels**. Endpoint and enclosing controller rates were 4.5075 and 3.2027 Hz against 5 Hz offered. Require verified route, identities, sampled replica and resource evidence, timing, terminal state and teardown. Keep sustained throughput, general accuracy, kernel enforcement, formal traffic control, reproducible cold builds and frozen acceptance open. See [retained evidence](../development/rework_release_handoff.md#workload-and-serving-evidence) before considering new training or builds.
+### Report the result
+
+Run this from the checkout. The [portable reader](../../modules/benchmarks/result_bundle.py) verifies the artifacts. The benchmark already checks ordered identities and offline scores during execution. Compare the archived prediction reference with the [tracked reference](../../applications/signal_classification/references/tomato-v1.json).
+
+```sh
+python3 - "$RUN" <<'PY'
+import sys
+from pathlib import Path
+from modules.benchmarks.result_bundle import load_result_bundle
+from modules.benchmarks.knative_signal_classification.runtime import references
+
+root = Path(sys.argv[1])
+run = load_result_bundle(root)
+if (run["procedure_id"] != "knative_signal_classification"
+        or not run["acceptance"]["passed"]
+        or run["counts"]["requested"] != 32 or run["resolved_inputs"]["frequency_hz"] != 5
+        or run["deployment_teardown"]["status"] != "succeeded"):
+    raise ValueError("Check the run, cleanup and teardown before reporting")
+expected = references()
+if (root / run["artifacts"]["references.json"]["path"]).read_bytes() != expected.payload:
+    raise ValueError("Different reference predictions")
+
+counts, metrics = run["counts"], run["metrics"]
+print("Agreed with reference", counts["reference_agreement"], "/", counts["requested"])
+print("Correct dataset labels", counts["dataset_label_correct"], "/", counts["matched"])
+print("Mean round trip and service time (ms)",
+      metrics["round_trip_ns_mean"] / 1e6, metrics["service_duration_ns_mean"] / 1e6)
+for name, value in metrics.items():
+    if name.endswith("achieved_rate_hz"):
+        print(name, value)
+PY
+```
+
+Review `publishers.json` for the controller window, `measurements.json` for individual times and `replicas.json` for observed scale. Check the three guest UUIDs against the post-run inventory. Preserve the whole invocation directory.
+
+The development pilot at `29e14ae` on node2 (Xeon Silver 4210R) matched **32/32 reference predictions** and **24/32 dataset labels**. The endpoint achieved 4.51 Hz and the enclosing controller window 3.20 Hz. Mean endpoint round trip was 221.05 ms including network and serving work. Mean time inside the function was 30.12 ms. These results describe the selected fixture. They cannot establish sustained throughput or general accuracy. The older bundle lacks the current kernel resource record. See [retained evidence](../development/rework_release_handoff.md#workload-and-serving-evidence) for training and build limits.
 
 ## HTTP protocol and readback
 

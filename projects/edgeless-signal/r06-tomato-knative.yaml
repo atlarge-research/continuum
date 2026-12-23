@@ -1,0 +1,70 @@
+---
+# Copy this template, supply the r06-local environment and replace both private OCI archive paths.
+# Keep the digests from docs/projects/edgeless-signal.md.
+schema_version: 1
+kind: ContinuumExperiment
+use:
+  environment: r06-local
+  software: k8s-knative135
+run:
+  targets:
+    - infrastructure
+    - software
+    - benchmark
+  registry_refresh: missing
+infrastructure:
+  clusters:
+    - id: controller
+      tier: cloud
+      resources:
+        vms:
+          count: 1
+          spec:
+            cores: 4
+            memory_gb: 8
+            cpu_quota: 1.0
+    - id: workers
+      tier: cloud
+      resources:
+        vms:
+          count: 1
+          spec:
+            cores: 2
+            memory_gb: 2
+            cpu_quota: 1.0
+    - id: publishers
+      tier: endpoint
+      resources:
+        vms:
+          count: 1
+          spec:
+            cores: 1
+            memory_gb: 1
+            cpu_quota: 0.5
+  network:
+    emulation: true
+    wireless_preset: 4g
+    overrides: {}
+benchmark:
+  id: signal
+  type: knative_signal_classification
+  assign_to:
+    match:
+      tier: cloud
+  config:
+    count: 32
+    frequency_hz: 5
+    timeout_seconds: 300
+    min_scale: 1
+    max_scale: 1
+    application_worker_cpu: 1
+    application_worker_memory: 1
+    application_endpoint_cpu: 0.5
+    application_endpoint_memory: 0.5
+    image_pins:
+      function:
+        source_ref: oci-archive:/REPLACE_WITH_PRIVATE_INPUT/function-45d8178.oci.tar@sha256:ab8d1b147c40a0d8501757225bf023f93d16cfacb1705bbeafa574d3b5bae3cf
+        config_digest: sha256:b8c9dac3b79d6e5ffb98847e505061da2b1dfa468e38de504d06648e13111bb0
+      publisher:
+        source_ref: oci-archive:/REPLACE_WITH_PRIVATE_INPUT/publisher-f07bb24.oci.tar@sha256:39f4472c4f1ad95314f31030c47ec901050a3ecbb97b444d661af624e31c0d7f
+        config_digest: sha256:f94d75c2984e586b731ee9d24b260983df9060d00784bddf22653d3b1d4450d0
