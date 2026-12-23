@@ -41,6 +41,8 @@ from tests.unit.pilot_fixtures import PilotCase, SuccessfulBenchmark, pilot_case
 
 
 class PilotExecutionTests(PilotCase):
+    fail_transport_cleanup = False
+
     def test_ordinary_three_legs_derive_reservations_without_receipt_or_config_rewrite(self):
         self.assertEqual(self.benchmark_continuation(
             producer="retained", produce_entries=True, cli=True,
@@ -368,7 +370,10 @@ class PilotExecutionTests(PilotCase):
 
     def test_fresh_phase_completion_binds_original_lock_and_durable_state(self):
         source = self.fresh_case(software=True, delete=False)
-        result = self.invoke(installed_runtime=True, source=source)
+        # Supplying benchmark callbacks must not change the selected phase route.
+        result = self.invoke(source=source)
+        self.assertNotIn('benchmark', self.events)
+        self.assertNotIn('finalize', self.events)
         self.assertEqual(result.phase_completed, 'software')
         self.assertEqual(result.guests, 'intentionally-retained')
         self.assertEqual(result.targets, ('infrastructure', 'software'))
@@ -1587,6 +1592,27 @@ class PilotExecutionTests(PilotCase):
         self.assertEqual(self.record.cleanup, "failed")
         self.assertEqual(str(self.record.primary_failure), "benchmark")
         self.assertEqual(str(self.record.teardown_failure), "teardown")
+
+    def test_changed_fresh_allocation_stops_before_receipt_or_guest_creation(self):
+        """Both launch routes enforce the original reservation before creating a run."""
+        for benchmark in (False, True):
+            with self.subTest(benchmark=benchmark):
+                case = pilot_case(self)
+                source = None if benchmark else case.fresh_case()
+                case.admission = replace(case.admission, reserved_ips=())
+                with self.assertRaisesRegex(ValueError, 'addresses differ'):
+                    case.invoke(source=source)
+                self.assertNotIn('deploy', case.events)
+                self.assertEqual(list(case.evidence.iterdir()), [])
+
+    def test_benchmark_transport_failure_after_teardown_still_reaches_finalizer(self):
+        """The final benchmark result records failures even after guest teardown."""
+        self.fail_transport_cleanup = True
+        with self.assertRaisesRegex(RuntimeError, 'transport cleanup'):
+            self.invoke()
+        self.assertEqual(self.events[-3:], ['teardown', 'close regctl', 'finalize'])
+        self.assertEqual(self.record.cleanup, 'failed')
+        self.assertEqual([name for name, _ in self.record.cleanup_failures], ['regctl'])
 
     def test_pre_yield_launch_failure_is_reported_with_unverified_cleanup(self):
         with self.assertRaisesRegex(RuntimeError, "launch"):

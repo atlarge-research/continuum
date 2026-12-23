@@ -708,10 +708,12 @@ def _trust_artifacts(directory, *, required=False):
 
 
 def _run_phases(
-    experiment, prepared, admission, launch, deployment, directory, run_id, transport,
-    batch, flannel, attest_sshd, run_benchmark, benchmark_success_type, stack, progress,
-    python_installations, *, snapshot=False,
+    prepared, admission, launch, deployment, directory, run_id, transport, batch,
+    declarations, flannel, attest_sshd, run_benchmark, benchmark_success_type, stack,
+    progress, python_installations,
 ):
+    experiment = prepared.experiment
+    snapshot = prepared.plan.targets != _PHASES
     _check_deployment(deployment)
     _snapshot_guest_trust(deployment, directory)
     _snapshot_fresh_network(experiment, admission, deployment, directory)
@@ -725,8 +727,6 @@ def _run_phases(
     if "software" not in prepared.plan.targets:
         return
 
-    declarations = tuple(image for phase in prepared.plan.phases
-                         if phase.phase in prepared.plan.targets for image in phase.images)
     vm_ids = tuple(sorted({vm_id for image in declarations for vm_id in image.target_vm_ids}))
     bound = {guest.vm_id: guest for guest in deployment.bindings}
     targets = {vm_id: bound[vm_id] for vm_id in vm_ids}
@@ -843,85 +843,22 @@ def run_pilot(
             experiment, prepared, admission, repo_root=repo_root, attest_sshd=attest_sshd,
             **handoff,
         )
-    if experiment.run.targets in (("infrastructure",), ("infrastructure", "software")):
-        return _run_fresh_phase_experiment(
-            experiment, prepared, admission, repo_root=repo_root, attest_sshd=attest_sshd,
-            **handoff,
-        )
-    if experiment.run.targets != _PHASES:
-        raise ValueError("pilot does not support the requested retained benchmark phase route")
-    if run_benchmark is None:
+    if experiment.run.targets == _PHASES and run_benchmark is None:
         from modules.benchmarks.execution import BenchmarkExecution
 
         run_benchmark = runtime.run_benchmark
         finalize_result = runtime.finalize_result
         benchmark_success_type = BenchmarkExecution
-    admission = _invocation(admission)
-    _validate_pilot(experiment, prepared, admission)
-    bundle = python_bootstrap.prepare_bundle(
-        admission.guest_python_bundle, admission.guest_python_manifest,
+    return _run_fresh_phase_experiment(
+        experiment, prepared, admission, repo_root=repo_root, attest_sshd=attest_sshd,
+        run_benchmark=run_benchmark, finalize_result=finalize_result,
+        benchmark_success_type=benchmark_success_type, **handoff,
     )
-    scoped_ssh_options(admission.base_path / ".continuum/ssh/known_hosts")
-    flannel = _software_flannel(experiment, admission)
-    if not isinstance(benchmark_success_type, type) or benchmark_success_type.__module__ == "builtins":
-        raise ValueError("pilot requires a concrete benchmark success result type")
-    recipes = _base_recipes(experiment, prepared, admission, repo_root=repo_root)
-    qemu_runtime.validate_request(experiment, base_recipes=recipes, repo_root=repo_root)
 
-    progress = _Progress()
-    directory = None
-    run_id = run_id or uuid4()
-    with ExitStack() as stack:
-        try:
-            transport = _enter_owned(stack, RegctlTransport(admission.regctl), "regctl", progress)
-            batch = preflight_pinned_images(
-                prepared.plan.image_declarations, transport, mode=experiment.run.registry_refresh,
-            )
-            require_cold_blob_budget(
-                batch, max_declared_blob_bytes=admission.max_declared_blob_bytes,
-            )
-            _preflight_registry(admission, prepared)
-            launch = qemu_runtime.prepare(
-                experiment, repo_root=repo_root, base_recipes=recipes, **_owner_options(admission),
-            )
-            if launch.addresses != frozenset(admission.reserved_ips):
-                raise ValueError("planned QEMU addresses differ from the admitted allocation")
-            candidate = admission.evidence_root / run_id.hex
-            candidate.mkdir(mode=0o700)
-            try:
-                validate_registry_invocation(candidate, run_id.hex, admission.registry_port)
-            except (OSError, ValueError):
-                candidate.rmdir()
-                raise
-            directory = candidate
-            write_private_receipt(directory / "experiment_lock.json", prepared.serialized, "lock")
-            _record_invocation(directory, admission)
-            _validate_host(admission)
-            # RUN checks live host allocation again under its account guard before mutation.
-            deployment = _enter_owned(
-                stack,
-                qemu_runtime.deploy(
-                    launch, bridge=admission.bridge, gateway=admission.gateway,
-                    reserved_ips=admission.reserved_ips, libvirt_uid=admission.libvirt_uid,
-                    base_installer=_base_installer(launch, directory, bundle, progress),
-                ),
-                "qemu", progress,
-            )
-            progress.deployment_entered = True
-            python_installations = _workload_python(bundle, deployment, directory, progress)
-            _run_phases(
-                experiment, prepared, admission, launch, deployment, directory, run_id,
-                transport, batch, flannel, attest_sshd, run_benchmark, benchmark_success_type,
-                stack, progress, python_installations,
-            )
-        except BaseException as exc:
-            progress.primary = exc
 
-    _snapshot_final_replay(experiment, admission, directory, progress)
-    if directory is None:
-        if progress.primary is not None:
-            raise progress.primary
-        raise RuntimeError("pilot did not allocate an invocation directory")
+def _finish_fresh_benchmark(prepared, directory, run_id, progress, finalize_result):
+    """Finalize the benchmark after every owner has reported its cleanup outcome."""
+    experiment = prepared.experiment
     cleanup = "verified"
     if progress.cleanup_failures:
         cleanup = "failed"
@@ -1073,9 +1010,29 @@ def _observability_access_hints(experiment, plan, deployment):
                              service, selection.id, port, command)
 
 
-def _run_fresh_phase_experiment(experiment, prepared, admission, *, repo_root, attest_sshd,
-                                run_id=None):
-    """Execute admitted fresh infrastructure and optional software without a benchmark."""
+@contextmanager
+def _fresh_deployment(manager, resources, progress, *, benchmark):
+    """Benchmarks always tear down. Retain phase output only after temporary cleanup."""
+    if benchmark:
+        deployment = _enter_owned(resources, manager, "qemu", progress)
+        progress.deployment_entered = True
+        yield deployment
+        return
+
+    with _producer_deployment(manager, progress) as deployment:
+        try:
+            yield deployment
+        except BaseException as exc:
+            progress.primary = exc
+        resources.close()
+        _raise_retained_failure(progress)
+
+
+def _run_fresh_phase_experiment(
+    experiment, prepared, admission, *, repo_root, attest_sshd, run_id=None,
+    run_benchmark=None, finalize_result=None, benchmark_success_type=None,
+):
+    """Admit and execute the selected phases of a fresh QEMU deployment."""
     admission = _invocation(admission)
     _validate_pilot(experiment, prepared, admission)
     bundle = python_bootstrap.prepare_bundle(
@@ -1083,16 +1040,22 @@ def _run_fresh_phase_experiment(experiment, prepared, admission, *, repo_root, a
     )
     scoped_ssh_options(admission.base_path / ".continuum/ssh/known_hosts")
     flannel = _software_flannel(experiment, admission)
+    benchmark = experiment.run.targets == _PHASES
+    if benchmark and (not isinstance(benchmark_success_type, type)
+                      or benchmark_success_type.__module__ == "builtins"):
+        raise ValueError("pilot requires a concrete benchmark success result type")
     recipes = _base_recipes(experiment, prepared, admission, repo_root=repo_root)
     qemu_runtime.validate_request(experiment, base_recipes=recipes, repo_root=repo_root)
     declarations = tuple(image for phase in prepared.plan.phases
                          if phase.phase in prepared.plan.targets for image in phase.images)
+    needs_registry = benchmark or bool(declarations)
     progress = _Progress()
-    run_id, directory = run_id or uuid4(), None
+    run_id = run_id or uuid4()
+    directory = deployment = None
     with ExitStack() as resources:
         try:
             transport, batch = None, None
-            if declarations:
+            if needs_registry:
                 transport = _enter_owned(resources, RegctlTransport(admission.regctl),
                                          "regctl", progress)
                 batch = preflight_pinned_images(
@@ -1108,7 +1071,7 @@ def _run_fresh_phase_experiment(experiment, prepared, admission, *, repo_root, a
             candidate = admission.evidence_root / run_id.hex
             candidate.mkdir(mode=0o700)
             try:
-                if declarations:
+                if needs_registry:
                     validate_registry_invocation(candidate, run_id.hex, admission.registry_port)
             except (OSError, ValueError):
                 candidate.rmdir()
@@ -1117,23 +1080,18 @@ def _run_fresh_phase_experiment(experiment, prepared, admission, *, repo_root, a
             write_private_receipt(directory / "experiment_lock.json", prepared.serialized, "lock")
             _record_invocation(directory, admission)
             _validate_host(admission)
-            with _producer_deployment(qemu_runtime.deploy(
+            manager = qemu_runtime.deploy(
                 launch, bridge=admission.bridge, gateway=admission.gateway,
                 reserved_ips=admission.reserved_ips, libvirt_uid=admission.libvirt_uid,
                 base_installer=_base_installer(launch, directory, bundle, progress),
-            ), progress) as deployment:
-                try:
-                    installations = _workload_python(bundle, deployment, directory, progress)
-                    _run_phases(
-                        experiment, prepared, admission, launch, deployment, directory, run_id,
-                        transport, batch, flannel, attest_sshd, None, None, resources, progress,
-                        installations, snapshot=True,
-                    )
-                except BaseException as exc:
-                    progress.primary = exc
-                # Includes Regctl: every temporary resource closes before success retention.
-                resources.close()
-                _raise_retained_failure(progress)
+            )
+            with _fresh_deployment(manager, resources, progress, benchmark=benchmark) as deployment:
+                installations = _workload_python(bundle, deployment, directory, progress)
+                _run_phases(
+                    prepared, admission, launch, deployment, directory, run_id, transport, batch,
+                    declarations, flannel, attest_sshd, run_benchmark, benchmark_success_type,
+                    resources, progress, installations,
+                )
         except BaseException as exc:
             if progress.primary is None:
                 progress.primary = exc
@@ -1141,7 +1099,16 @@ def _run_fresh_phase_experiment(experiment, prepared, admission, *, repo_root, a
     if directory is None:
         if progress.primary is not None:
             raise progress.primary
-        raise RuntimeError("phase leg did not allocate an invocation directory")
+        raise RuntimeError("fresh run did not allocate an invocation directory")
+    if benchmark:
+        return _finish_fresh_benchmark(prepared, directory, run_id, progress, finalize_result)
+
+    return _finish_fresh_phase(prepared, directory, run_id, progress, deployment)
+
+
+def _finish_fresh_phase(prepared, directory, run_id, progress, deployment):
+    """Report a fresh nonbenchmark result after cleanup and guest verification."""
+    experiment = prepared.experiment
     temporary_failures = [name for name, _ in progress.cleanup_failures
                           if name in {"regctl", "registry", "forwards"}]
     temporary_uncertain = [name for name in progress.uncertain_resources
