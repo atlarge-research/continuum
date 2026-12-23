@@ -30,9 +30,17 @@ For the reviewed common-only, stock Kubernetes 1.27 and stock Kubernetes 1.35 so
 
 ## Prepared classroom seed
 
-The [course importer](../../projects/course/prepare_seed.py) accepts the private schema 2 donor built at `360b2dca` under seed policy 3. Use a two-cloud stock Focal Kubernetes 1.27.0 configuration matching the baked registry `127.0.0.1:5000` and timezone `/usr/share/zoneinfo/Etc/UTC`. Use a matching host or build cold if those inputs differ. Obtain `COURSE_DONOR_SHA256` through a trusted channel independent of the copy. Keep the four donor files together in a private directory, the owner’s runtime workspace empty and the private output separate.
+For the [MPI lesson](../projects/mpi-classroom.md), give each allocation its own approved account, VM addresses, runtime workspace and private results. Reserve two guest addresses and one base address per allocation even on a cache hit. Agree on access and teardown with the instructor before provisioning. Run on a [prepared local QEMU host](../guides/smoke_runner_isolation.md#setup-and-verification) with Docker and the pinned registry image.
 
-The importer checks the receipt, original file hashes, relative backing filename and destination recipe. It copies the disks without rebasing, checks the copies and publishes the cache. The normal CLI creates fresh workload overlays and keys. Check cache use, login and Kubernetes readiness separately. [Selected source evidence](../development/rework_release_handoff.md#classroom-and-monitoring)
+From the repository root, prepare three files in `/absolute/private`, replacing that path throughout with your private input directory.
+
+1. Copy the [two-VM case](../../configs/experiments/smoke/software_k8s_two_vm.yaml) to `experiment.yaml`. Set `cores: 4` and `memory_gb: 16` in the VM spec. Keep both targets. Set `use.environment` to `./environment.yaml` and `use.software` to `./software.yaml`.
+2. Copy the [Focal environment](../../configs/profiles/environment/local-qemu.yaml) to `environment.yaml`. Under `provider.config` keep `delete_on_exit: false`. Set [your host and network inputs](../guides/configuration_reference.md#configure-the-qemu-environment), including absolute paths to both guest Python files, `regctl` and `flannel_manifest`. Use an empty workspace under a writable parent on the same filesystem.
+3. Copy the [stock Kubernetes profile](../../configs/profiles/software/k8s.yaml) to `software.yaml`. Add only `image_pins` and `flannel_manifest_sha256` from the [KubeEdge profile](../../configs/profiles/software/kubeedge-endpoint-runtime.yaml) to the `config` of `k8s-main`. Keep Kubernetes 1.27.0.
+
+The [optional importer](../../projects/course/prepare_seed.py) accepts the sealed schema 2 donor from `360b2dca` under seed policy 3. It requires the baked registry `127.0.0.1:5000` and timezone `/usr/share/zoneinfo/Etc/UTC`. Set `provider.config.registry_port` to `5000` only when free and serialize registry use across accounts. If the baked inputs differ, skip import and build cold on an available port. Use a fresh workspace if a previous attempt left files.
+
+Keep the four donor files together in a private directory. Obtain `COURSE_DONOR_SHA256` from the instructor independently of the copy. The importer checks original hashes, relative backing filename and destination recipe, copies without rebasing and verifies the copies before publishing the cache.
 
 ```bash
 python3 -m projects.course.prepare_seed /absolute/private/experiment.yaml \
@@ -41,8 +49,16 @@ python3 -m projects.course.prepare_seed /absolute/private/experiment.yaml \
     --os-image /absolute/private/donor/ubuntu2004.qcow2 \
     --base-image /absolute/private/donor/course-base.qcow2 \
     --ready-marker /absolute/private/donor/original-ready.meta.json \
-    --output-dir /absolute/private/results
+    --output-dir /absolute/private/import-results
 ```
+
+Check `course-import.json` in the new invocation directory for `status: cache_published`. Launch with the same configuration for either route.
+
+```bash
+python3 continuum.py /absolute/private/experiment.yaml --output-dir /absolute/private/results
+```
+
+Require exit zero and `phase_leg.json` with `phase_completed: software` and `guests: intentionally-retained`. Verify actual cache use on the prepared route, fresh overlays and keys, student SSH access to the host and both guests, and two Ready nodes. After admitting the second allocation recheck the first cluster, disk bindings and access. The VMs stay live for class. Arrange [authorized cleanup](runtime_execution_pipeline.md#continuation-and-cleanup) against the exact UUIDs and disks after the lesson. [Source and tested limits](../development/rework_release_handoff.md#classroom-and-monitoring)
 
 ## Limits
 
