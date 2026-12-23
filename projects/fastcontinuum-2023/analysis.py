@@ -5,7 +5,7 @@
 import argparse
 import csv
 from dataclasses import asdict
-import hashlib
+from functools import partial
 import importlib.util
 import io
 import json
@@ -41,10 +41,22 @@ HTTP_METRICS = {'http_round_trip_ms', 'service_ms', 'endpoint_achieved_hz_mean',
 LOCAL_METRICS = {'local_processing_ms':'processing_ns', 'local_latency_ms':'latency_ns'}
 
 
-_INPUT_SPEC = importlib.util.spec_from_file_location(
-    'fast_inputs', Path(__file__).with_name('inputs.py'))
-_INPUTS = importlib.util.module_from_spec(_INPUT_SPEC)
-_INPUT_SPEC.loader.exec_module(_INPUTS)
+def _sibling(name):
+    path = Path(__file__).with_name(name + '.py')
+    spec = importlib.util.spec_from_file_location('fast_' + name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_INPUTS = _sibling('inputs')
+_SELECTION = _sibling('selection')
+read_json = _SELECTION.read_json
+digest = _SELECTION.digest
+_contained = _SELECTION.contained
+pinned_json = _SELECTION.pinned_json
+producer_binding = _SELECTION.producer_binding
+workload_data = _SELECTION.workload_data
 
 
 def experiment_bytes(identity):
@@ -55,27 +67,6 @@ def experiment_bytes(identity):
     if identity.startswith('r02-f06-'):
         path = path.parents[1] / 'ccgrid-2023' / path.name
     return path.read_bytes()
-
-
-def _unique(pairs):
-    value = {}
-    for key, item in pairs:
-        if key in value:
-            raise ValueError(f"Duplicate JSON key: {key}")
-        value[key] = item
-    return value
-
-
-def read_json(raw):
-    """Reject duplicate keys and nonfinite constants before trusting a receipt."""
-    def reject(value):
-        raise ValueError(f"Nonfinite JSON constant: {value}")
-    return json.loads(raw, object_pairs_hook=_unique, parse_constant=reject)
-
-
-def digest(raw):
-    """Return the raw hexadecimal SHA-256 convention used by producer receipts."""
-    return hashlib.sha256(raw).hexdigest()
 
 
 def catalog():
@@ -320,220 +311,6 @@ def metric_values(metadata, rows, metric, *, clock_evidence=None):
     return values
 
 
-def _contained(root, relative):
-    path = Path(relative)
-    if (not isinstance(relative, str) or path.is_absolute() or ".." in path.parts
-        or not path.parts or path.as_posix() != relative):
-        raise ValueError("Selected path must be relative and contained")
-    current = Path(root).absolute()
-    for part in path.parts:
-        current = current / part
-        if current.is_symlink():
-            raise ValueError("Selected path symlinks are forbidden")
-    return current
-
-
-def _pinned_bytes(root, reference, *, max_bytes=None):
-    current = _contained(root, reference["path"])
-    if not current.is_file():
-        raise ValueError("Receipt is not a regular file")
-    with current.open("rb") as stream:
-        raw = stream.read() if max_bytes is None else stream.read(max_bytes + 1)
-    if max_bytes is not None and len(raw) > max_bytes:
-        raise ValueError("Selected receipt exceeds its byte bound")
-    if digest(raw) != reference["sha256"]:
-        raise ValueError("Receipt SHA-256 differs")
-    return raw
-
-
-def pinned_json(root, reference):
-    """A selection pins every external receipt; paths must be regular, never links."""
-    return read_json(_pinned_bytes(root, reference))
-
-
-def _input_file(files, name):
-    record = files[name]
-    if (set(record) != {"sha256", "size", "mode"} or record["mode"] != "0644"
-        or type(record["size"]) is not int or record["size"] < 1
-        or not isinstance(record["sha256"], str) or len(record["sha256"]) != 64
-        or set(record["sha256"]) - set("0123456789abcdef")):
-        raise ValueError("Invalid producer input file fingerprint")
-    return {"sha256": record["sha256"], "size": record["size"]}
-
-
-def _producer_inputs(root, reference, expected, observed, role, *, program_path=None):
-    """Admit the copied raw manifest for flower inputs or preserve explicit historical identity."""
-    files = expected["files"]
-    if "input_set" not in expected:
-        if (observed.get("input_set", "historical-unversioned") != "historical-unversioned"
-            or "asset_manifest_sha256" in expected or "asset_manifest_sha256" in observed
-            or "asset_manifest" in reference):
-            raise ValueError("Contradictory historical producer input identity")
-        identity, manifest_sha = "historical-imagenet60-unversioned", None
-        required = ({f"src/images/ILSVRC2012_val_{i:08d}.JPEG" for i in range(1, 61)}
-                    if role == "publisher" else {"src/model.tflite", "src/labels.txt"})
-        if not required <= set(files):
-            raise ValueError("Producer model/data/source inventory is incomplete")
-        if role == "publisher" and {
-            name for name in files if name.startswith("src/images/")
-        } != required:
-            raise ValueError("Historical producer photo inventory differs")
-    else:
-        assets = Path(__file__).resolve().parents[2] / "application/image_classification/src/assets"
-        policy_raw = (assets / "inputs.json").read_bytes()
-        policy = read_json(policy_raw)
-        identity, manifest_sha = policy["input_set"], digest(policy_raw)
-        if (identity != "tensorflow-flower60-ccby2-mobilenet-v1-1.0-224-v1"
-            or expected["input_set"] != identity or observed.get("input_set") != identity
-            or expected.get("asset_manifest_sha256") != manifest_sha
-            or observed.get("asset_manifest_sha256") != manifest_sha):
-            raise ValueError("Unknown or contradictory versioned producer input identity")
-        raw = _pinned_bytes(root, reference["asset_manifest"], max_bytes=len(policy_raw))
-        fingerprint = _input_file(files, "src/classification-inputs.json")
-        if (raw != policy_raw or reference["asset_manifest"]["sha256"] != manifest_sha
-            or fingerprint != {"sha256": manifest_sha, "size": len(raw)}):
-            raise ValueError("Producer raw asset manifest differs")
-        if role == "publisher":
-            images = policy["photos"]["images"]
-            required = {image["context_path"] for image in images}
-            if (len(images) != 60 or len(required) != 60
-                or {name for name in files if name.startswith("src/images/")} != required):
-                raise ValueError("Producer flower photo inventory differs")
-            for image in images:
-                if _input_file(files, image["context_path"]) != {
-                    "sha256": image["sha256"], "size": image["bytes"],
-                }:
-                    raise ValueError("Producer flower photo fingerprint differs")
-            notice = (assets / "flower60.NOTICE.txt").read_bytes()
-            if _input_file(files, "src/flower60.NOTICE.txt") != {
-                "sha256": digest(notice), "size": len(notice),
-            }:
-                raise ValueError("Producer flower notice differs")
-        else:
-            required = {"src/model.tflite", "src/labels.txt"}
-            for source in policy["model_labels"]["sources"]:
-                name = "model.tflite" if source["kind"] == "model" else "labels.txt"
-                if _input_file(files, "src/" + name) != {
-                    "sha256": source["member_sha256"], "size": source["bytes"],
-                }:
-                    raise ValueError("Producer model/label fingerprint differs")
-    return {"input_set": identity, "asset_manifest_sha256": manifest_sha,
-            "data": {name: _input_file(files, name) for name in sorted(required)},
-            "program": _input_file(files, program_path or f"src/{role}.py"),
-            "notice": _input_file(files, "src/flower60.NOTICE.txt")
-            if role == "publisher" and manifest_sha is not None else None}
-
-
-def _combined_producer_inputs(root, reference, expected, observed):
-    """Require the versioned photo/model union and both packaged notice families."""
-    if 'input_set' not in expected:
-        raise ValueError('Combined producers require versioned licensed inputs')
-    assets = Path(__file__).resolve().parents[2] / 'application/image_classification/src/assets'
-    policy = read_json((assets / 'inputs.json').read_bytes())
-    notice_files = policy['model_labels']['notice_binding']['files']
-    required = {'src/combined.py', 'src/model.tflite', 'src/labels.txt',
-                'src/flower60.NOTICE.txt',
-                *('src/notices/' + notice['path'] for notice in notice_files)}
-    if not required <= set(expected['files']):
-        raise ValueError('Combined program, model or notice inventory is incomplete')
-    photos = _producer_inputs(root, reference, expected, observed, 'publisher',
-                              program_path='src/combined.py')
-    model = _producer_inputs(root, reference, expected, observed, 'subscriber',
-                             program_path='src/combined.py')
-    notices = {'src/flower60.NOTICE.txt': photos['notice']}
-    for notice in notice_files:
-        name = 'src/notices/' + notice['path']
-        raw = (assets / notice['path']).read_bytes()
-        pin = {'sha256': notice['sha256'], 'size': notice['bytes']}
-        if ({'sha256': digest(raw), 'size': len(raw)} != pin
-            or _input_file(expected['files'], name) != pin):
-            raise ValueError('Combined model/label notice fingerprint differs')
-        notices[name] = pin
-    return {'input_set': photos['input_set'],
-            'asset_manifest_sha256': photos['asset_manifest_sha256'],
-            'data': {**photos['data'], **model['data']},
-            'program': photos['program'], 'notices': notices}
-
-
-def producer_binding(root, references, observed_images):
-    """Bind fixed workload recipes; backend queue/pause images retain separate qualification."""
-    # Receipt admission is one conjunctive identity check, not fallback alternatives.
-    # pylint: disable=too-many-boolean-expressions
-    roles = {image['role'] for image in observed_images}
-    http = 'function' in roles
-    combined = roles == {'combined'}
-    allowed = ({'combined'} if combined else
-               {'function', 'publisher', 'queue-proxy', 'pause'} if http else
-               {'publisher', 'subscriber'})
-    if not roles <= allowed:
-        raise ValueError('Unknown or mixed classification producer families')
-    if combined and len(observed_images) != 1:
-        raise ValueError('Combined producer requires exactly one native image')
-    workload_roles = {'function', 'publisher'} if http else allowed
-    images = [image for image in observed_images if image['role'] in workload_roles]
-    if (set(references) != {image['role'] for image in images}
-        or http and set(references) != workload_roles):
-        raise ValueError("Missing producer source/model/data receipt")
-    inputs = {}
-    for role, reference in references.items():
-        if role not in workload_roles:
-            raise ValueError("Unsupported classification producer role")
-        build_role = 'http_publisher' if http and role == 'publisher' else role
-        expected = pinned_json(root, reference["expected"])
-        observed = pinned_json(root, reference["observed"])
-        if (expected["kind"] != "ContinuumClassificationBuildInputs"
-            or observed["kind"] != "ContinuumClassificationBuildObservation"
-            or expected["schema_version"] != 1 or observed["schema_version"] != 1
-            or type(expected["schema_version"]) is not int
-            or type(observed["schema_version"]) is not int
-            or expected["role"] != build_role or observed["role"] != build_role
-            or expected["platform"] != "linux/amd64"
-            or observed["status"] != "observed"
-            or observed["expected_sha256"] != reference["expected"]["sha256"]
-            or expected["producer_git"]["revision"] != reference["producer_revision"]
-            or expected["files"] != reference["files"]):
-            raise ValueError("Producer source/model/data receipt differs")
-        if combined:
-            inputs[role] = _combined_producer_inputs(root, reference, expected, observed)
-        elif http:
-            prefix = 'src/application/image_classification/src/'
-            program = prefix + ('knative_function.py' if role == 'function'
-                                 else 'knative_publisher.py')
-            protocol = prefix + 'knative_protocol.py'
-            if ('input_set' not in expected or program not in expected['files']
-                or protocol not in expected['files']):
-                raise ValueError('HTTP producers require versioned inputs and packaged sources')
-            asset_role = 'subscriber' if role == 'function' else 'publisher'
-            inputs[role] = _producer_inputs(root, reference, expected, observed, asset_role,
-                                             program_path=program)
-            inputs[role]['protocol'] = _input_file(expected['files'], protocol)
-        else:
-            inputs[role] = _producer_inputs(root, reference, expected, observed, role)
-        for image in (image for image in images if image["role"] == role):
-            if any(observed["image"][key] != image[key]
-                   for key in ("manifest_digest", "config_digest")):
-                raise ValueError("Producer image differs from observed leaf/config")
-    generations = {(value["input_set"], value["asset_manifest_sha256"]) for value in inputs.values()}
-    if len(generations) != 1:
-        raise ValueError("incompatible_workload_input_cohort: producer generations differ")
-    identity, manifest_sha = next(iter(generations))
-    return {"input_set": identity, "asset_manifest_sha256": manifest_sha,
-            "producers": inputs}
-
-
-def workload_data(identity):
-    """Compare admitted photo/model fingerprints while retaining family provenance elsewhere."""
-    producers = identity['producers']
-    if set(producers) == {'combined'}:
-        data = producers['combined']['data']
-    elif set(producers) == {'publisher', 'subscriber'}:
-        data = {**producers['publisher']['data'], **producers['subscriber']['data']}
-    else:
-        raise ValueError('Endpoint scaling producer family differs')
-    return {'input_set': identity['input_set'],
-            'asset_manifest_sha256': identity['asset_manifest_sha256'], 'data': data}
-
-
 def _case_lock(directory, result):
     """Replay the same bytes whose digest is bound to the selected run."""
     if 'experiment.lock' not in result['artifacts']:
@@ -545,7 +322,7 @@ def _case_lock(directory, result):
     return replay_lock(decode_json(raw.decode('utf-8')), label=str(path))
 
 
-def _local_case_settings(directory, result, case, selected):
+def _local_case_settings(directory, result, case, protocol, direct):
     """Replay declared local policy and each literal source setting without physical promotion."""
     # Keep the complete fixed ownership/policy predicates visible, as in the native executor.
     # pylint: disable=too-many-locals,too-many-boolean-expressions
@@ -570,7 +347,9 @@ def _local_case_settings(directory, result, case, selected):
         'network_emulation':network.emulation, 'wireless_preset':network.wireless_preset,
         'netperf':provider.config.get('netperf', True), 'frequency_hz':options['frequency'],
         'duration_seconds':options['duration']}
-    if canonical_json(selected) != canonical_json(policy) or network.overrides:
+    if direct:
+        protocol.setdefault('local_policy', policy)
+    if canonical_json(protocol['local_policy']) != canonical_json(policy) or network.overrides:
         raise ValueError('Local declared policy differs from the closed lock')
     source = case['source_declarations']['infrastructure']
     if (source.get('provider','qemu') != 'qemu'
@@ -824,6 +603,30 @@ def _configured_case_lock(directory, result, case, protocol):
     return experiment, plan
 
 
+def _stable_images(images):
+    fields = ('role', 'vm_id', 'manifest_digest', 'config_digest')
+    return [{field: image[field] for field in fields} for image in images]
+
+
+def _observed_protocol(case, result, metadata):
+    """Use the first native deployment as the common settings for all repetitions."""
+    images = result['observed_images']
+    if (case['study'], case['figure']) == ('CCGRID', 6):
+        images = _stable_images(images)
+    options = result['resolved_inputs']
+    protocol = {'case': case['case'], 'source_sha256': case['current_source_SHA256'],
+                'decisions': case['required_decisions'], 'resolved_inputs': options,
+                'placements': result['placements'], 'observed_images': images}
+    if case.get('backend') == 'knative':
+        protocol['selected_protocol'] = case['selected_protocol']
+    elif case.get('backend') != 'local_combined':
+        processes = paired_runtime.worker_processes(options)
+        protocol.update(expected_component_counts=metadata['expected_component_counts'],
+                        configured_demand=metadata['configured_demand'],
+                        worker_processes=case['target']['workers'] * processes)
+    return protocol
+
+
 def _check_run_inputs(result, protocol, case):
     """Keep deployment-dependent registry paths and ports out of the three-run protocol."""
     for key in ('resolved_inputs', 'placements', 'observed_images'):
@@ -831,58 +634,63 @@ def _check_run_inputs(result, protocol, case):
         if canonical_json(result[key]) == selected:
             continue
         if key == 'observed_images' and (case.get('study'), case.get('figure')) == ('CCGRID', 6):
-            fields = ('role', 'vm_id', 'manifest_digest', 'config_digest')
-            images = [{field: image[field] for field in fields} for image in result[key]]
-            if canonical_json(images) == selected:
+            if canonical_json(_stable_images(result[key])) == selected:
                 continue
         raise ValueError(f'Selected protocol differs: {key}')
 
 
-def _run(root, selection, protocol, metrics, case):
-    if case.get('backend') == 'knative' and set(metrics) - HTTP_METRICS:
-        raise ValueError('Unknown HTTP metric family')
-    local = case.get('backend') == 'local_combined'
-    if local and set(metrics) - set(LOCAL_METRICS):
-        raise ValueError('Unknown local metric family')
-    # Every independent field must agree with source and native observation counts.
+def _worker_counts(directory, result, workers, publishers, count, *, authenticated):
+    """Require the observed groups and per-worker completions to match the deployment."""
+    if len(workers) <= 1:
+        return {'subscriber': count * len(publishers)}
+    if len(publishers) % len(workers):
+        raise ValueError('Publisher count does not form equal worker groups')
+    per_worker = len(publishers) // len(workers)
+    worker_ids = sorted(image['vm_id'] for image in workers)
+    publisher_ids = sorted(image['vm_id'] for image in publishers)
+    groups = read_json((directory / result['artifacts']['groups.json']['path']).read_bytes())
+    exact_groups = [{'worker_vm_id': vm_id,
+                     'publisher_vm_ids': publisher_ids[index * per_worker:
+                                                       (index + 1) * per_worker]}
+                    for index, vm_id in enumerate(worker_ids)]
+    if authenticated is None:
+        raise ValueError('Grouped case requires its experiment lock')
+    experiment, plan = authenticated
+    paired = any(vm.tier == 'endpoint' and vm.vm_id in experiment.benchmark.assigned_vm_ids
+                 for vm in experiment.infrastructure.resources)
+    if paired:
+        if groups.get('backend') != 'paired_endpoint_docker':
+            raise ValueError('Paired native backend differs from the closed lock')
+        _, pairs, declarations, _ = paired_runtime.planned_pairs(experiment, plan)
+        if (sorted(worker for worker, _ in pairs) != worker_ids
+            or sorted(publisher for _, publisher in pairs) != publisher_ids):
+            raise ValueError('Paired native participants differ from the closed lock')
+        for image in (*workers, *publishers):
+            declared = declarations[image['role']]
+            if (image['manifest_digest'] != declared.source_digest
+                or image['config_digest'] != declared.expected_config_digest):
+                raise ValueError('Paired native image differs from the closed lock')
+        exact_groups = [{'worker_vm_id': worker, 'publisher_vm_ids': [publisher]}
+                        for worker, publisher in pairs]
+    elif groups.get('backend') is not None:
+        raise ValueError('Cloud group backend differs from the closed lock')
+    if (type(groups['schema_version']) is not int or groups['schema_version'] != 1
+        or json.dumps(groups['groups'], sort_keys=True) !=
+            json.dumps(exact_groups, sort_keys=True)
+        or groups['start_policy'] !=
+            'all brokers ready, then sequential publisher starts before any wait'):
+        raise ValueError('Native worker group mapping differs from the selected topology')
+    worker_counts = {f'subscriber.{vm_id}': count * per_worker for vm_id in worker_ids}
+    if any(result['counts'].get(name + '.processed') != expected_count
+           for name, expected_count in worker_counts.items()):
+        raise ValueError('Native per-worker completion counts differ')
+    return worker_counts
+
+
+def _check_mqtt(directory, result, metadata, protocol, case):
+    """Check nominal demand, participants and actual completion counts."""
     # pylint: disable=too-many-boolean-expressions
-    directory = _contained(root, selection["directory"])
-    if digest((directory / "result.json").read_bytes()) != selection["result_sha256"]:
-        raise ValueError("Selected result SHA-256 differs")
-    http = case.get('backend') == 'knative'
-    rows = ()
-    if local:
-        result, metadata, rows = local_measurements.read_measurements(directory)
-    elif http:
-        result, metadata = read_knative_measurements(directory)
-    else:
-        result, metadata, rows = read_measurements(directory)
-    if result["run_id"] != selection["run_id"]:
-        raise ValueError("Selected run identity differs")
-    evidence = pinned_json(root, selection["evidence"])
-    if (evidence["run_id"] != result["run_id"]
-        or evidence["result_sha256"] != selection["result_sha256"]
-        or evidence["lock_sha256"] != result["lock_sha256"]
-        or canonical_json(evidence["protocol"]) != canonical_json(protocol)):
-        raise ValueError("Case/protocol/run/lock evidence differs")
-    _check_run_inputs(result, protocol, case)
     configured = _uses_configured_lock(case)
-    if configured:
-        placements = result["placements"]
-        if (len({row["runtime_node"] for row in placements}) != len(placements)
-            or any(row["runtime_node"] != row["guest_name"].replace("_", "")
-                   for row in placements)):
-            raise ValueError("Guest names must map to distinct matching runtime nodes")
-    if local:
-        _local_case_settings(directory, result, case, protocol['local_policy'])
-        inputs = producer_binding(root,selection['producers'],result['observed_images'])
-        return _local_observations(metadata,rows,metrics,inputs)
-    if http:
-        if protocol['selected_protocol'] != case['selected_protocol']:
-            raise ValueError('Selected HTTP study protocol differs')
-        _http_case_settings(directory, result, case)
-        inputs = producer_binding(root, selection['producers'], result['observed_images'])
-        return _http_observations(metadata, metrics, inputs)
     expected = metadata["expected_component_counts"]
     if canonical_json(expected) != canonical_json(protocol["expected_component_counts"]):
         raise ValueError("Count protocol differs")
@@ -926,48 +734,8 @@ def _run(root, selection, protocol, metrics, case):
     elif authenticated is None and 'application_worker_processes' in result['resolved_inputs']:
         raise ValueError('Explicit paired worker processes require an authenticated closed lock')
     count = frequency * duration
-    worker_counts = {'subscriber': count * len(publishers)}
-    if len(workers) > 1:
-        if len(publishers) % len(workers):
-            raise ValueError('Publisher count does not form equal worker groups')
-        per_worker = len(publishers) // len(workers)
-        worker_ids = sorted(image['vm_id'] for image in workers)
-        publisher_ids = sorted(image['vm_id'] for image in publishers)
-        groups = read_json((directory / result['artifacts']['groups.json']['path']).read_bytes())
-        exact_groups = [{'worker_vm_id': vm_id,
-                         'publisher_vm_ids': publisher_ids[index * per_worker:(index + 1) * per_worker]}
-                        for index, vm_id in enumerate(worker_ids)]
-        if authenticated is None:
-            raise ValueError('Grouped case requires its experiment lock')
-        experiment, plan = authenticated
-        paired = any(vm.tier == 'endpoint' and vm.vm_id in experiment.benchmark.assigned_vm_ids
-                     for vm in experiment.infrastructure.resources)
-        if paired:
-            if groups.get('backend') != 'paired_endpoint_docker':
-                raise ValueError('Paired native backend differs from the closed lock')
-            _, pairs, declarations, _ = paired_runtime.planned_pairs(experiment, plan)
-            if (sorted(worker for worker, _ in pairs) != worker_ids
-                or sorted(publisher for _, publisher in pairs) != publisher_ids):
-                raise ValueError('Paired native participants differ from the closed lock')
-            for image in (*workers, *publishers):
-                declared = declarations[image['role']]
-                if (image['manifest_digest'] != declared.source_digest
-                    or image['config_digest'] != declared.expected_config_digest):
-                    raise ValueError('Paired native image differs from the closed lock')
-            exact_groups = [{'worker_vm_id': worker, 'publisher_vm_ids': [publisher]}
-                            for worker, publisher in pairs]
-        elif groups.get('backend') is not None:
-            raise ValueError('Cloud group backend differs from the closed lock')
-        if (type(groups['schema_version']) is not int or groups['schema_version'] != 1
-            or json.dumps(groups['groups'], sort_keys=True) !=
-                json.dumps(exact_groups, sort_keys=True)
-            or groups['start_policy'] !=
-                'all brokers ready, then sequential publisher starts before any wait'):
-            raise ValueError('Native worker group mapping differs from the selected topology')
-        worker_counts = {f'subscriber.{vm_id}': count * per_worker for vm_id in worker_ids}
-        if any(result['counts'].get(name + '.processed') != expected_count
-               for name, expected_count in worker_counts.items()):
-            raise ValueError('Native per-worker completion counts differ')
+    worker_counts = _worker_counts(directory, result, workers, publishers, count,
+                                   authenticated=authenticated)
     exact_counts = {**worker_counts,
                     **{f"publisher.{image['vm_id']}": count for image in publishers}}
     if expected != exact_counts:
@@ -976,6 +744,56 @@ def _run(root, selection, protocol, metrics, case):
         or any(result["counts"].get(f"publisher.{image['vm_id']}.{direction}") != count
                for image in publishers for direction in ("sent", "received"))):
         raise ValueError("Functional completion counts differ")
+
+
+def _run(root, selection, protocol, metrics, case, *, direct=False):
+    if case.get('backend') == 'knative' and set(metrics) - HTTP_METRICS:
+        raise ValueError('Unknown HTTP metric family')
+    local = case.get('backend') == 'local_combined'
+    if local and set(metrics) - set(LOCAL_METRICS):
+        raise ValueError('Unknown local metric family')
+    directory = _contained(root, selection["directory"])
+    if digest(_SELECTION.file_bytes(directory, 'result.json')) != selection["result_sha256"]:
+        raise ValueError("Selected result SHA-256 differs")
+    http = case.get('backend') == 'knative'
+    rows = ()
+    if local:
+        result, metadata, rows = local_measurements.read_measurements(directory)
+    elif http:
+        result, metadata = read_knative_measurements(directory)
+    else:
+        result, metadata, rows = read_measurements(directory)
+    if result["run_id"] != selection["run_id"]:
+        raise ValueError("Selected run identity differs")
+    if direct:
+        if not protocol:
+            protocol.update(_observed_protocol(case, result, metadata))
+    else:
+        evidence = pinned_json(root, selection["evidence"])
+        if (evidence["run_id"] != result["run_id"]
+            or evidence["result_sha256"] != selection["result_sha256"]
+            or evidence["lock_sha256"] != result["lock_sha256"]
+            or canonical_json(evidence["protocol"]) != canonical_json(protocol)):
+            raise ValueError("Case/protocol/run/lock evidence differs")
+    _check_run_inputs(result, protocol, case)
+    if _uses_configured_lock(case):
+        placements = result["placements"]
+        if (len({row["runtime_node"] for row in placements}) != len(placements)
+            or any(row["runtime_node"] != row["guest_name"].replace("_", "")
+                   for row in placements)):
+            raise ValueError("Guest names must map to distinct matching runtime nodes")
+    if local:
+        _local_case_settings(directory, result, case, protocol, direct)
+        inputs = producer_binding(root,selection['producers'],result['observed_images'])
+        return _local_observations(metadata,rows,metrics,inputs)
+    if http:
+        if protocol['selected_protocol'] != case['selected_protocol']:
+            raise ValueError('Selected HTTP study protocol differs')
+        _http_case_settings(directory, result, case)
+        inputs = producer_binding(root, selection['producers'], result['observed_images'])
+        return _http_observations(metadata, metrics, inputs)
+    _check_mqtt(directory, result, metadata, protocol, case)
+    demand = metadata["configured_demand"]
     inputs = producer_binding(root, selection["producers"], result["observed_images"])
     values, unavailable = {}, {}
     for metric in metrics:
@@ -1002,13 +820,19 @@ def _run(root, selection, protocol, metrics, case):
             "limitations": metadata["limitations"]}
 
 
+def _protocol_digest(protocol):
+    return digest(json.dumps(protocol, sort_keys=True, separators=(',', ':')).encode())
+
+
 def analyze(selection, root, *, case_catalog=None):
     """Account for every case; never turn missing or unsupported data into zero."""
     case_catalog = catalog() if case_catalog is None else case_catalog
     known = {case["case"]: case for case in case_catalog["cases"]}
-    if selection["schema_version"] != 1:
+    if type(selection["schema_version"]) is not int or selection["schema_version"] not in (1, 2):
         raise ValueError("Unknown selection schema")
-    if set(selection["cases"]) - set(known):
+    direct = selection["schema_version"] == 2
+    read_run = partial(_run, direct=True) if direct else _run
+    if not isinstance(selection["cases"], dict) or set(selection["cases"]) - set(known):
         raise ValueError("Unknown selected cases")
     report = {"schema_version": 1, "study": case_catalog["study"], "policy": POLICY,
               "scope": "Case status covers selected observations only. "
@@ -1025,34 +849,38 @@ def analyze(selection, root, *, case_catalog=None):
         report["cases"].append(record)
         if identity not in selection["cases"]:
             continue
-        chosen = selection["cases"][identity]
         record.update(status="incomplete", reasons=[])
         try:
-            protocol = chosen["protocol"]
-            canonical = json.dumps(protocol, sort_keys=True, separators=(",", ":")).encode()
-            if digest(canonical) != chosen["protocol_sha256"]:
-                raise ValueError("Protocol SHA-256 differs")
-            if (protocol["case"] != identity
-                or protocol["source_sha256"] != case["current_source_SHA256"]
-                or protocol["decisions"] != case["required_decisions"]):
-                raise ValueError("Case/source/explicit override policy differs")
-            repetitions = chosen["repetitions"]
+            if direct:
+                runs = _SELECTION.direct_runs(root, selection, case)
+                metrics = _SELECTION.figure_metrics(case)
+                protocol = {}
+                repetitions = len(runs)
+            else:
+                chosen = selection["cases"][identity]
+                runs, metrics = chosen["runs"], chosen["metrics"]
+                protocol, repetitions = chosen["protocol"], chosen["repetitions"]
+                if _protocol_digest(protocol) != chosen["protocol_sha256"]:
+                    raise ValueError("Protocol SHA-256 differs")
+                if (protocol["case"] != identity
+                    or protocol["source_sha256"] != case["current_source_SHA256"]
+                    or protocol["decisions"] != case["required_decisions"]):
+                    raise ValueError("Case/source/explicit override policy differs")
             if case.get('backend') == 'knative' and repetitions != 1:
                 raise ValueError('HTTP study selects one fresh deployment per cell')
             if case.get("published_runs", repetitions) != repetitions:
                 raise ValueError("Published repetition count differs")
-            runs = chosen["runs"]
             aggregate_runs([(run["run_id"], 0) for run in runs], repetitions)
             ids = {run["run_id"] for run in runs}
             if ids & seen:
                 raise ValueError("Duplicate run identity across cases")
             seen.update(ids)
-            metrics = chosen["metrics"]
             allowed = (set(LOCAL_METRICS) if family == 'local_combined' else
                        HTTP_METRICS if family == 'http' else set(METRICS) | {'load_percent'})
             if (not metrics or len(set(metrics)) != len(metrics) or set(metrics) - allowed):
                 raise ValueError("Unknown, missing or duplicate selected metrics")
-            values = [(run["run_id"], _run(root, run, protocol, metrics, case)) for run in runs]
+            values = [(run["run_id"], read_run(root, run, protocol, metrics, case))
+                      for run in runs]
             if _endpoint_scaling(case):
                 matched = family == 'local_combined' or _processes_match(
                     protocol, protocol['resolved_inputs'])
@@ -1064,14 +892,15 @@ def analyze(selection, root, *, case_catalog=None):
             record["selected_runs"] = [{key: run[key] for key in
                                         ("run_id", "directory", "result_sha256", "evidence")}
                                        for run in runs]
-            record["protocol_sha256"] = chosen["protocol_sha256"]
+            record["protocol_sha256"] = _protocol_digest(protocol)
             record['protocol'] = protocol
             record['run_metrics'] = {run_id: value['metrics'] for run_id, value in values}
             record["native_series"] = {run_id: value["series"] for run_id, value in values}
             record["recorder_windows"] = {run_id: value["recorder_windows"]
                                           for run_id, value in values}
             record['limitations'] = {run_id: value['limitations'] for run_id, value in values}
-            record["input_identities"] = {run_id: value["input_identity"] for run_id, value in values}
+            record["input_identities"] = {run_id: value["input_identity"]
+                                          for run_id, value in values}
             identities = {json.dumps(value["input_identity"], sort_keys=True, separators=(",", ":"))
                           for _run_id, value in values}
             for _run_id, value in values:
@@ -1107,6 +936,12 @@ def analyze(selection, root, *, case_catalog=None):
                 record["status"] = "complete"
         except (ValueError, KeyError, TypeError, OSError) as exc:
             record["reasons"].append(str(exc))
+    _check_cohorts(report, selection, cohorts)
+    return report
+
+
+def _check_cohorts(report, selection, cohorts):
+    """Keep incompatible workload inputs out of the same comparison."""
     report['input_cohorts'] = {}
     for family in {row['measurement_family'] for row in report['cases']
                    if row['case'] in selection['cases']}:
@@ -1126,10 +961,9 @@ def analyze(selection, root, *, case_catalog=None):
         report['input_cohorts'][family] = cohort
     report['input_cohort'] = (next(iter(report['input_cohorts'].values()))
                               if len(report['input_cohorts']) == 1 else None)
-    return report
 
 
-def _write_artifact_pair(output_dir, artifacts):
+def write_artifact_pair(output_dir, artifacts):
     """Write a pair exclusively in a fresh directory, rolling back failed writes."""
     output_dir = Path(output_dir)
     output_dir.mkdir()
@@ -1245,7 +1079,7 @@ def render_breakdown(report, output_dir, *, case_catalog=None):
     pdf = io.BytesIO()
     figure.savefig(pdf, format='pdf')
     data = {'study': report['study'], 'figure': number, 'cases': rows, 'method': note, 'ddof': 0}
-    _write_artifact_pair(output_dir, [
+    write_artifact_pair(output_dir, [
         (f'figure{number}.pdf', pdf.getvalue()),
         (f'figure{number}-values.json', json.dumps(data, indent=2, allow_nan=False).encode())])
 
@@ -1273,11 +1107,10 @@ def render_endpoint_scaling(report, output_dir, *, case_catalog=None):
         source, protocol = sources[identity], record['protocol']
         local = source.get('backend') == 'local_combined'
         expected_family = 'local_combined' if local else 'mqtt'
-        canonical = json.dumps(protocol, sort_keys=True, separators=(',', ':')).encode()
         if (record.get('configured_case_lock_replayed') is not True
             or record.get('observations_complete') is not True or family != expected_family
             or record['input_identity'] != cohorts[family]
-            or digest(canonical) != record['protocol_sha256']
+            or _protocol_digest(protocol) != record['protocol_sha256']
             or protocol['case'] != identity
             or protocol['source_sha256'] != source['current_source_SHA256']
             or protocol['decisions'] != source['required_decisions']
@@ -1389,7 +1222,7 @@ def render_endpoint_scaling(report, output_dir, *, case_catalog=None):
     figure.subplots_adjust(bottom=.26, right=.86)
     pdf = io.BytesIO()
     figure.savefig(pdf, format='pdf', metadata={'Subject': qualification})
-    _write_artifact_pair(output_dir, (
+    write_artifact_pair(output_dir, (
         ('EndpointScaling_load_development.pdf', pdf.getvalue()),
         ('EndpointScaling_load_development.json', serialized.encode('utf-8'))))
 
@@ -1410,10 +1243,10 @@ def render_figure6(report, output_dir):
     for record in sorted(records, key=lambda row: expected[row['case']][::-1]):
         identity = record['case']
         source, protocol = sources[identity], record['protocol']
-        canonical = json.dumps(protocol, sort_keys=True, separators=(',', ':')).encode()
         if (record.get('configured_case_lock_replayed') is not True
             or record.get('measurement_family') != 'mqtt' or record['input_identity'] != cohort
-            or digest(canonical) != record['protocol_sha256'] or protocol['case'] != identity
+            or _protocol_digest(protocol) != record['protocol_sha256']
+            or protocol['case'] != identity
             or protocol['source_sha256'] != source['current_source_SHA256']
             or protocol['decisions'] != source['required_decisions']
             or not record.get('selected_runs') or not record.get('limitations')):
@@ -1472,7 +1305,7 @@ def render_figure6(report, output_dir):
     figure.subplots_adjust(bottom=.22)
     pdf = io.BytesIO()
     figure.savefig(pdf, format='pdf', metadata={'Subject': qualification})
-    _write_artifact_pair(output_dir, (
+    write_artifact_pair(output_dir, (
         ('LatencyCPUVariation_development.pdf', pdf.getvalue()),
         ('LatencyCPUVariation_development.json', serialized.encode('utf-8'))))
 
@@ -1546,7 +1379,7 @@ def render_figure7(report, output_dir):
     figure.subplots_adjust(bottom=.24)
     pdf = io.BytesIO()
     figure.savefig(pdf, format='pdf', metadata={'Subject': qualification})
-    _write_artifact_pair(output_dir, (('figure7.pdf', pdf.getvalue()),
+    write_artifact_pair(output_dir, (('figure7.pdf', pdf.getvalue()),
                                      ('figure7-values.json', table_json.encode('utf-8'))))
 
 

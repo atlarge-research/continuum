@@ -2,7 +2,7 @@
 
 [Source and YAML](../../projects/ccgrid-2023) · [Paper](https://atlarge-research.com/pdfs/2023-ccgrid-refarch.pdf) · [Citation](README.md#citation) · [Study requirements](../development/reproduction_inventory.md) · [Development evidence and capacity](../development/rework_release_handoff.md#fast-and-ccgrid)
 
-The [catalog](../../projects/ccgrid-2023/cases.json) binds the paper and 17 workflows to historical (`6879a42630a9f1d4ea6904c3236d93b5febb3e9f`) and maintained sources. Original images and numerical equivalence remain unresolved. The [reader](../../projects/ccgrid-2023/analysis.py) uses the [FAST selection, receipts, native verification and statistics](fastcontinuum-2023.md#run-the-offline-reader). Empty selection `{"schema_version": 1, "cases": {}}` reports 17 missing cases. The CLI returns 0 for a successfully rendered figure with complete observations for its cases. A report without a figure requires all 17 cases and a prepared Figure 8 model to return 0. Check missing or incomplete observations in the report on exit 2. Choose fresh paths, one render option per invocation, separate from the report.
+The [catalog](../../projects/ccgrid-2023/cases.json) binds the paper and 17 workflows to historical (`6879a42630a9f1d4ea6904c3236d93b5febb3e9f`) and maintained sources. Original images and numerical equivalence remain unresolved. The [reader](../../projects/ccgrid-2023/analysis.py) uses the [FAST selection, receipts, native verification and statistics](fastcontinuum-2023.md#run-the-offline-reader). Empty selection `{"schema_version": 2, "cases": {}}` reports 17 missing cases. The CLI returns 0 for a successfully rendered figure with complete observations for its cases. A report without a figure requires all 17 cases and a prepared Figure 8 model to return 0. Check missing or incomplete observations in the report on exit 2. Choose fresh paths, one render option per invocation, separate from the report.
 
 ```sh
 PYTHONPATH=. python3 -B projects/ccgrid-2023/analysis.py selection.json report.json
@@ -14,7 +14,7 @@ Before collection, declare metrics, decisions and repetitions. Only Figure 6 has
 
 ## Figure 6 deployment inputs
 
-Use **three distinct complete deployments per case**. Allocate each deployment simultaneously. Disable both CPU pinning and netperf, use 4g and delete on exit. Select `rtt_ms` and `service_ms`. To vary registry paths or ports across runs, retain just `role`, `vm_id`, `manifest_digest` and `config_digest` for each entry of `protocol.observed_images` in result order. Keep all original image fields in each result. The reader checks the participants and image pins against each deployment’s lock.
+Use **three distinct complete deployments per case**. Allocate each deployment simultaneously. Disable both CPU pinning and netperf, use 4g and delete on exit. In the [selection](fastcontinuum-2023.md#selection-and-receipts), list all three result directories under the same case ID. The reader selects `rtt_ms` and `service_ms`, checks participants and image pins against each lock and permits different registry paths or ports across deployments.
 
 | Input | [Archived source](https://github.com/atlarge-research/continuum/tree/6879a42630a9f1d4ea6904c3236d93b5febb3e9f/configuration/experiment_large_deployments) | Selected deployment |
 | --- | --- | --- |
@@ -45,7 +45,7 @@ PYTHONPATH=. python3 -B projects/ccgrid-2023/analysis.py selection.json report.j
 
 ## Figure 7 endpoint scaling inputs
 
-Use the [FAST Figure 5 mapping and renderer](fastcontinuum-2023.md#figure-5-endpoint-scaling-inputs). Keep the `r01-f05-*` experiment identity in the lock and the corresponding `r02-f07-*` identity in the protocol. Retain all nine cases from the [main driver](https://github.com/atlarge-research/continuum/blob/6879a42630a9f1d4ea6904c3236d93b5febb3e9f/scripts/replicate_paper.py#L157-L159). Only the [smaller GCP driver](https://github.com/atlarge-research/continuum/blob/269e64834c93883127afc071a21220066ed4c445/scripts/replicate_paper.py#L141-L143) omitted the two eight-publisher cases. Enable pinning and 4g, with netperf off for local only. Share runs between studies only when source, protocol, repetitions, timing definitions, images, data, effective settings and links match. Within each report require distinct run IDs.
+Use the [FAST Figure 5 mapping and renderer](fastcontinuum-2023.md#figure-5-endpoint-scaling-inputs). Keep the `r01-f05-*` experiment identity in the lock and the corresponding `r02-f07-*` identity in `cases`. Retain all nine cases from the [main driver](https://github.com/atlarge-research/continuum/blob/6879a42630a9f1d4ea6904c3236d93b5febb3e9f/scripts/replicate_paper.py#L157-L159). Only the [smaller GCP driver](https://github.com/atlarge-research/continuum/blob/269e64834c93883127afc071a21220066ed4c445/scripts/replicate_paper.py#L141-L143) omitted the two eight-publisher cases. Enable pinning and 4g, with netperf off for local only. Share runs between studies only when source, protocol, repetitions, timing definitions, images, data, effective settings and links match. Within each report require distinct run IDs.
 
 ```sh
 python3 continuum.py /path/to/private/r01-f05-edge-ep2.yaml --output-dir /path/to/private/ccgrid-results
@@ -68,7 +68,7 @@ python3 continuum.py /path/to/private/r02-f08-offload.yaml --output-dir /path/to
 PYTHONPATH=. python3 -B projects/ccgrid-2023/analysis.py selection.json report.json --figure8-dir /path/to/fresh/figure8
 ```
 
-Inspect `figure8_preparation` in the report. Require complete metrics, agreement with each authenticated lock and equal photo/model fingerprints across combined and MQTT producers. Keep program and image identities distinct. Mismatches leave reasons and no coordinates.
+Select all four inputs with `combined`, `publisher` and `subscriber` receipts. Inspect `figure8_preparation` in the report. Require complete metrics, agreement with each authenticated lock and equal photo/model fingerprints across combined and MQTT producers. Keep program and image identities distinct. Mismatches leave reasons and no coordinates.
 
 | Input | Required metrics | Use |
 | --- | --- | --- |

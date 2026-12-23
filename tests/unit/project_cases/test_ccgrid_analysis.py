@@ -321,7 +321,6 @@ class CcgridAnalysisTests(unittest.TestCase):
         # pylint: disable=protected-access
         report = {'study': 'CCGRID', 'cases': [], 'policy': 'fixture equal run weighting',
                   'catalog_sha256': 'f' * 64}
-        selection = {'cases': {}}
         policies = {}
         for name, metrics in (
                 ('local', {'local_processing_ms': 900, 'local_latency_ms': 950}),
@@ -343,26 +342,27 @@ class CcgridAnalysisTests(unittest.TestCase):
                                          'program': 'subscriber'}})
             inputs = {'input_set': 'fixture', 'asset_manifest_sha256': 'd' * 64,
                       'producers': producers}
+            raw = json.dumps({'run_id': name}).encode()
             report['cases'].append({'case': identity, 'figure': 8, 'status': 'complete',
                 'observations_complete': True, 'metrics': {key: {'mean': value, 'runs': 1}
                     for key, value in metrics.items()}, 'input_identity': inputs,
                 'input_identities': {name: inputs}, 'selected_runs': [{'run_id': name,
-                    'directory': name, 'result_sha256': 'a' * 64,
+                    'directory': name, 'result_sha256': hashlib.sha256(raw).hexdigest(),
                     'evidence': {'path': name + '.json', 'sha256': 'b' * 64}}],
-                'protocol_sha256': name, 'limitations': {name: ['fixture limits']}})
-            raw = json.dumps({'run_id': 'fixture'}).encode()
-            selection['cases'][identity] = {'protocol': {}, 'runs': [{'directory': name,
-                'run_id': 'fixture', 'result_sha256': hashlib.sha256(raw).hexdigest()}]}
+                'protocol': {}, 'protocol_sha256': name, 'limitations': {name: ['fixture limits']}})
             policies[identity] = {'frequency_hz': 5, 'endpoint_cores': 1,
                 'endpoint_quota': 0.5, 'worker_cores': 2, 'worker_quota': 0.75,
                 'publishers': 2, 'bandwidth_mbps': 8}
-        directory = mock.MagicMock()
-        (directory / 'result.json').read_bytes.return_value = raw
-        with mock.patch.object(self.analysis._FAST, '_contained', return_value=directory), \
+        with tempfile.TemporaryDirectory() as home, \
              mock.patch.object(self.analysis, '_model_settings',
                                side_effect=lambda _directory, _result, identity, _protocol:
                                policies[identity]):
-            prepared = self.analysis._prepare_figure8(report, selection, '.')
+            bundles = Path(home)
+            for record in report['cases']:
+                name = record['selected_runs'][0]['run_id']
+                (bundles / name).mkdir()
+                (bundles / name / 'result.json').write_text(json.dumps({'run_id': name}))
+            prepared = self.analysis._prepare_figure8(report, bundles)
             self.assertEqual(prepared['status'], 'prepared')
             self.assertEqual(prepared['coefficients'], {
                 'local_processing_seconds': 0.1, 'offload_worker_service_seconds': 0.05,
@@ -379,7 +379,7 @@ class CcgridAnalysisTests(unittest.TestCase):
                 root = Path(temporary)
                 output = root / 'figure8'
                 source = root / 'selection.json'
-                source.write_text(json.dumps(selection))
+                source.write_text('{}')
                 with mock.patch.object(self.analysis, 'analyze', return_value=report):
                     self.assertEqual(self.analysis.main([str(source), str(root / 'report.json'),
                         '--figure8-dir', str(output)]), 0)
@@ -425,15 +425,15 @@ class CcgridAnalysisTests(unittest.TestCase):
                 self.assertFalse((Path(temporary) / 'invalid').exists())
             report['cases'][-1]['input_identity']['producers']['subscriber']['data'][
                 'src/model.tflite']['sha256'] = 'e' * 64
-            incompatible = self.analysis._prepare_figure8(report, selection, '.')
+            incompatible = self.analysis._prepare_figure8(report, bundles)
             self.assertEqual(incompatible['status'], 'incomplete')
             self.assertFalse(incompatible['model_coordinates'])
             self.assertIn('fingerprints differ', incompatible['reasons'][0])
-            selection['cases']['r02-f08-local']['runs'][0]['result_sha256'] = '0' * 64
-            changed_result = self.analysis._prepare_figure8(report, selection, '.')
+            report['cases'][0]['selected_runs'][0]['result_sha256'] = '0' * 64
+            changed_result = self.analysis._prepare_figure8(report, bundles)
             self.assertIn('Selected result SHA-256 differs', changed_result['reasons'][0])
             report['cases'][0]['observations_complete'] = False
-            incomplete = self.analysis._prepare_figure8(report, selection, '.')
+            incomplete = self.analysis._prepare_figure8(report, bundles)
             self.assertFalse(incomplete['coefficients'])
             self.assertIn('Required native metrics incomplete', incomplete['reasons'][0])
 
@@ -562,7 +562,8 @@ class CcgridAnalysisTests(unittest.TestCase):
         """The repeat rule is enforced by the reader, not just catalog prose."""
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            selected, chosen = selection_fixture(root, load_project("fastcontinuum-2023"))
+            selected, chosen = selection_fixture(
+                root, load_project("fastcontinuum-2023"), flower=True)
             case = next(c for c in self.analysis.catalog()["cases"] if c["figure"] == 6)
             chosen["protocol"].update(case=case["case"],
                                        source_sha256=case["current_source_SHA256"],
@@ -574,6 +575,16 @@ class CcgridAnalysisTests(unittest.TestCase):
             report = self.analysis.analyze(selected, root)
             record = next(c for c in report["cases"] if c["case"] == case["case"])
             self.assertIn("Published repetition count differs", record["reasons"])
+
+            run, = chosen['runs']
+            sources = run['producers']
+            selection = {'schema_version': 2, 'cases': {case['case']: [run['directory']]},
+                         'asset_manifest': sources['publisher']['asset_manifest']['path'],
+                         'producers': {role: {k: ref[k]['path'] for k in ('expected', 'observed')}
+                                       for role, ref in sources.items()}}
+            report = self.analysis.analyze(selection, root)
+            record = next(c for c in report['cases'] if c['case'] == case['case'])
+            self.assertIn('Published repetition count differs', record['reasons'])
 
     def test_report_requires_figure8_preparation_even_with_complete_cases(self):
         """Complete observations can still leave the model inputs incompatible."""

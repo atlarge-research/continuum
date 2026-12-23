@@ -87,7 +87,7 @@ def payload_mbps(mean_payload_bytes, frequency):
 def analyze(selection, root):
     """Use the same safe loader and completeness policy, with this project's cases."""
     report = _FAST.analyze(selection, root, case_catalog=catalog())
-    report['figure8_preparation'] = _prepare_figure8(report, selection, root)
+    report['figure8_preparation'] = _prepare_figure8(report, root)
     return report
 
 
@@ -163,27 +163,23 @@ def _workload_data(identity):
     return _FAST.workload_data(identity)
 
 
-def _prepare_figure8(report, selection, root):
+def _prepare_figure8(report, root):
     """Prepare coefficients and A/B coordinates only from admitted native case records."""
     # pylint: disable=protected-access,too-many-locals
     prepared = {'status': 'incomplete', 'reasons': [], 'observations': {},
                 'coefficients': {}, 'model_coordinates': {},
                 'qualification': 'The model uses configured resource and link limits.'}
     records = {row['case']: row for row in report['cases'] if row['figure'] == 8}
-    required = {'r02-f08-local': {'local_processing_ms', 'local_latency_ms'},
-                'r02-f08-local-normalize': {'local_processing_ms'},
-                'r02-f08-offload': {'service_ms', 'preparation_ms', 'rtt_ms'},
-                'r02-f08-offload-normalize': {'service_ms', 'preparation_ms', 'payload_bytes'}}
+    required = _FAST._SELECTION.MODEL_METRICS
     policies = {}
     for identity, metrics in required.items():
         record = records[identity]
         try:
             if (not record.get('observations_complete')
-                or not metrics <= record['metrics'].keys()):
+                or not set(metrics) <= record['metrics'].keys()):
                 raise ValueError('Required native metrics incomplete')
-            chosen = selection['cases'][identity]
             settings = []
-            for run in chosen['runs']:
+            for run in record['selected_runs']:
                 directory = _FAST._contained(root, run['directory'])
                 raw = (directory / 'result.json').read_bytes()
                 if _FAST.digest(raw) != run['result_sha256']:
@@ -191,7 +187,7 @@ def _prepare_figure8(report, selection, root):
                 result = _FAST.read_json(raw)
                 if result['run_id'] != run['run_id']:
                     raise ValueError('Selected run identity differs')
-                settings.append(_model_settings(directory, result, identity, chosen['protocol']))
+                settings.append(_model_settings(directory, result, identity, record['protocol']))
             if not settings or any(value != settings[0] for value in settings):
                 raise ValueError('Figure 8 configured repetition policies differ')
             policies[identity] = settings[0]
@@ -346,21 +342,8 @@ def render_figure8(report, output_dir):
     figure.subplots_adjust(bottom=.2, left=.16)
     png = io.BytesIO()
     figure.savefig(png, format='png', dpi=150, metadata={'Description': qualification})
-    output_dir = Path(output_dir)
-    output_dir.mkdir()
-    created = []
-    try:
-        for name, content in (('figure8.png', png.getvalue()),
-                              ('figure8-values.json', serialized.encode('utf-8'))):
-            path = output_dir / name
-            with path.open('xb') as stream:
-                created.append(path)
-                stream.write(content)
-    except OSError:
-        for path in created:
-            path.unlink()
-        output_dir.rmdir()
-        raise
+    _FAST.write_artifact_pair(output_dir, (
+        ('figure8.png', png.getvalue()), ('figure8-values.json', serialized.encode('utf-8'))))
 
 
 def main(argv=None):

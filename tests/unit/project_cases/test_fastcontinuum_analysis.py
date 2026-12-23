@@ -40,6 +40,88 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
     def setUp(self):
         self.analysis = load_project("fastcontinuum-2023")
 
+    @staticmethod
+    def direct_selection(identity, run):
+        """Select saved files by path without copying protocol data or receipt hashes."""
+        producers = run['producers']
+        return {'schema_version': 2, 'cases': {identity: [run['directory']]},
+                'asset_manifest': next(iter(producers.values()))['asset_manifest']['path'],
+                'producers': {role: {kind: refs[kind]['path'] for kind in ('expected', 'observed')}
+                              for role, refs in producers.items()}}
+
+    def test_direct_selection_replays_local_and_mqtt_observations(self):
+        """The saved bundles and build receipts reproduce both original metric sets."""
+        for identity in ('r01-f04-qemu-endpoint', 'r01-f05-cloud-ep1'):
+            with self.subTest(case=identity), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                if identity.endswith('-endpoint'):
+                    legacy, chosen, _ = local_selection_fixture(
+                        root, self.analysis, case_id=identity)
+                else:
+                    legacy, chosen = selection_fixture(root, self.analysis, flower=True,
+                                                       case_id=identity)
+                original = self.analysis.analyze(legacy, root)
+                reference = next(row for row in original['cases'] if row['case'] == identity)
+                run, = chosen['runs']
+                (root / run['evidence']['path']).unlink()
+                selection = self.direct_selection(identity, run)
+                report = self.analysis.analyze(selection, root)
+                record = next(row for row in report['cases'] if row['case'] == identity)
+                self.assertEqual(record['status'], 'complete', record['reasons'])
+                self.assertEqual(record['metrics'], reference['metrics'])
+                selected, = record['selected_runs']
+                self.assertEqual(selected['result_sha256'], run['result_sha256'])
+                result = json.loads((root / run['directory'] / 'result.json').read_bytes())
+                evidence = selected['evidence']
+                self.assertEqual(evidence['lock_sha256'], result['lock_sha256'])
+                for role, refs in run['producers'].items():
+                    for kind in ('expected', 'observed'):
+                        self.assertEqual(evidence['producers'][role][kind], refs[kind])
+
+    def test_direct_selection_keeps_invalid_runs_visible(self):
+        """A missing file, mismatched producer or repeated run ID leaves a visible gap."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _, chosen = selection_fixture(root, self.analysis, flower=True)
+            identity = chosen['protocol']['case']
+            run, = chosen['runs']
+            selection = self.direct_selection(identity, run)
+            bundle = root / run['directory']
+
+            def check_incomplete():
+                report = self.analysis.analyze(selection, root)
+                record = next(row for row in report['cases'] if row['case'] == identity)
+                self.assertEqual(record['status'], 'incomplete')
+                self.assertTrue(record['reasons'])
+                self.assertFalse(record['metrics'])
+
+            shutil.copytree(bundle, root / 'copy')
+            selection['cases'][identity].append('copy')
+            check_incomplete()
+            selection['cases'][identity].pop()
+            original_open = Path.open
+            saved = root / 'saved.json'
+
+            def checked_open(path, *args, **kwargs):
+                self.assertNotEqual(path.resolve(), saved)
+                return original_open(path, *args, **kwargs)
+
+            for path in (root / selection['producers']['publisher']['observed'],
+                         bundle / 'samples.csv', bundle / 'result.json'):
+                with self.subTest(missing=path.name):
+                    path.rename(saved)
+                    try:
+                        check_incomplete()
+                        if path.name == 'result.json':
+                            path.symlink_to(saved)
+                            with mock.patch.object(Path, 'open', checked_open):
+                                check_incomplete()
+                    finally:
+                        saved.replace(path)
+            repin_producer(root, run, 'publisher', lambda _value: None,
+                lambda value: value['image'].update(config_digest='sha256:' + '0' * 64))
+            check_incomplete()
+
     def test_combined_producer_binds_both_asset_families_and_all_notices(self):
         """One combined producer must carry sixty photos, two model inputs and seven notices."""
         with tempfile.TemporaryDirectory() as temporary:
@@ -958,7 +1040,8 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
         experiment['benchmark']['config']['max_scale'] = 5
         observed_pins = copy.deepcopy(experiment['benchmark']['config']['image_pins'])
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary) / 'bundle'
+            root.mkdir()
             for name, value in (('experiment', experiment), ('environment', environment),
                                 ('software', software)):
                 (root / (name + '.yaml')).write_text(yaml.safe_dump(value))
@@ -990,8 +1073,13 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
                     evidence.update(result_sha256=self.analysis.digest(raw), protocol=protocol)
                     evidence_raw = json.dumps(evidence).encode()
                     (root / 'evidence.json').write_bytes(evidence_raw)
+                    run, _ = http_producer_fixture(root.parent)
+                    for image in result['observed_images']:
+                        repin_producer(root.parent, run, image['role'], lambda _value: None,
+                            lambda value, image=image: value.update(image={
+                                key: image[key] for key in ('manifest_digest', 'config_digest')}))
                     selected = {'directory': root.name, 'result_sha256': self.analysis.digest(raw),
-                        'run_id': result['run_id'], 'producers': {}, 'evidence': {
+                        'run_id': result['run_id'], 'producers': run['producers'], 'evidence': {
                             'path': root.name + '/evidence.json',
                             'sha256': self.analysis.digest(evidence_raw)}}
                     measured = {'publishers': {'2': {'round_trip_ns': [2_000_000] * 150,
@@ -1000,13 +1088,21 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
                         'controller_elapsed_ns': 31_000_000_000}
                     with mock.patch.object(self.analysis, 'read_knative_measurements',
                                            return_value=(result, measured)) as native, \
-                         mock.patch.object(self.analysis, 'producer_binding', return_value={}), \
                          mock.patch.object(self.analysis, 'read_measurements') as mqtt:
                         observed = self.analysis._run(root.parent, selected, protocol,
                                                       ['http_round_trip_ms'], case)
-                    native.assert_called_once()
+                        native.assert_called_once()
+                        direct = self.direct_selection(case['case'], selected)
+                        producers = direct['producers']
+                        producers['http_publisher'] = producers.pop('publisher')
+                        report = self.analysis.analyze(direct, root.parent)
                     mqtt.assert_not_called()
                     self.assertEqual(observed['metrics']['http_round_trip_ms'], 2)
+                    row = next(row for row in report['cases'] if row['case'] == case['case'])
+                    self.assertEqual(row['status'], 'complete', row['reasons'])
+                    self.assertEqual(set(row['metrics']), self.analysis.HTTP_METRICS)
+                    self.assertEqual(row['metrics']['http_round_trip_ms']['mean'], 2)
+                    self.assertIn('publisher', row['selected_runs'][0]['evidence']['producers'])
             check(reporting=True)
             spec = experiment['infrastructure']['clusters'][1]['resources']['vms']['spec']
             for field, wrong in (('cores', 4), ('memory_gb', 4), ('cpu_quota', .5)):

@@ -8,7 +8,7 @@ The [catalog](../../projects/fastcontinuum-2023/cases.json) binds the paper PDF,
 
 From the repository root, choose a fresh report path. For a plot, choose one render option below and a fresh directory under an existing parent separate from the report. [CCGRID](ccgrid-2023.md) uses the same reader.
 
-The report lists every case. `complete` means the selected observations are available and passed the reader’s checks. Check physical placement, applied limits and links separately. The CLI returns 0 for a successfully rendered figure with complete observations for its cases. Without a figure it checks the full catalog. Missing or incomplete cases in scope give exit 2 on a written report. For example, `{"schema_version": 1, "cases": {}}` reports 80 missing cases. Each renderer also requires the specific metrics listed below. If a render fails before writing the report, rerun without the render option to inspect the reasons.
+The report lists every case. `complete` means the selected observations are available and passed the reader’s checks. Check physical placement, applied limits and links separately. The CLI returns 0 for a successfully rendered figure with complete observations for its cases. Without a figure it checks the full catalog. Missing or incomplete cases in scope give exit 2 on a written report. For example, `{"schema_version": 2, "cases": {}}` reports 80 missing cases. Each renderer also requires the specific metrics listed below. If a render fails before writing the report, rerun without the render option to inspect the reasons.
 
 ```sh
 PYTHONPATH=. python3 -B projects/fastcontinuum-2023/analysis.py selection.json report.json
@@ -18,14 +18,25 @@ PYTHONPATH=. python3 -B -m unittest tests.unit.project_cases.test_fastcontinuum_
 
 ### Selection and receipts
 
-Choose the study protocol, metrics and repetitions **before** collection. Keep that decision and the observations that fill the following fields. See the [reader](../../projects/fastcontinuum-2023/analysis.py) and [fixture builders](../../tests/unit/fast_fixtures.py) for exact shapes.
+Choose cases and repetitions before collection. Put `selection.json` in a private directory with the [build receipts and packaged input manifest](../applications/image_classification.md) and complete result directories. Each listed directory contains `result.json` and its artifacts, including the experiment lock. Keep all paths relative to the selection, with no symlinks or parent traversal.
 
-1. Map each catalog ID under `cases` to `protocol`, `protocol_sha256`, `repetitions`, `metrics` and `runs`. Hash the UTF-8 bytes of `json.dumps(protocol, sort_keys=True, separators=(",", ":"))` as raw SHA-256 hex. Use a nonempty metric list without duplicates.
-2. In `protocol` use the exact `case`, `source_sha256` from `current_source_SHA256` and `decisions` from `required_decisions`. Match `resolved_inputs`, `placements` and `observed_images` to every result. For MQTT add `expected_component_counts`, `configured_demand` and total positive integer `worker_processes` across all workers. Verify duration, frequency, concurrency, group and marginal counts. For HTTP substitute the catalog’s `selected_protocol` for those three MQTT fields. Local uses `local_policy` instead.
-3. Each run has a distinct `run_id` across the report, `directory`, raw hex `result_sha256`, `evidence` and `producers`. Receipt references contain `path` and raw hex `sha256`. Use contained paths relative to the selection, without symlinks or parent traversal. The evidence JSON binds `run_id`, `result_sha256`, `lock_sha256` and `protocol`. Require verified portable artifacts, accepted completion and successful teardown.
-4. Map each workload role in `producers` to `expected` and `observed` receipt references, `producer_revision` and complete expected `files`. For each licensed flower role also provide `asset_manifest` as a `path` and raw `sha256` reference to the exact packaged `src/classification-inputs.json` bytes. Require equality with [the tracked manifest](../../application/image_classification/src/assets/inputs.json). Omit that field for unversioned historical inputs. Match `ContinuumClassificationBuildInputs` to `ContinuumClassificationBuildObservation` by hash, platform, source, role, files and actual leaf/config. Authenticate authorship independently. Verify image use, effective kernel limits, links, backend and cleanup in each simultaneous deployment.
+```json
+{
+  "schema_version": 2,
+  "asset_manifest": "build/combined/src/classification-inputs.json",
+  "producers": {
+    "combined": {"expected": "build/combined/expected.json", "observed": "build/combined/observed.json"}
+  },
+  "cases": {
+    "r01-f04-qemu-endpoint": ["runs/local-unpinned"],
+    "r01-f05-endpoint-local": ["runs/local-pinned"]
+  }
+}
+```
 
-Use [classification inputs and notices](../applications/image_classification.md). Bind publisher photos and subscriber model/labels with their sources. Combined binds both sets, `src/combined.py`, the flower notice and six model/label notices. HTTP binds `knative_function.py` or `knative_publisher.py` plus `knative_protocol.py` in each packaged component. The logical HTTP publisher uses the `http_publisher` receipt. Combined and HTTP require the licensed fixture. Keep pause and queue-proxy under separate backend review. Photo set equality leaves unsorted MQTT send order unknown. HTTP checks manifest order. Compare `input_cohorts` by family. Incompatible identities invalidate that family and mixed reports set legacy `input_cohort` to null.
+Use your actual paths. Each list gives the distinct deployments for that case. Add `publisher` and `subscriber` under `producers` for MQTT, `http_publisher` and `function` for Knative, each with its own `expected` and `observed` paths. Use the same licensed photo and model inputs. The [reader](../../projects/fastcontinuum-2023/selection.py) chooses metrics by figure, reads the settings from the first deployment, checks subsequent runs against them and records hashes in the report. Verify the origin of the files independently. A hash calculated during analysis identifies the bytes read.
+
+Keep earlier version 1 selections with their protocol, run and producer receipts intact. The reader still checks their pinned hashes. Within a report, run IDs must be unique and each measurement family must have compatible inputs. The MQTT photo set leaves send order unknown. HTTP checks manifest order. Check pause and queue-proxy separately for Knative.
 
 ### Metrics and limits
 
@@ -121,26 +132,9 @@ Share this mapping with [CCGRID Figure 7](ccgrid-2023.md#figure-7-endpoint-scali
 | [r01-f05-edge-ep8](../../projects/fastcontinuum-2023/r01-f05-edge-ep8.yaml) | `r02-f07-edge-ep8` | `edge_endpoint8.cfg` |
 | [r01-f05-endpoint-local](../../projects/fastcontinuum-2023/r01-f05-endpoint-local.yaml) | `r02-f07-endpoint-local` | `endpoint1.cfg` |
 
-For every repetition include the portable `experiment.lock` artifact. Both studies use the FAST benchmark ID in the lock. Keep the selected study ID in the protocol and its evidence. The reader checks the configured VM sizes, placement, network, application, image references and digests before marking the lock replayed. A wrong interpreter count withholds load and the plot. Independent RTT and service measurements can remain available. Verify effective resources and links separately.
+For every repetition include the portable `experiment.lock` artifact. Both studies use the FAST benchmark ID in the lock. Use the selected study ID in `cases`. The reader checks the configured VM sizes, placement, network, application, image references and digests before marking the lock replayed. A wrong interpreter count withholds load and the plot. Independent RTT and service measurements can remain available. Verify effective resources and links separately.
 
-For local, match `protocol.local_policy` exactly to the closed lock and literal archive settings. Record selected values for omissions. Figure 5 uses the following policy. The earlier unpinned pilot with emulation disabled cannot stand in for it.
-
-```json
-{
-  "vm_cores": 1,
-  "vm_memory_gib": 1.0,
-  "vm_cpu_quota": 0.5,
-  "application_cpu_millicores": 1000,
-  "application_memory_bytes": 1073741824,
-  "cpu_pin": true,
-  "guest_release": "22.04",
-  "network_emulation": true,
-  "wireless_preset": "4g",
-  "netperf": false,
-  "frequency_hz": 5,
-  "duration_seconds": 300
-}
-```
+For the local Figure 5 case, pin the 1-vCPU, 1-GiB VM at quota 0.5. Use Jammy with 4g emulation enabled and netperf disabled. Give the combined application 1 CPU and 1 GiB and run at 5 Hz for 300 seconds. The earlier unpinned pilot with emulation disabled cannot stand in for it.
 
 Use `--endpoint-scaling-dir /path/to/fresh/scaling` for `EndpointScaling_load_development.pdf` and JSON provenance. Require all nine cases, one admitted cohort per family and matching photo/model fingerprints. Select managed `load_percent` and `rtt_ms` and local `local_latency_ms`. Managed load uses configured interpreters in place of historical nominal VM cores. Local load uses `100 * frequency_hz * processing_ms / 1000` per run with one interpreter. Plot grouped load bars with 100/200/300% references and log latency lines connected only within groups.
 
@@ -156,7 +150,7 @@ Use `--figure6-dir /path/to/fresh/figure6` for `LatencyCPUVariation_development.
 
 Use the twelve `r01-f07-knative-ep{1,2,4,8}-cpu{2,4,8}.yaml` inputs. Replace archived OpenFaaS and ImageNet with [Kubernetes 1.35 and Knative](../../configs/profiles/software/k8s-knative135.yaml) on both ordered cloud clusters, endpoint runtime and the licensed flower fixture. Pin CPUs by study choice and enable 4g and netperf. The controller retains 2/4/8 vCPUs and 4/6/10 GiB. The worker selects 2/4/8 vCPUs and 2/4/8 GiB. Record this conversion from the paper’s GB and verify the smallest controller independently of the 4-vCPU/8-GiB pilot.
 
-Use per-invocation interpreter allocation, worker affinity and 1–5 replicas. The function uses 1 CPU/1 GiB. Queue-proxy requests 0.1 CPU/100 MiB and limits 1 CPU/256 MiB. Two replicas exceed the smallest worker’s CPU budget. Keep Ready, pending and terminating counts. Each publisher has 0.5 CPU/0.5 GiB and offers 150 requests at 5 Hz with one in flight. Select `repetitions: 1` per fresh complete deployment. This follows the historical driver enumeration without assuming wider repetition or numerical equivalence.
+Use per-invocation interpreter allocation, worker affinity and 1–5 replicas. The function uses 1 CPU/1 GiB. Queue-proxy requests 0.1 CPU/100 MiB and limits 1 CPU/256 MiB. Two replicas exceed the smallest worker’s CPU budget. Keep Ready, pending and terminating counts. Each publisher has 0.5 CPU/0.5 GiB and offers 150 requests at 5 Hz with one in flight. List one fresh complete deployment per case. This follows the historical driver enumeration without assuming wider repetition or numerical equivalence.
 
 `read_knative_measurements(directory)` checks native streams, Docker identity, command, placement, limits, terminal success, empty stderr, participant coverage, Service Host header, common ingress and exact counts, rates and intervals. Trim each endpoint’s raw `http_round_trip_ms` and `service_ms` intervals before conversion and average endpoint means equally. Preserve `endpoint_achieved_hz_mean` separately from `controller_group_achieved_hz` across sequential starts.
 
