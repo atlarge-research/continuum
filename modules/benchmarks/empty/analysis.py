@@ -359,7 +359,8 @@ def analyze(manifest, directory):
               "scope": "Offline explicit-input analysis only. Proof authenticity, current runtime/source/clean-cache/readiness/lock/state and scientific qualification remain external gates."}
     try:
         require(root.resolve(strict=True) == root and root.is_dir(), "noncanonical input root")
-        require(len(encode(manifest)) <= PROOF_CAP and manifest["schema_version"] == 1
+        used = len(encode(manifest))
+        require(used <= PROOF_CAP and manifest["schema_version"] == 1
                 and manifest["case"] == "r03-call-1" and type(manifest["run_id"]) is str
                 and manifest["run_id"] and re.fullmatch("[0-9a-f]{40}", manifest["source_commit"]),
                 "unsupported case/run/source declaration")
@@ -368,7 +369,7 @@ def analyze(manifest, directory):
                 and len({x["path"] for x in files} | {manifest["proof"]["path"]}) == len(files) + 1,
                 "file count/duplicate input")
         result["declared_inputs"] = [manifest["proof"]] + files
-        used = len(encode(manifest)) + 1
+        used += 1  # Reserve the manifest EOF check as for the other inputs.
         proof = {}
         proof_row = manifest["proof"]
         require(type(proof_row["bytes"]) is int and 0 <= proof_row["bytes"] <= PROOF_CAP,
