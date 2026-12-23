@@ -51,6 +51,9 @@ class ClassificationHTTPImageTests(unittest.TestCase):
 
     def test_function_packages_actual_protocol_source_and_selected_dependency_lock(self):
         """The prepared package imports without needing native inference dependencies yet."""
+        binding = json.loads(self.manifest)["model_labels"]["notice_binding"]
+        notices = recipe._model_label_notices(binding)
+        self.assets.update(notices)
         context, expected = self._prepare("function")
         prefix = "src/application/image_classification/src/"
         for name in ("knative_protocol.py", "knative_function.py"):
@@ -61,7 +64,7 @@ class ClassificationHTTPImageTests(unittest.TestCase):
         self.wheels.assert_called_once_with(self.root / "unused-wheels", lock)
         self.acquire.assert_called_once_with("subscriber")
         self.assertIn("src/notices/Continuum-MIT.txt", expected["files"])
-        self.assertIsNotNone(expected["model_labels_notice_binding"])
+        self.assertEqual(set(expected["model_labels_notice_binding"]["files"]), set(notices))
         self.assertFalse(expected["distribution"]["publication_authorized"])
         dockerfile = (context / "Dockerfile").read_text()
         self.assertIn("WORKDIR /function/src", dockerfile)
@@ -74,6 +77,8 @@ class ClassificationHTTPImageTests(unittest.TestCase):
     def test_http_publisher_uses_no_dependency_install_and_keeps_fixture_src_prefix(self):
         """The Docker copy layout and image root resolve the recorded fixture paths."""
         context, expected = self._prepare("http_publisher")
+        self.assertIn("src/notices/Continuum-MIT.txt", expected["files"])
+        self.assertIsNone(expected["model_labels_notice_binding"])
         self.wheels.assert_not_called()
         self.acquire.assert_called_once_with("publisher")
         dockerfile = (context / "Dockerfile").read_text()
@@ -96,7 +101,7 @@ class ClassificationHTTPImageTests(unittest.TestCase):
             recipe._source_git("function")
         arguments = git.call_args_list[-1].args[0]
         for path in (recipe._SRC / "knative_function.py", recipe._SRC / "knative_protocol.py",
-                     recipe._SRC / "subscriber/src/requirements.txt",
+                     recipe._SRC / "subscriber/src/requirements.txt", recipe._REPO / "LICENSE",
                      recipe._REPO / "docs/applications/image_classification.md"):
             self.assertIn(str(path), arguments)
 

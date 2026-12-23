@@ -39,21 +39,19 @@ The [model/label notice](../../application/image_classification/src/assets/model
 
 Use [the build helper](../../application/image_classification/src/build_image.py) with a canonical wheelhouse and fresh output leaves under an existing canonical parent. All roles pin a single CPython 3.12 Bookworm Linux/AMD64 base. Direct dependencies are in `requirements.in` and complete hashed closures in `requirements.txt`. MQTT uses Paho MQTT 2.2.0 callback API v2 and MQTT v3.1.1. Subscriber uses LiteRT 2.3.0, NumPy 2.5.4 and Pillow 13.0.0. Combined uses the same wheel set. The HTTP function uses the subscriber lock and the HTTP publisher requires the wheelhouse argument but consumes no wheels.
 
+On Linux/AMD64 with Python 3.12, download the shared wheel set into a fresh private directory. The subscriber lock covers the other roles. Run the prepare command for each role you need from the repository root.
+
 ```bash
+mkdir -m 700 /private/wheels
+python3 -m pip download --only-binary=:all: --require-hashes --dest /private/wheels -r application/image_classification/src/subscriber/src/requirements.txt
 bash application/image_classification/src/publisher/docker.sh prepare --wheelhouse /private/wheels --output /private/publisher-inputs
 bash application/image_classification/src/subscriber/docker.sh prepare --wheelhouse /private/wheels --output /private/subscriber-inputs
-```
-
-```bash
 bash application/image_classification/src/combined/docker.sh prepare --wheelhouse /private/wheels --output /private/combined-inputs
-```
-
-```bash
 python3 application/image_classification/src/build_image.py function prepare --wheelhouse /private/wheels --output /private/function-inputs
 python3 application/image_classification/src/build_image.py http_publisher prepare --wheelhouse /private/wheels --output /private/http-publisher-inputs
 ```
 
-Retain each printed `expected.json` hash independently. Verify the allowlisted private context, fixed file modes, source-commit timestamps, complete file hashes, producer revision and full and relevant Git state. This guide participates in producer provenance. Record the later consumer revision separately. Include the manifest for each role, exact role-specific notices, both asset families for combined, and shared protocol, component and Continuum MIT notice for HTTP. Verify six bound model/label notice files by length and digest before acquisition, at most 64 KiB total. Overlapping combined inputs must agree.
+Retain each printed `expected.json` hash independently. Verify the allowlisted private context, fixed file modes, source-commit timestamps, complete file hashes, producer revision and full and relevant Git state. This guide participates in producer provenance. Record the later consumer revision separately. Every role includes the input manifest. The helper packages the [Continuum license](../../LICENSE) separately at `src/notices/Continuum-MIT.txt`. HTTP roles include the shared protocol and their component. The helper verifies the six separate model and label notices before acquisition. Combined includes both asset families and checks that overlapping inputs agree. Earlier private MQTT and combined contexts omitted the project license. Preparing them again changes their input hashes. Retain the original receipts with the results they identify.
 
 ### Asset cache
 

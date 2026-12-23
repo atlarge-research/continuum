@@ -303,7 +303,8 @@ class ClassificationImageInputsTests(unittest.TestCase):
             (self.source / "assets" / row["path"]).unlink()
         expected = json.loads(self.prepare("publisher", "flowers-only").read_bytes())
         self.assertIn("src/flower60.NOTICE.txt", expected["files"])
-        self.assertFalse(any(name.startswith("src/notices/") for name in expected["files"]))
+        self.assertEqual({name for name in expected["files"] if name.startswith("src/notices/")},
+                         {"src/notices/Continuum-MIT.txt"})
         self.assertIsNone(expected["model_labels_notice_binding"])
 
     def test_tracked_notice_manifest_preserves_exact_wordnet_license_and_rights_limits(self):
@@ -954,6 +955,8 @@ class ClassificationImageInputsTests(unittest.TestCase):
             self.assertEqual((context / 'src' / name).read_bytes(), data)
         self.assertEqual((context / 'src/flower60.NOTICE.txt').read_bytes(),
                          (self.source / 'assets/flower60.NOTICE.txt').read_bytes())
+        self.assertEqual((context / "src/notices/Continuum-MIT.txt").read_bytes(),
+                         (ROOT / "LICENSE").read_bytes())
         self.assertEqual(len(expected['model_labels_notice_binding']['files']), 6)
         self.assertEqual(expected['distribution'], {
             'photos': 'approved-flower60-attribution-included',
@@ -1342,6 +1345,11 @@ class ClassificationImageInputsTests(unittest.TestCase):
         expected = json.loads(receipt.read_bytes())
         paths = set(expected["files"])
         self.assertIn("src/publisher.py", paths)
+        license_text = (ROOT / "LICENSE").read_bytes()
+        self.assertEqual((receipt.parent / "context/src/notices/Continuum-MIT.txt").read_bytes(),
+                         license_text)
+        self.assertEqual(expected["recipe_inputs"]["LICENSE"],
+                         hashlib.sha256(license_text).hexdigest())
         self.assertEqual(sum(path.endswith(".JPEG") for path in paths), 60)
         self.assertNotIn("src/model.tflite", paths)
         self.assertNotIn("src/subscriber.py", paths)
@@ -1354,6 +1362,8 @@ class ClassificationImageInputsTests(unittest.TestCase):
         self.assertEqual(before, after)
         subscriber = json.loads(self.prepare("subscriber", "subscriber").read_bytes())
         self.assertIn("src/model.tflite", subscriber["files"])
+        self.assertEqual(subscriber["files"]["src/notices/Continuum-MIT.txt"]["sha256"],
+                         expected["recipe_inputs"]["LICENSE"])
         self.assertFalse(any(path.endswith(".JPEG") for path in subscriber["files"]))
 
     def test_missing_changed_and_symlink_inputs_fail_without_valid_expected_receipt(self):

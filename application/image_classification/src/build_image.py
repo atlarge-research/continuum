@@ -140,12 +140,15 @@ _MAX_FILE = 128 * 1024**2
 _ROLES = ("publisher", "subscriber", "function", "http_publisher", "combined")
 
 
-def _http_sources(role):
-    """Map the two fixed HTTP packages to existing protocol and component sources."""
+def _shared_sources(role):
+    """Include the project license and any shared HTTP code or lock."""
+    sources = {"src/notices/Continuum-MIT.txt": _REPO / "LICENSE"}
+    if role not in ("function", "http_publisher"):
+        return sources
     component = "knative_function.py" if role == "function" else "knative_publisher.py"
     prefix = "src/application/image_classification/src/"
-    sources = {prefix + name: _SRC / name for name in ("knative_protocol.py", component)}
-    sources["src/notices/Continuum-MIT.txt"] = _REPO / "LICENSE"
+    for name in ("knative_protocol.py", component):
+        sources[prefix + name] = _SRC / name
     if role == "function":
         sources["src/requirements.txt"] = _SRC / "subscriber/src/requirements.txt"
     return sources
@@ -189,8 +192,7 @@ def _source_git(role):
         str(_SRC / "assets"), str(_REPO / "infrastructure/oci_image_build.py"),
         str(_REPO / "infrastructure/oci_image_archive.py"),
     ]
-    if role in ("function", "http_publisher"):
-        relevant.extend(str(path) for path in _http_sources(role).values())
+    relevant.extend(str(path) for path in _shared_sources(role).values())
 
     def git(*args):
         return subprocess.check_output(
@@ -802,17 +804,15 @@ def prepare(role, wheelhouse, output):
         context.mkdir(mode=0o700)
         inputs = {"Dockerfile": _regular(_SRC / role / "Dockerfile")}
         _fixed_from(inputs["Dockerfile"])
-        http = role in ("function", "http_publisher")
-        if http:
-            sources = _http_sources(role)
-            inputs.update({name: _regular(path) for name, path in sources.items()})
-            recipe_inputs = {str(path.relative_to(_REPO)): _sha(inputs[name])
-                             for name, path in sources.items()}
-        else:
+        sources = _shared_sources(role)
+        inputs.update({name: _regular(path) for name, path in sources.items()})
+        recipe_inputs = {str(path.relative_to(_REPO)): _sha(inputs[name])
+                         for name, path in sources.items()}
+        if role not in ("function", "http_publisher"):
             for name in (role + ".py", "requirements.txt"):
                 inputs["src/" + name] = _regular(_SRC / role / "src" / name)
-            recipe_inputs = {name: _sha(_regular(_SRC / role / name))
-                             for name in ("docker.sh", "src/requirements.in")}
+            recipe_inputs.update({name: _sha(_regular(_SRC / role / name))
+                                  for name in ("docker.sh", "src/requirements.in")})
         asset_role = ("combined" if role == "combined" else "publisher"
                       if role in ("publisher", "http_publisher") else "subscriber")
         assets, input_set, manifest_sha256 = _asset_inputs(asset_role)
@@ -836,8 +836,7 @@ def prepare(role, wheelhouse, output):
             "files": files,
             "model_labels_notice_binding": {
                 "schema_version": 1,
-                "files": {name: record for name, record in files.items()
-                          if name.startswith("src/notices/")},
+                "files": {name: files[name] for name in assets if name.startswith("src/notices/")},
             } if asset_role in ("subscriber", "combined") else None,
             "distribution": {"photos": "approved-flower60-attribution-included"
                              if asset_role in ("publisher", "combined") else "not_applicable",
