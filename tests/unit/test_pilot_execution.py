@@ -1463,6 +1463,29 @@ class PilotExecutionTests(PilotCase):
                 # The next fixture gets a fresh, empty allocation as admission requires.
                 shutil.rmtree(self.base / ".continuum")
 
+    def test_tool_checks_read_regctl_without_opening_a_transport(self):
+        """Check the admission pin without writing an executable, then recheck on open."""
+        tools = self.tools("guest_python_bundle", "guest_python_manifest", "regctl",
+                           "flannel_manifest")
+        provider = self.experiment.provider
+        experiment = replace(self.experiment, provider=replace(
+            provider, config={**provider.config, "tools": tools},
+        ))
+        prepared = prepare_lock(experiment)
+        with (
+            patch.object(pilot_execution, "_read_flannel", return_value=b"fixture"),
+            patch.object(pinned_image_registry.tempfile, "TemporaryDirectory",
+                         side_effect=AssertionError("unexpected temporary transport")),
+        ):
+            paths = pilot_execution.consumed_tools(experiment, prepared)
+            self.assertEqual(paths["regctl"], self.regctl)
+        self.regctl.write_bytes(b"replacement")
+        with self.assertRaisesRegex(ValueError, "regctl binary SHA-256"):
+            pilot_execution.consumed_tools(experiment, prepared)
+        with self.assertRaisesRegex(ValueError, "regctl binary SHA-256"):
+            with pinned_image_registry.RegctlTransport(paths["regctl"]):
+                self.fail("Changed regctl reached transport")
+
     def test_kubernetes_missing_or_wrong_flannel_stops_before_transport(self):
         for retained in (False, True):
             for missing in (False, True):

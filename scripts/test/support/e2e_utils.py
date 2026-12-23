@@ -478,7 +478,8 @@ def _software_roster(experiment, fixed_pins):
             for item in experiment.software]
 
 
-def resolve_canonical_case(selection, manifest, *, historical=False, for_launch=False):
+def resolve_canonical_case(selection, manifest, *, historical=False, for_launch=False,
+                           preflight_tools=False):
     """Return the public/private binding and the lock of that same validated experiment."""
     from input.configuration.image_requirements import expected_source_manifest_digest
 
@@ -583,6 +584,8 @@ def resolve_canonical_case(selection, manifest, *, historical=False, for_launch=
             selected_tools.get(name) != actual_tools.get(name)
             and name not in selected_paths for name in names)):
             raise ValueError('operator profiles change unconsumed tool inputs')
+    elif preflight_tools:
+        consumed_tools(actual, prepared)
     binding = {
         **entry,
         'selection_path': str(selected.sources[0].path),
@@ -596,15 +599,16 @@ def resolve_canonical_case(selection, manifest, *, historical=False, for_launch=
 
 def validate_canonical_admissions(selections, manifest, **assertions):
     """Validate every selected input/output and retained chain before the first child."""
-    from modules.pilot_execution import consumed_tools, output_root, validate_workspace
+    from modules.pilot_execution import output_root, validate_workspace
 
     retained_chain = None
     for selection in selections:
-        _, prepared = resolve_canonical_case(selection, manifest, for_launch=True)
+        _, prepared = resolve_canonical_case(
+            selection, manifest, for_launch=True, preflight_tools=True,
+        )
         experiment = prepared.experiment
         _assert_canonical_options(experiment, **assertions)
         validate_workspace(experiment, fresh=experiment.run.required_prior_phase is None)
-        consumed_tools(experiment, prepared)
         output = output_root(experiment)
         chained = (experiment.run.prepare_for_resume
                    or experiment.run.required_prior_phase is not None

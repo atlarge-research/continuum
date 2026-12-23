@@ -33,6 +33,7 @@ from infrastructure.pinned_image_registry import (
     SharedRegistry,
     preflight_pinned_images,
     preflight_shared_registry,
+    read_regctl_binary,
     require_cold_blob_budget,
     stage_pinned_images,
 )
@@ -266,8 +267,7 @@ def _prepare_tools(experiment, prepared):
         paths['guest_python_bundle'], paths['guest_python_manifest'],
     )
     if 'regctl' in paths:
-        with RegctlTransport(paths['regctl']):
-            pass
+        read_regctl_binary(paths['regctl'])
     if 'flannel_manifest' in paths:
         _read_flannel(paths['flannel_manifest'])
     return paths, bundle

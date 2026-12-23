@@ -150,7 +150,6 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
         """Check the real selections with controlled local tools and no live guests."""
         root = Path(__file__).resolve().parents[2]
         fixture = pilot_case(self)
-        self.enterContext(mock.patch('modules.pilot_execution.RegctlTransport'))
         self.enterContext(mock.patch('modules.pilot_execution._read_flannel', return_value=b'fixture'))
         self.enterContext(mock.patch.object(yaml_io.Path, 'home', return_value=fixture.root))
         for case in (test_utils.NETWORK_CASE, test_utils.MONITORING_CASE):
@@ -230,7 +229,6 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
         from modules.runtime_dispatch import load_benchmark_runtime
         root = Path(__file__).resolve().parents[2]
         authority = pilot_case(self)
-        self.enterContext(mock.patch('modules.pilot_execution.RegctlTransport'))
         self.enterContext(mock.patch('modules.pilot_execution._read_flannel', return_value=b'fixture'))
         with tempfile.TemporaryDirectory() as temporary:
             private = Path(temporary)
@@ -318,7 +316,9 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                     copy.write_bytes(original_copy)
             self.assertEqual(policies, [False, False, True])
             self.assertEqual(len(set(fingerprints)), 1)
+            authority.prepare_python.reset_mock()
             test_utils.validate_canonical_admissions(list(chain), {'experiments': chain})
+            self.assertEqual(authority.prepare_python.call_count, len(chain))
             # A later leg must keep the original port and workspace.
             final = next(reversed(chain))
             copy = Path(chain[final]['experiment'])
@@ -336,6 +336,16 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
             environment_path.write_text(yaml.safe_dump(environment))
             with self.assertRaisesRegex(ValueError, 'one compatible base and admission'):
                 test_utils.validate_canonical_admissions(list(chain), {'experiments': chain})
+
+    def test_preflight_checks_tools_even_without_a_private_mapping(self):
+        """An unchanged input still needs its required files before the first child."""
+        fixture = pilot_case(self)
+        selection = str(fixture.fresh_case())
+        test_utils.validate_canonical_admissions([selection], None)
+        fixture.python_bundle.unlink()
+        test_utils.resolve_canonical_case(selection, None)
+        with self.assertRaises(FileNotFoundError):
+            test_utils.validate_canonical_admissions([selection], None)
 
     def test_private_registry_port_is_not_a_shared_or_explicit_port_override(self):
         """Only current operational image cases may supply a free, unspecified port."""

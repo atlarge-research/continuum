@@ -231,6 +231,17 @@ def preflight_shared_registry(registry: SharedRegistry):
         raise RuntimeError("Shared registry API endpoint returned HTTP 404")
 
 
+def read_regctl_binary(binary: Path) -> bytes:
+    """Check the pinned executable without creating any transport files."""
+    if not binary.is_absolute() or not binary.is_file():
+        raise ValueError("Expected a trusted absolute regctl binary path")
+    with binary.open("rb") as stream:
+        contents = stream.read(16_000_001)
+    if len(contents) > 16_000_000 or hashlib.sha256(contents).hexdigest() != REGCTL_SHA256:
+        raise ValueError("Unexpected regctl binary SHA-256")
+    return contents
+
+
 class RegctlTransport:
     """Use an owner-private verified regctl copy for the lifetime of a context."""
 
@@ -242,13 +253,7 @@ class RegctlTransport:
     def __enter__(self):
         if self._directory is not None:
             raise RuntimeError("Regctl transport is already open")
-        binary = self._source_binary
-        if not binary.is_absolute() or not binary.is_file():
-            raise ValueError("Expected a trusted absolute regctl binary path")
-        with binary.open("rb") as stream:
-            contents = stream.read(16_000_001)
-        if len(contents) > 16_000_000 or hashlib.sha256(contents).hexdigest() != REGCTL_SHA256:
-            raise ValueError("Unexpected regctl binary SHA-256")
+        contents = read_regctl_binary(self._source_binary)
 
         directory = tempfile.TemporaryDirectory(prefix="continuum-regctl-")
         try:

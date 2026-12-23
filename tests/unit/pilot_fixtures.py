@@ -112,6 +112,10 @@ class PilotCase(unittest.TestCase):
         self.manifest.write_bytes(b"test fixture")
         self.regctl = self.root / "regctl"
         self.regctl.write_bytes(b"test binary")
+        self.enterContext(patch(
+            "infrastructure.pinned_image_registry.REGCTL_SHA256",
+            hashlib.sha256(self.regctl.read_bytes()).hexdigest(),
+        ))
         self.python_bundle = self.root / "guest-python.tar.gz"
         self.python_manifest = self.root / "guest-python.json"
         self.python_bundle.write_bytes(b"fixture bundle")
