@@ -16,6 +16,7 @@ import yaml
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import _intent, prepare_lock
 from modules.benchmarks.image_classification import runtime
+from modules.runtime_dispatch import load_benchmark_runtime
 from tests.unit.workload_fixtures import pinned_classification
 from tests.unit.test_classification_resources import options as resource_options
 from tests.unit import test_scoped_image_classification as native_fixture
@@ -23,8 +24,8 @@ from tests.unit import test_benchmark_result_bundle as bundle_fixture
 from modules.benchmarks import result_bundle
 
 
-def prepared_case(workers, publishers):
-    """Compose real source documents; the largest shape requests 51 guests/84 vCPUs."""
+def prepared_case(workers, publishers, *, split_match=None):
+    """Compose cloud and endpoint groups, optionally split over two cloud clusters."""
     settings = json.loads(prepare_lock(pinned_classification()).serialized)[
         'payload']['settings']
     experiment, environment, software = _intent(settings)
@@ -37,6 +38,16 @@ def prepared_case(workers, publishers):
         cluster['resources']['vms']['count'] = workers + 1 if cloud else publishers
         cluster['resources']['vms']['spec'].update(cores=4 if cloud else 1,
                                                   memory_gb=4 if cloud else 1)
+    if split_match is not None:
+        clusters = experiment['infrastructure']['clusters']
+        first = next(cluster for cluster in clusters if cluster['tier'] == 'cloud')
+        extra = deepcopy(first)
+        first['resources']['vms']['count'] -= 1
+        extra['id'] = 'cloud-2'
+        extra['resources']['vms']['count'] = 1
+        clusters.append(extra)
+        software['software']['modules'][0]['assign_to'] = {'match': {'tier': 'cloud'}}
+        experiment['benchmark']['assign_to'] = {'match': split_match}
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         for name, value in (('experiment', experiment), ('environment', environment),
@@ -67,6 +78,16 @@ class DistributedClassificationTests(unittest.TestCase):
                     self.assertEqual(len(prepared.experiment.infrastructure.resources), 51)
                     self.assertEqual(sum(vm.spec.cores for vm in
                                          prepared.experiment.infrastructure.resources), 84)
+
+    def test_cloud_selector_must_cover_workers_across_clusters(self):
+        """One worker selected by a valid cluster name cannot stand in for two."""
+        root = Path(__file__).resolve().parents[2]
+        complete = prepared_case(2, 2, split_match={'role': 'worker'})
+        load_benchmark_runtime(complete, repo_root=root)
+        partial = prepared_case(2, 2, split_match={'cluster': 'cloud-1'})
+        self.assertEqual(partial.experiment.benchmark.assigned_vm_ids, (1, 2))
+        with self.assertRaisesRegex(ValueError, 'all workers'):
+            load_benchmark_runtime(partial, repo_root=root)
 
     def test_unequal_empty_and_excess_groups_are_rejected_before_runtime(self):
         for workers, publishers in ((2, 3), (2, 18), (11, 22), (10, 41), (1, 9), (2, 0)):

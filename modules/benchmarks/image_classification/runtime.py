@@ -122,14 +122,15 @@ def _planned_groups(experiment, plan, *, procedure_id="image_classification"):
         raise ValueError("Expected exactly the pinned subscriber and publisher roles")
     worker_ids = declarations["subscriber"].target_vm_ids
     endpoint_ids = declarations["publisher"].target_vm_ids
-    if (
-        endpoint_ids != tuple(sorted(endpoints)) or worker_ids != tuple(sorted(workers))
-        or not workers <= set(benchmark.assigned_vm_ids)
-        or not set(benchmark.assigned_vm_ids) <= controllers | workers
-        or any(resources[vm_id].tier != "endpoint" for vm_id in endpoint_ids)
-        or set(entry.action.vm_ids) != set(benchmark.assigned_vm_ids) | set(endpoint_ids)
-    ):
-        raise ValueError("Expected one exact Kubernetes worker and all endpoint participants")
+    assigned = set(benchmark.assigned_vm_ids)
+    if not workers <= assigned <= controllers | workers:
+        raise ValueError("Select all workers for classification. The controller is optional.")
+    if worker_ids != tuple(sorted(workers)):
+        raise ValueError("Subscriber targets must match the exact Kubernetes worker set")
+    if endpoint_ids != tuple(sorted(endpoints)):
+        raise ValueError("Publisher targets must match all endpoint participants")
+    if set(entry.action.vm_ids) != assigned | endpoints:
+        raise ValueError("Classification must invoke only the assigned VMs and all endpoints")
     pins = benchmark.config["image_pins"]
     for role, declaration in declarations.items():
         if (
@@ -150,7 +151,7 @@ def _planned_groups(experiment, plan, *, procedure_id="image_classification"):
         and "capability.endpoint_runtime" in providers[provider.id].descriptor.provides
         for vm_id in providers[provider.id].assigned_vm_ids
     }
-    if not set(endpoint_ids) <= covered:
+    if not endpoints <= covered:
         raise ValueError("Classification endpoint capability does not cover its planned participants")
     options = {key: value for key, value in benchmark.config.items() if key != "image_pins"}
     resource_policy.allocations(options)

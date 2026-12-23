@@ -148,6 +148,18 @@ class KubeEdgeClassificationTests(edge_fixture.KubeEdgeCase):
         software = next(row for row in prepared.plan.phases if row.phase == 'software')
         self.assertEqual(len(software.images), 13)
 
+    def test_edge_selector_must_cover_workers_across_clusters(self):
+        """A benchmark selecting only one of two edge clusters fails at dispatch."""
+        clusters = self.experiment['infrastructure']['clusters']
+        clusters[2]['resources']['vms']['count'] = 2
+        clusters.append(dict(self.cluster('edge', 1), id='edge-2'))
+        load_benchmark_runtime(self.prepared(), repo_root=edge_fixture.ROOT)
+        self.experiment['benchmark']['assign_to'] = {'match': {'cluster': 'edge'}}
+        partial = self.prepared()
+        self.assertEqual(partial.experiment.benchmark.assigned_vm_ids, (2,))
+        with self.assertRaisesRegex(ValueError, 'all workers'):
+            load_benchmark_runtime(partial, repo_root=edge_fixture.ROOT)
+
     def test_multiple_edges_endpoints_and_mixed_cloud_workers_fail_before_effects(self):
         """Unequal and unreviewed groups cannot enter the bounded edge procedure."""
         clusters = self.experiment['infrastructure']['clusters']
@@ -241,7 +253,7 @@ class KubeEdgeClassificationTests(edge_fixture.KubeEdgeCase):
             for image in benchmark.images))
         plan = replace(prepared.plan, phases=tuple(
             changed if row.phase == 'benchmark' else row for row in prepared.plan.phases))
-        with self.assertRaisesRegex(ValueError, 'participants'):
+        with self.assertRaisesRegex(ValueError, 'exact Kubernetes worker'):
             runtime.preflight(replace(prepared, plan=plan))
 
     def test_edge_pod_and_cri_binding_preserve_native_placement_and_resources(self):
