@@ -382,12 +382,13 @@ def _run_single_test(
             'CONTINUUM_PILOT_EXPECTED_STATE_SHA256',
         )):
             raise ValueError('runner owns its child invocation handoff; remove inherited sidebands')
-        mapping = test_utils.canonical_case_mapping(config_path, manifest, for_launch=True)
-        execution_path = mapping['experiment']
+        mapping, prepared = test_utils.resolve_canonical_case(
+            config_path, manifest, for_launch=True
+        )
         result['case_binding'] = mapping
         criteria = _success_criteria(test_config)
         canonical = test_utils.prepare_canonical_case(
-            execution_path, uuid4().hex, base_path=base_path_override,
+            prepared, uuid4().hex, base_path=base_path_override,
             middle_ip=middle_ip_override, middle_ip_base=middle_ip_base_override,
             external_physical_machines=external_physical_machines_override,
             delete_on_exit=delete_on_exit)
@@ -416,7 +417,7 @@ def _run_single_test(
 
     try:
         cmd = [
-            sys.executable, str(PROJECT_ROOT / "continuum.py"), execution_path,
+            sys.executable, str(PROJECT_ROOT / "continuum.py"), mapping['experiment'],
             "--output-dir", str(canonical["invocation"].evidence_root),
         ]
         child_environment = {

@@ -17,9 +17,6 @@ import zlib
 from infrastructure import replay as guest_replay, replay_evidence
 
 
-from input.configuration.resolve_experiment import resolve_experiment
-from input.configuration.resolved_lock import prepare_lock, replay_lock
-from input.configuration.runtime_receipt import decode_json
 from input.configuration.validation_utils import is_int, is_float_representable_number
 from modules.infrastructure.qemu.directed_links import _route_observations, _tc_comparison
 from modules.infrastructure.qemu.phase_attempt import _private_bytes, read_attempt
@@ -111,7 +108,6 @@ def _read_canonical_result(root, result):
         raise ValueError("invocation directory differs from current UUID")
     lock_path = directory / "experiment_lock.json"
     lock = _private_bytes(lock_path)
-    experiment, _plan = replay_lock(decode_json(lock), label=str(lock_path))
     selection = Path(result["config_path"])
     if not selection.is_absolute():
         selection = root / selection
@@ -119,7 +115,7 @@ def _read_canonical_result(root, result):
     selection.relative_to(root.resolve())
     binding = result["case_binding"]
     historical = result["execution_contract"] == "canonical-v2"
-    expected_binding = e2e_utils.canonical_case_mapping(
+    expected_binding, prepared = e2e_utils.resolve_canonical_case(
         str(selection),
         {"experiments": {str(selection): {"experiment": binding["experiment"]}}},
         historical=historical,
@@ -131,7 +127,7 @@ def _read_canonical_result(root, result):
     if binding != expected_binding:
         raise ValueError("public selection or private executed experiment identity changed")
     # Include every composed SourceIdentity, even when a changed profile preserves semantics.
-    prepared = prepare_lock(resolve_experiment(Path(binding["experiment"])))
+    experiment = prepared.experiment
     if prepared.serialized != lock:
         raise ValueError("complete composed prepared lock differs from saved invocation")
     criteria = {}

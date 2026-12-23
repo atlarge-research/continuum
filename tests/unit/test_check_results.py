@@ -107,7 +107,7 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
         stdout = str(completed.directory / "phase_leg.json") + "\n"
         success, reason, observed = e2e_utils.detect_canonical_success(stdout, stderr, 0, context)
         self.assertTrue(success, reason)
-        binding = e2e_utils.canonical_case_mapping(
+        binding, _ = e2e_utils.resolve_canonical_case(
             str(selection), {"experiments": {str(selection): {"experiment": str(private)}}}
         )
         result = {
@@ -159,6 +159,24 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
         with (fixture.root / "environment.yaml").open("a") as stream:
             stream.write("\n# changed after execution\n")
         with self.assertRaisesRegex(ValueError, "complete composed prepared lock"):
+            check_results.read_summary(fixture.root, report)
+
+    def test_replay_compares_lock_from_the_validated_private_profile(self):
+        fixture, report = self.phase()
+        profile = fixture.root / "environment.yaml"
+        saved = profile.read_bytes()
+        profile.write_bytes(saved + b"\n# different profile\n")
+        compare = e2e_utils.resolve_canonical_case
+
+        def restore_after_comparison(*args, **kwargs):
+            result = compare(*args, **kwargs)
+            profile.write_bytes(saved)
+            return result
+
+        with (
+            mock.patch.object(e2e_utils, "resolve_canonical_case", restore_after_comparison),
+            self.assertRaisesRegex(ValueError, "complete composed prepared lock"),
+        ):
             check_results.read_summary(fixture.root, report)
 
     def test_saved_zero_exit_rechecks_host_outcomes_even_when_all_stream_copies_agree(self):
@@ -902,7 +920,7 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                     expected_artifact_roles=tuple(paths),
                     artifact_paths=paths,
                 )
-                binding = e2e_utils.canonical_case_mapping(
+                binding, _ = e2e_utils.resolve_canonical_case(
                     str(selection),
                     {"experiments": {str(selection): {"experiment": str(private)}}},
                     historical=historical,

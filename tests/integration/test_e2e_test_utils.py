@@ -252,20 +252,24 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                     manifest = {'experiments': {str(case): {'experiment': str(copy),
                                                           }}}
                     with mock.patch.object(yaml_io.Path, 'home', return_value=private):
-                        binding = test_utils.canonical_case_mapping(str(case), manifest)
-                        self.assertEqual(binding, test_utils.canonical_case_mapping(
-                            str(case), manifest, for_launch=True))
+                        binding, prepared = test_utils.resolve_canonical_case(str(case), manifest)
+                        launched, child = test_utils.resolve_canonical_case(
+                            str(case), manifest, for_launch=True
+                        )
+                        self.assertEqual(launched, binding)
+                        self.assertEqual(child.serialized, prepared.serialized)
                         if software_name == 'none':
                             environment['provider']['config']['registry_port'] = 15300
                             profile = private / f'{index}-environment.yaml'
                             profile.write_text(yaml.safe_dump(environment))
                             with self.assertRaisesRegex(ValueError, 'provider/resource'):
-                                test_utils.canonical_case_mapping(str(case), manifest)
+                                test_utils.resolve_canonical_case(str(case), manifest)
                             del environment['provider']['config']['registry_port']
                             profile.write_text(yaml.safe_dump(environment))
                     self.assertEqual(binding['selection_sha256'],
                                      'sha256:'+hashlib.sha256(case.read_bytes()).hexdigest())
-                    prepared = prepare_lock(resolve_experiment(copy))
+                    self.assertEqual(prepared.serialized,
+                                     prepare_lock(resolve_experiment(copy)).serialized)
                     if case.parent.name == 'benchmark_smoke':
                         chain.update(manifest['experiments'])
                         policies.append(prepared.experiment.provider.config['delete_on_exit'])
@@ -279,19 +283,19 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                         copy.write_text(yaml.safe_dump(document))
                         with mock.patch.object(yaml_io.Path, 'home', return_value=private), \
                                 self.assertRaisesRegex(ValueError, 'accepted immutable A3 pair'):
-                            test_utils.canonical_case_mapping(str(case), manifest)
+                            test_utils.resolve_canonical_case(str(case), manifest)
                         publisher['config_digest'] = original
                     elif software_name != 'none':
                         del options['image_pins'], options['flannel_manifest_sha256']
                         (private / f'{index}-software.yaml').write_text(yaml.safe_dump(software))
                         with mock.patch.object(yaml_io.Path, 'home', return_value=private), \
                                 self.assertRaisesRegex(ValueError, 'stock and two Flannel pins'):
-                            test_utils.canonical_case_mapping(str(case), manifest)
+                            test_utils.resolve_canonical_case(str(case), manifest)
                     document['infrastructure']['clusters'][0]['resources']['vms']['spec']['cores'] += 1
                     copy.write_text(yaml.safe_dump(document))
                     with mock.patch.object(yaml_io.Path, 'home', return_value=private), \
                             self.assertRaisesRegex(ValueError, 'protocol or resources'):
-                        test_utils.canonical_case_mapping(str(case), manifest)
+                        test_utils.resolve_canonical_case(str(case), manifest)
                     copy.write_bytes(original_copy)
                     (private / f'{index}-software.yaml').write_bytes(original_software)
             self.assertEqual(policies, [False, False, True])
@@ -333,7 +337,8 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
             path.write_text(yaml.safe_dump(public))
 
         def check(**options):
-            return test_utils.canonical_case_mapping(str(selection), manifest, **options)
+            binding, _ = test_utils.resolve_canonical_case(str(selection), manifest, **options)
+            return binding
 
         profile(selection)
         profile(actual, registry_port=15300)
@@ -580,7 +585,7 @@ class RunnerUtilityTests(unittest.TestCase):
         locator = f"{source.parent}/./{source.name}"
         manifest = {"experiments": {str(public): {"experiment": locator}}}
         for historical in (True, False):
-            binding = test_utils.canonical_case_mapping(
+            binding, _ = test_utils.resolve_canonical_case(
                 str(public), manifest, historical=historical
             )
             self.assertEqual(binding["experiment"], locator)
@@ -589,7 +594,7 @@ class RunnerUtilityTests(unittest.TestCase):
                              "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest())
         with mock.patch.object(test_utils, "load_yaml_source", return_value=({}, "0" * 64)):
             with self.assertRaisesRegex(ValueError, "changed during case selection"):
-                test_utils.canonical_case_mapping(str(public), manifest)
+                test_utils.resolve_canonical_case(str(public), manifest)
         for mapping in (None, manifest):
             with self.subTest(mapping=mapping):
                 self.assertEqual(test_utils.discover_config_files(

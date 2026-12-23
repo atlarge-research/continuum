@@ -41,7 +41,7 @@ class CanonicalInvocationTests(unittest.TestCase):
             prepared = prepare_lock(resolve_experiment(source))
             self.assertEqual(load_benchmark_runtime(prepared,
                 repo_root=Path(__file__).resolve().parents[2]).procedure_id, 'image_classification')
-            binding = e2e_utils.canonical_case_mapping(str(source), None)
+            binding, _ = e2e_utils.resolve_canonical_case(str(source), None)
             self.assertEqual(binding['experiment'], str(source))
 
     def test_public_unspecified_attachment_accepts_explicit_mcs_values_but_constraints_reject(self):
@@ -61,22 +61,22 @@ class CanonicalInvocationTests(unittest.TestCase):
             ip={'prefix': '192.168', 'middle': 190, 'middle_base': 191})
         env_path.write_text(yaml.safe_dump(environment))
         mapping = {'experiments': {str(public): {'experiment': str(actual)}}}
-        self.assertEqual(e2e_utils.canonical_case_mapping(str(public), mapping)['experiment'],
-                         str(actual))
+        binding, _ = e2e_utils.resolve_canonical_case(str(public), mapping)
+        self.assertEqual(binding['experiment'], str(actual))
         selected = yaml.safe_load(selected_env.read_bytes())
         for key, value in (('bridge', 'virbr0'), ('gateway', '192.168.100.1')):
             with self.subTest(key=key):
                 selected['provider']['config'][key] = value
                 selected_env.write_text(yaml.safe_dump(selected))
                 with self.assertRaisesRegex(ValueError, 'provider/resource'):
-                    e2e_utils.canonical_case_mapping(str(public), mapping)
+                    e2e_utils.resolve_canonical_case(str(public), mapping)
                 selected['provider']['config'].pop(key)
         selected_env.write_text(yaml.safe_dump(selected))
         actual_document = yaml.safe_load(actual.read_bytes())
         actual_document['infrastructure']['network']['emulation'] = True
         actual.write_text(yaml.safe_dump(actual_document))
         with self.assertRaisesRegex(ValueError, 'protocol or resources'):
-            e2e_utils.canonical_case_mapping(str(public), mapping)
+            e2e_utils.resolve_canonical_case(str(public), mapping)
     def test_runner_manifest_has_only_composed_experiment_mapping(self):
         from scripts.test.support import e2e_utils
         with tempfile.TemporaryDirectory() as directory:

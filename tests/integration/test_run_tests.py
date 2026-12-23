@@ -15,6 +15,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import yaml
+
+import continuum
 from scripts.test import run_tests as run_tests_module
 from tests.unit.pilot_fixtures import pilot_case
 
@@ -648,7 +651,7 @@ class RunSingleTestTests(unittest.TestCase):
             with (
                 self.subTest(fields=fields),
                 mock.patch.dict(os.environ, fields, clear=True),
-                mock.patch.object(run_tests_module.test_utils, "canonical_case_mapping") as resolve,
+                mock.patch.object(run_tests_module.test_utils, "resolve_canonical_case") as resolve,
                 mock.patch.object(run_tests_module.subprocess, "Popen") as popen,
             ):
                 result = run_tests_module.run_single_test("case.yaml", {})
@@ -702,6 +705,49 @@ class RunSingleTestTests(unittest.TestCase):
         self.assertEqual(result['config_path'], str(selection))
         self.assertEqual(result['case_binding']['experiment'], str(source))
         self.assertNotEqual(result['case_binding']['selection_path'], str(source))
+
+    def test_child_rejects_private_profile_changed_after_selection(self):
+        """The handoff must cover the profile that passed public-case comparison."""
+        fixture = pilot_case(self)
+        selection = fixture.fresh_case()
+        source = selection.with_name("operator-copy.yaml")
+        profile = selection.with_name("operator-env.yaml")
+        document = yaml.safe_load(selection.read_bytes())
+        environment = Path(document["use"]["environment"])
+        profile.write_bytes(environment.read_bytes())
+        document["use"]["environment"] = str(profile)
+        source.write_text(yaml.safe_dump(document))
+        manifest = {"experiments": {str(selection): {"experiment": str(source)}}}
+        prepare = run_tests_module.test_utils.prepare_canonical_case
+
+        def change_profile(*args, **kwargs):
+            modified = yaml.safe_load(profile.read_bytes())
+            modified["provider"]["config"]["guest_release"] = "22.04"
+            profile.write_text(yaml.safe_dump(modified))
+            return prepare(*args, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(
+                run_tests_module.test_utils, "prepare_canonical_case", change_profile
+            ),
+            mock.patch.object(
+                run_tests_module.subprocess, "Popen", return_value=_mock_process(1)
+            ) as child,
+            mock.patch.object(run_tests_module.os, "killpg", side_effect=ProcessLookupError),
+        ):
+            run_tests_module.run_single_test(str(selection), {}, manifest=manifest)
+        child.assert_called_once()
+        with (
+            mock.patch.dict(os.environ, child.call_args.kwargs["env"], clear=True),
+            mock.patch(
+                "modules.pilot_execution.prepare_invocation", side_effect=AssertionError
+            ) as admit,
+            self.assertLogs(level="ERROR") as errors,
+        ):
+            self.assertEqual(continuum.cli(child.call_args.args[0][2:]), 1)
+        admit.assert_not_called()
+        self.assertIn("expected lock differs", errors.output[0])
 
     def test_operational_child_records_source_changes_without_losing_results(self):
         """Keep the original outcome and both source identities even if the checkout changed."""
@@ -798,7 +844,6 @@ class RunSingleTestTests(unittest.TestCase):
             self.assertTrue(all('deployment_state' in item for item in results['results']))
 
     def test_later_invalid_composed_input_refuses_every_child_before_seed(self):
-        import yaml
         for problem in ("missing", "malformed", "base", "output", "owner-shape"):
             with self.subTest(problem=problem):
                 selections, entries = [], {}
@@ -965,7 +1010,7 @@ class RunnerProcessTests(unittest.TestCase):
     def setUp(self):
         helpers = run_tests_module.test_utils
         self.enterContext(mock.patch.object(
-            helpers, "canonical_case_mapping", return_value={"experiment": "config.yaml"}
+            helpers, "resolve_canonical_case", return_value=({"experiment": "config.yaml"}, None)
         ))
         self.enterContext(mock.patch.object(
             helpers, "prepare_canonical_case", side_effect=_process_context

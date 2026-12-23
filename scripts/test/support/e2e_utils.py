@@ -14,6 +14,7 @@ from uuid import UUID
 
 from input.configuration import validation_utils
 from input.configuration.resolve_experiment import resolve_experiment
+from input.configuration.resolved_lock import prepare_lock
 from input.configuration.yaml_io import load_yaml_source
 from scripts.test.support import result_files
 from scripts.test.support.scenarios import MONITORING_CASE, NETWORK_CASE, OPERATIONAL_CASES
@@ -29,16 +30,13 @@ def is_operational_case(path):
     }
 
 
-def prepare_canonical_case(config_path, run_id, *, output_dir=None, base_path=None,
+def prepare_canonical_case(prepared, run_id, *, output_dir=None, base_path=None,
                            middle_ip=None, middle_ip_base=None,
                            external_physical_machines=None, delete_on_exit=False):
-    """Prepare one ordinary composed case without rewriting operator inputs."""
+    """Prepare a child handoff using the exact composition checked at selection."""
     # pylint: disable=import-outside-toplevel
-    from input.configuration.resolved_lock import prepare_lock
     from modules.pilot_execution import prepare_invocation
 
-    source = Path(config_path).expanduser().resolve(strict=True)
-    prepared = prepare_lock(resolve_experiment(source))
     experiment = prepared.experiment
     if not re.fullmatch('[0-9a-f]{32}', run_id) or UUID(hex=run_id).version != 4:
         raise ValueError('canonical runner requires a fresh UUID4')
@@ -365,8 +363,11 @@ def discover_config_files(
 def matches_provider(path, provider, manifest=None):
     """Match the composed experiment the runner would execute, including private mappings."""
     if manifest and manifest.get("experiments"):
-        path = canonical_case_mapping(path, manifest)["experiment"]
-    return resolve_experiment(Path(path)).provider.descriptor.name == provider
+        _, prepared = resolve_canonical_case(path, manifest)
+        experiment = prepared.experiment
+    else:
+        experiment = resolve_experiment(Path(path))
+    return experiment.provider.descriptor.name == provider
 
 
 def classify_test_failure(result: Dict) -> Optional[str]:
@@ -478,8 +479,8 @@ def _software_roster(experiment, case):
             for item in experiment.software]
 
 
-def canonical_case_mapping(selection, manifest, *, historical=False, for_launch=False):
-    """Bind a selected public case to an equivalent explicit operator copy."""
+def resolve_canonical_case(selection, manifest, *, historical=False, for_launch=False):
+    """Return the public/private binding and the lock of that same validated experiment."""
     from input.configuration.image_requirements import expected_source_manifest_digest
 
     entries = manifest.get('experiments', {}) if manifest else {}
@@ -515,10 +516,8 @@ def canonical_case_mapping(selection, manifest, *, historical=False, for_launch=
     if (selected.run.required_prior_phase is None and not selected.run.prepare_for_resume):
         # Fresh matrix children explicitly request teardown through the existing wrapper flag.
         locators.add('delete_on_exit')
+    prepared = prepare_lock(actual)
     if operational:
-        from input.configuration.resolved_lock import prepare_lock
-
-        prepared = prepare_lock(actual)
         if any(module.descriptor.name == 'kubernetes' for module in actual.software):
             software_phase, = (phase for phase in prepared.plan.phases if phase.phase == 'software')
             if len(software_phase.images) != 9:
@@ -574,7 +573,7 @@ def canonical_case_mapping(selection, manifest, *, historical=False, for_launch=
     if selected.provider.config.get('tools') != actual.provider.config.get('tools'):
         # Only closed consumed locator keys may vary. Fixed content admission proves
         # equal identities; unconsumed locator differences receive no exemption.
-        actual_paths = consumed_tools(actual)
+        actual_paths = consumed_tools(actual, prepared)
         selected_tools = selected.provider.config.get('tools', {})
         actual_tools = actual.provider.config.get('tools', {})
         selected_paths = consumed_tools(selected) if selected_tools else actual_paths
@@ -583,23 +582,25 @@ def canonical_case_mapping(selection, manifest, *, historical=False, for_launch=
             selected_tools.get(name) != actual_tools.get(name)
             and name not in selected_paths for name in names)):
             raise ValueError('operator profiles change unconsumed tool inputs')
-    return {**entry, 'selection_path': str(selected.sources[0].path),
-            'selection_sha256': 'sha256:'+selected.sources[0].sha256,
-            'experiment_sha256': 'sha256:'+actual.sources[0].sha256,
-            'equivalence_policy': ('profiles-and-immutable-workload-image-locators-only-v1'
-                                   if historical else 'composed-inputs-and-verified-locators-v2')}
+    binding = {
+        **entry,
+        'selection_path': str(selected.sources[0].path),
+        'selection_sha256': 'sha256:'+selected.sources[0].sha256,
+        'experiment_sha256': 'sha256:'+actual.sources[0].sha256,
+        'equivalence_policy': ('profiles-and-immutable-workload-image-locators-only-v1'
+                               if historical else 'composed-inputs-and-verified-locators-v2'),
+    }
+    return binding, prepared
 
 
 def validate_canonical_admissions(selections, manifest, **assertions):
     """Validate every selected input/output and retained chain before the first child."""
-    from input.configuration.resolved_lock import prepare_lock
     from modules.pilot_execution import consumed_tools, output_root, validate_workspace
 
     retained_chain = None
     for selection in selections:
-        mapping = canonical_case_mapping(selection, manifest, for_launch=True)
-        experiment = resolve_experiment(Path(mapping['experiment']))
-        prepared = prepare_lock(experiment)
+        _, prepared = resolve_canonical_case(selection, manifest, for_launch=True)
+        experiment = prepared.experiment
         _assert_canonical_options(experiment, **assertions)
         validate_workspace(experiment, fresh=experiment.run.required_prior_phase is None)
         consumed_tools(experiment, prepared)
