@@ -6,7 +6,7 @@
 
 Keep stock Kubernetes inputs separate. [KubeControl](../../modules/software/kubecontrol/descriptor.py) consumes the R03 derivative for Columbo. [Kube Kata](../../modules/software/kube_kata/descriptor.py) shares the archive and image contracts with additional selections for R04. Check which source a case requires. Use generic planning, artifact staging and results. Keep instrumentation, native observations and paper-specific analysis in their owning modules and projects.
 
-The old [override](../../roles/resource_manager/k8s_binary_override/defaults/main.yml) used `/mnt/sdb/matthijs/kubernetes-node-linux-amd64-v1270.tar.gz` (SHA-256 `bbae85b5c1c7a5bc288adcc0289d13b2a8923b000031dfac0e0e65e5b487786d`) with nested source `8d2d2d4c5c8cd57a2ad5c4b47714abd5c1127d4c7543a092e4344eb9a0cd5a38`. Recovered node and `archive-kube-compiled/v1270-optimized/` component identities matched the `a1e5db2` pilot. That comparison leaves the original source-to-build link unproved. Keep the personal mount out of maintained installation and acceptance.
+The old [override](../../roles/resource_manager/k8s_binary_override/defaults/main.yml) used `/mnt/sdb/matthijs/kubernetes-node-linux-amd64-v1270.tar.gz` (SHA-256 `bbae85b5c1c7a5bc288adcc0289d13b2a8923b000031dfac0e0e65e5b487786d`) with nested source `8d2d2d4c5c8cd57a2ad5c4b47714abd5c1127d4c7543a092e4344eb9a0cd5a38`. Recovered node and `archive-kube-compiled/v1270-optimized/` component identities matched the `a1e5db2` pilot. That comparison leaves the original source-to-build link unproved. The legacy role now requires an explicit archive. Use the verified node packages below for R03 and R04.
 
 ### Explicit software inputs
 

@@ -20,7 +20,7 @@ The marker compares the RM execution playbooks and sorted content hashes for:
 - Active direct roles and their literal include_role/import_role dependencies. The current included dependencies are KubeEdge's Docker/containerd roles.
 - Common netperf sources/defaults and, only when enabled, Mahimahi role files and its available cached source payload, excluding .git as the role does.
 - The resolved containerd config.toml copied by the selected role, including KubeEdge's explicit Kubernetes source rather than a guessed stack-local path.
-- The actual local instrumented Kubernetes tarball for applicable kubecontrol and kube_kata base hostnames, including its version-derived source selection.
+- The explicit local Kubernetes node archive when selected. Both the legacy override and the [instrumented recipes](../projects/columbo_on_continuum.md#explicit-software-inputs) require a source. Missing inputs stop recipe resolution before cache use.
 
 The `base_recipe_inputs` mapping records the controller timezone, Mahimahi enablement and source availability, the registry endpoint where Docker or containerd uses it and KubeEdge's consumed repository version. Canonical recipes require an empty prefetch list and record `preloaded_images: []`. The legacy path fingerprints only images selected for that base by the pull operation. Kubernetes-family cloud and edge bases skip preloads. Endpoint bases use their tier requirements. A change in a mutable tag's manifest or config digest invalidates the slot. For a digest-pinned source a mismatched config digest stops recipe resolution before the cache comparison.
 

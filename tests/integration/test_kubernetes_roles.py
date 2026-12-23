@@ -100,6 +100,33 @@ class EndpointMosquittoTests(unittest.TestCase):
 class NodeRoleTests(unittest.TestCase):
     """Exercise guest validation with the real node role on local files."""
 
+    def test_legacy_override_requires_source_before_service_changes(self):
+        """Keep all service and system file operations inert."""
+        role = ROOT / "roles/resource_manager/k8s_binary_override"
+        defaults = yaml.safe_load((role / "defaults/main.yml").read_bytes())
+        self.assertNotIn("rm_k8s_binary_override_tarball_path", defaults)
+        tasks = yaml.safe_load((role / "tasks/main.yml").read_bytes())
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            guarded = []
+            for task in tasks:
+                copy = task.get("ansible.builtin.copy", {})
+                if copy.get("src") == "{{ rm_k8s_binary_override_tarball_path }}":
+                    copy["dest"] = str(root / "test.tar")
+                    guarded.append({"ansible.builtin.copy": copy})
+                else:
+                    guarded.append({"ansible.builtin.fail": {"msg": "unexpected guest action"}})
+            play = root / "test.yml"
+            play.write_text(yaml.safe_dump([{"hosts": "localhost", "gather_facts": False,
+                "become": False, "connection": "local", "vars": defaults, "tasks": guarded}]))
+            environment = {**os.environ, "ANSIBLE_STDOUT_CALLBACK": "default",
+                           "ANSIBLE_BECOME": "False", "ANSIBLE_LOCAL_TEMP": str(root / "local")}
+            result = subprocess.run([_ANSIBLE, "-i", "localhost,", str(play)], env=environment,
+                                    capture_output=True, text=True, timeout=60, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("rm_k8s_binary_override_tarball_path", result.stdout + result.stderr)
+        self.assertNotIn("unexpected guest action", result.stdout + result.stderr)
+
     def test_real_local_ansible_elf_failure_precedes_stop_and_cleans_private_stage(self):
         """Reject invalid ELF sections, run cleanup and leave kubelet untouched."""
         manifest, option = node_archive(self)

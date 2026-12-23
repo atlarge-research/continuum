@@ -1,10 +1,4 @@
 ---
-- name: Stop kubelet before replacing binaries
-  ansible.builtin.systemd:
-    name: kubelet
-    state: stopped
-    daemon_reload: true
-
 - name: Copy Kubernetes node tarball
   ansible.builtin.copy:
     src: "{{ rm_k8s_binary_override_tarball_path }}"
@@ -16,6 +10,12 @@
     src: "{{ rm_k8s_binary_override_remote_archive }}"
     dest: /tmp/
     remote_src: true
+
+- name: Stop kubelet before replacing binaries
+  ansible.builtin.systemd:
+    name: kubelet
+    state: stopped
+    daemon_reload: true
 
 - name: Overwrite Kubernetes binaries in /usr/bin
   ansible.builtin.copy:
