@@ -116,6 +116,15 @@ class ObservabilityPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "observability-main.*capability.observability_host"):
             self.resolve_fixture()
 
+    def test_disjoint_assignment_cannot_use_another_clusters_provider(self):
+        """An observability provider on cloud VMs cannot serve an endpoint assignment."""
+        observability = self.profile["software"]["modules"][-1]
+        observability["assign_to"] = {"match": {"tier": "endpoint"}}
+        with self.assertRaisesRegex(
+            ValueError, r"observability-main.*capability\.observability_host",
+        ):
+            self.resolve_fixture()
+
     def test_worker_only_assignment_cannot_inherit_the_controller(self):
         clusters = self.source["infrastructure"]["clusters"]
         cloud = clusters[0]

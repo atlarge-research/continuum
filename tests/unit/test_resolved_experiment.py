@@ -132,6 +132,36 @@ class ResolvedExperimentTests(unittest.TestCase):
                         self.resolve()
                     self.assertIn(f"{path.name}: {key}: must be {expected}", str(raised.exception))
 
+    def test_invalid_vm_limits_and_network_overrides(self):
+        """Reject booleans and numbers the runtime cannot represent."""
+        infrastructure = self.experiment["infrastructure"]
+        spec = infrastructure["clusters"][0]["resources"]["vms"]["spec"]
+        for key in ("memory_gb", "cpu_quota", "storage_read_mbps", "storage_write_mbps"):
+            for value in (True, -0.5, 10**400):
+                with self.subTest(key=key, value=value), mock.patch.dict(spec, {key: value}):
+                    with self.assertRaisesRegex(ValueError, rf"spec\.{key}: must be finite"):
+                        self.resolve()
+        overrides = infrastructure["network"]["overrides"]
+        for value in (True, 10**400):
+            with self.subTest(value=value), mock.patch.dict(overrides, cloud_latency_avg=value):
+                with self.assertRaisesRegex(ValueError, "cloud_latency_avg: must be finite"):
+                    self.resolve()
+
+    def test_network_defaults_require_omission(self):
+        """An explicit null must never silently select default network behavior."""
+        infrastructure = self.experiment["infrastructure"]
+        for value in (None, {"overrides": None}):
+            with self.subTest(network=value), mock.patch.dict(infrastructure, network=value):
+                with self.assertRaisesRegex(ValueError, "must be a mapping"):
+                    self.resolve()
+        del infrastructure["network"]
+        infrastructure["clusters"][0]["id"] = " cloud-1 "
+        resolved = self.resolve().infrastructure
+        self.assertEqual(resolved.resources[0].cluster_id, "cloud-1")
+        self.assertFalse(resolved.network.emulation)
+        self.assertEqual(resolved.network.wireless_preset, "4g")
+        self.assertEqual(resolved.network.overrides, {})
+
     def test_distinct_specs_in_same_tier(self):
         self.experiment["infrastructure"]["clusters"].append(
             {"id": "cloud-0", "tier": "cloud", "resources": {"vms": {"count": 1}}}
@@ -232,6 +262,17 @@ class ResolvedExperimentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires QEMU"):
             self.resolve()
 
+    def test_rejects_retired_software_even_for_infrastructure_only(self):
+        """Reject unsupported software before planning any guests."""
+        del self.experiment["benchmark"]
+        self.experiment["run"]["targets"] = ["infrastructure"]
+        module = self.software["software"]["modules"][0]
+        for name in ("mist", "openfaas"):
+            with self.subTest(name=name):
+                module.update(type=name, config={})
+                with self.assertRaisesRegex(ValueError, f"unknown software module {name!r}"):
+                    self.resolve()
+
     def test_rejects_retired_target_and_pipeline(self):
         self.experiment["run"]["targets"][-1] = "application"
         with self.assertRaisesRegex(ValueError, "unsupported run target 'application'"):
@@ -239,6 +280,33 @@ class ResolvedExperimentTests(unittest.TestCase):
         self.experiment["run"]["targets"][-1] = "infrastructure"
         self.experiment["benchmark"] = {"pipeline": [self.experiment["benchmark"]]}
         with self.assertRaisesRegex(ValueError, "benchmark.pipeline"):
+            self.resolve()
+
+    def test_benchmark_and_requested_phases_must_agree(self):
+        """Require one benchmark definition exactly when its phase is requested."""
+        with mock.patch.dict(self.experiment["run"], targets=["infrastructure", "software"]):
+            with self.assertRaisesRegex(ValueError, "requires the benchmark run target"):
+                self.resolve()
+        del self.experiment["benchmark"]
+        with self.assertRaisesRegex(ValueError, "benchmark: must be a mapping"):
+            self.resolve()
+
+    def test_selected_modules_need_explicit_options_and_mapping_tags(self):
+        """Reject null benchmark fields and a missing software configuration."""
+        benchmark = self.experiment["benchmark"]
+        for key in ("config", "tags"):
+            with self.subTest(key=key), mock.patch.dict(benchmark, {key: None}):
+                with self.assertRaisesRegex(ValueError, rf"benchmark\.{key}: must be a mapping"):
+                    self.resolve()
+        del self.software["software"]["modules"][0]["config"]
+        with self.assertRaisesRegex(ValueError, "config: must be a mapping"):
+            self.resolve()
+
+    def test_different_ids_cannot_select_two_orchestrators(self):
+        """Distinct instance IDs cannot bypass the orchestrator limit."""
+        modules = self.software["software"]["modules"]
+        modules.append(dict(modules[0], id="second-orchestrator"))
+        with self.assertRaisesRegex(ValueError, "at most one orchestrator"):
             self.resolve()
 
     def test_rejects_unknown_benchmark_and_module_option(self):

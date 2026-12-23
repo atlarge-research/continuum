@@ -107,6 +107,17 @@ class ResolvedLockTests(LockSourceCase):
         second = prepare_lock(self.resolve())
         self.assertNotEqual(first.resume_fingerprint, second.resume_fingerprint)
 
+    def test_rejects_deferred_providers_and_unknown_qemu_options(self):
+        """The resolver must not accept historical providers or stray QEMU settings."""
+        provider = self.environment["provider"]
+        for name in ("aws", "gcp", "baremetal"):
+            with self.subTest(name=name), patch.dict(provider, name=name):
+                with self.assertRaisesRegex(ValueError, f"unknown infrastructure module {name!r}"):
+                    self.resolve()
+        provider["config"]["registry_refresh"] = "all"
+        with self.assertRaisesRegex(ValueError, r"provider\.config\.registry_refresh: unexpected"):
+            self.resolve()
+
     def test_qemu_registry_port_roundtrips_without_injecting_an_absent_default(self):
         """Keep old lock bytes stable and bind explicit registry ports to resume identity."""
         original = write_lock(self.lock_path, self.resolve())
@@ -163,25 +174,35 @@ class ResolvedLockTests(LockSourceCase):
             prepare_lock(self.resolve())
 
     def test_replay_preserves_defaults_scope_plan_and_source_receipts_offline(self):
-        original = self.resolve()
+        self.environment["provider"]["config"]["base_path"] = "~/old/../base"
+        self.source["infrastructure"]["clusters"][1]["resources"]["vms"]["spec"]["memory_gb"] = 0.5
+        with patch.dict("os.environ", HOME=str(self.root)):
+            original = self.resolve()
         expected_sources = [
-            hashlib.sha256(path.read_bytes()).hexdigest()
+            (str(path.resolve()), hashlib.sha256(path.read_bytes()).hexdigest())
             for path in (self.path, self.env_path, self.software_path)
         ]
         self.path.write_text("tampered", encoding="utf-8")
         self.env_path.unlink()
         self.software_path.unlink()
+        self.lock_path.parent.mkdir()
+        self.lock_path.write_text("stale", encoding="utf-8")
+        self.lock_path.chmod(0o644)
         written = write_lock(self.lock_path, original)
         document = json.loads(self.lock_path.read_bytes())
         self.assertEqual(stat.S_IMODE(self.lock_path.stat().st_mode), 0o600)
         self.assertEqual(document["schema_version"], 2)
         self.assertEqual(
-            [entry["sha256"] for entry in document["payload"]["sources"]], expected_sources
+            [(entry["path"], entry["sha256"]) for entry in document["payload"]["sources"]],
+            expected_sources,
         )
         self.assertEqual(original.provider.config["base_path"], str(self.root / "base"))
         self.assertEqual(original.software[0].config["kube_version"], "v1.27.0")
         resolved, plan = load_lock(self.lock_path)
         self.assertEqual(resolved, original)
+        self.assertEqual(
+            [vm.spec.memory_gb for vm in resolved.infrastructure.resources], [4, 4, 0.5, 0.5],
+        )
         self.assertEqual(prepare_lock(resolved).serialized, written.serialized)
         self.assertEqual(plan_snapshot(plan), plan_snapshot(written.plan))
         self.assertEqual(resolved.sources, original.sources)
@@ -278,6 +299,19 @@ class ResolvedLockTests(LockSourceCase):
                 with self.assertRaisesRegex(ValueError, diagnostic):
                     load_lock(self.lock_path)
 
+    def test_replay_rejects_numbers_too_large_for_float(self):
+        """Recomputed checksums cannot bypass numeric validation."""
+        document = json.loads(write_lock(self.lock_path, self.resolve()).serialized)
+        infrastructure = document["payload"]["settings"]["infrastructure"]
+        for fields, key in (
+            (infrastructure["clusters"][0]["resources"]["vms"]["spec"], "memory_gb"),
+            (infrastructure["network"]["overrides"], "cloud_latency_avg"),
+        ):
+            with self.subTest(key=key), patch.dict(fields, {key: 10**400}):
+                self.rewrite_with_checksum(document)
+                with self.assertRaisesRegex(ValueError, f"{key}: must be finite"):
+                    load_lock(self.lock_path)
+
     def test_rejects_rechecksummed_tampering_and_boolean_integer_equivalence(self):
         written = write_lock(self.lock_path, self.resolve())
         for field in ("action", "scope", "assignment"):
@@ -345,7 +379,10 @@ class ResolvedLockTests(LockSourceCase):
         self.environment["provider"]["config"]["base_path"] = str(self.root / "other")
         self.assertNotEqual(prepare_lock(self.resolve()).resume_fingerprint, fresh)
         self.environment["provider"]["config"]["base_path"] = str(self.root / "base")
-        self.source["infrastructure"]["clusters"][0]["resources"]["vms"]["spec"]["cores"] = 3
+        vms = self.source["infrastructure"]["clusters"][0]["resources"]["vms"]
+        with patch.dict(vms, count=3):
+            self.assertNotEqual(prepare_lock(self.resolve()).resume_fingerprint, fresh)
+        vms["spec"]["cores"] = 3
         self.assertNotEqual(prepare_lock(self.resolve()).resume_fingerprint, fresh)
 
     def test_pre_replace_failure_preserves_old_lock_and_cleans_temp(self):
