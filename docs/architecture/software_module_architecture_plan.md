@@ -23,9 +23,9 @@ Infrastructure owns VM identity and the `tier` and `cluster` tags. Software may 
 
 These requirement scopes differ from lock identities. Presence of an endpoint provider on one endpoint can satisfy the general placement check. A procedure needing all publishers must validate full participant coverage. Preserve conflict and exclusivity tests from the legacy adapter during [cutover](configuration_restructuring_design.md#71-br23-configuration-and-module-cutover). The descriptor alone does not carry every legacy conflict rule.
 
-## 7. Module Runtime Contract: Implemented Adapter and Proposed API
+## Runtime contract
 
-The installed interfaces below supersede the proposed generic placement and apply API. The old `resource_manager.start`, `PlanEntry` and broad inventory adapter still have transitional consumers. Do not copy their groups or dispatch tables into a new module.
+The old `resource_manager.start`, `PlanEntry` and broad inventory adapter still have transitional consumers. Do not copy their groups or dispatch tables into a new module.
 
 - **Plan.** Return a tuple of `PlaybookAction` for software or `ModuleInvocation` for infrastructure and benchmarks. Exactly one invocation coordinates a benchmark, even with multiple components. Core stamps owner identity, checks repository-relative playbooks, freezes arguments and rejects empty, duplicate or out-of-scope VM targets. Only a benchmark can cite a bound participant capability. Check pinned image owners, roles, targets and alias collisions across phases before staging.
 - **Bind.** Load selected software and benchmark runtimes from the trusted package matching the descriptor. Perform pure preflight against the resolved plan. Keep QEMU-specific deployment in its provider. The current coordinator still has explicit route and topology checks. Successful discovery alone cannot establish executable support.
@@ -33,6 +33,24 @@ The installed interfaces below supersede the proposed generic placement and appl
 - **Retain.** The optional `verify_retained` checks authenticated predecessor evidence against unchanged live software. It receives no staged-image authority. Fail on missing proof or drift. A verifier must not pull, reinstall or repair.
 - **Measure.** A `BenchmarkRuntime` binds a procedure ID to `preflight`, `run_benchmark` and `finalize_result`. Keep participant ownership, verified cleanup and [portable measurements](runtime_execution_pipeline.md#br23-benchmark-procedure-and-results) in the procedure contract.
 
+## Extend an endpoint benchmark
+
+For a new container or command, try the [external workload example](../guides/developer_walkthrough.md#run-an-external-program) first. Change the pinned image and non-secret argument vector in YAML. Write a new benchmark module when you need a different execution or measurement procedure. Keep study-specific case selection and plots in the project.
+
+1. Choose a unique Python package name under `modules/benchmarks/`. In `descriptor.py` export `DESCRIPTOR` with that name and `ModuleKind.BENCHMARK`. Use the same name as `benchmark.type` in YAML. The instance `id` identifies this selection. The [ordinary workload descriptor](../../modules/benchmarks/ordinary_workload/descriptor.py) resolves its options, requests `capability.endpoint_runtime` on the assignment and restricts its invocation and pinned workload image to one endpoint.
+2. Import `BenchmarkRuntime` from `modules.runtime_dispatch`. In the same package export `RUNTIME = BenchmarkRuntime(name, preflight, run_benchmark, finalize_result)` from `runtime.py`. Follow the [working procedure](../../modules/benchmarks/ordinary_workload/runtime.py) from `_planned_scope` through guest binding, execution, cleanup and finalization. Use your own type consistently in the scope check, ownership labels, measurement and final result. Bind only the planned resources. Verify cleanup on failure as well as success.
+3. Select the new type in a private copy of the example. [Plan offline](../guides/developer_walkthrough.md#plan-two-vms-offline) and check the target guest, image, capability provider and lock replay. Exercise the new behavior in a test. Then run the supported topology through the ordinary CLI on an admitted host and inspect the result and teardown.
+
+For a software add-on, follow [endpoint runtime](../../modules/software/endpoint_runtime) for the action and inventory handoff and [software dispatch tests](../../tests/unit/test_software_runtime_dispatch.py) for binding. Infrastructure has a separate provider contract. The current CLI supports QEMU and checks the requested route before effects. Discovering a descriptor does not add a provider implementation.
+
 ## Extension checks
 
-Exercise addition and removal of a minimal module of each retained kind without core edits. Check unknown type, duplicate discovery, defaults, missing/cyclic dependencies, disjoint assignments, empty clauses, reserved tags, ambiguous images and out-of-scope actions before provisioning. Compare the lock and replay after deterministic resolution. Test changed native identity, failed preparation before the first playbook, inventory escape and unsupported retained use. Then use an actual selected module on the normal CLI to prove execution and cleanup. Escalate a needed core change only for a concrete shared requirement. [Operational checks](../guides/operational_testing_strategy.md)
+The [discovery test](../../tests/unit/test_resolved_experiment.py) adds and removes descriptors for all three kinds without editing core code. The [benchmark dispatch fixture](../../tests/unit/test_runtime_dispatch.py) shows a new binding and preflight with deliberately inert execution handlers. Use the [ordinary workload tests](../../tests/unit/test_ordinary_workload.py) for placement, image and replay and the [scoped tests](../../tests/unit/test_scoped_ordinary_workload.py) for success, failure and cleanup with simulated guest commands.
+
+```sh
+python3 -m unittest tests.unit.test_resolved_experiment.ModuleDiscoveryTests \
+    tests.unit.test_software_runtime_dispatch tests.unit.test_runtime_dispatch \
+    tests.unit.test_ordinary_workload tests.unit.test_scoped_ordinary_workload
+```
+
+Cover relevant failure paths in the new module. For example, reject a missing capability or out-of-scope target before provisioning and stop on changed native identity. See the [testing strategy](../guides/operational_testing_strategy.md).

@@ -159,6 +159,10 @@ Check `counts` for 30 images sent, received and processed. Inspect `benchmark/me
 
 On failure stop and preserve the workspace. Check the last successful `deployment_state.json` against `.continuum/state.json` and inspect the [guarded attempts](../architecture/runtime_execution_pipeline.md#continuation-and-cleanup). A failed continuation may retain guests. Leave attempt markers intact.
 
+## Extend the example
+
+The [endpoint benchmark walkthrough](../architecture/software_module_architecture_plan.md#extend-an-endpoint-benchmark) shows how the external program binds to its VM and image, where a new procedure belongs and which tests cover its failure paths. See the [project guides](../README.md) to generate the selected figures and tables from your own results.
+
 ## Diagnose a runtime directory refusal
 
 For a QEMU parent or traversal refusal use `namei -l /path/to/runtime` on the actual owner. Check each component with `env -u POSIXLY_CORRECT getfacl -cnp -- /path/to/component`. The user must own the runtime root. Check the [QEMU service ACL](smoke_runner_isolation.md#canonical-multi-host-admission) as well as the mode bits. Use separate VM storage if a private home blocks traversal. Keep source files, personal keys and results outside the VM path. [Worked example](../development/rework_release_handoff.md#provisioning-and-teardown)

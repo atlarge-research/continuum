@@ -21,7 +21,7 @@ import yaml
 
 from infrastructure.qemu import qemu
 from input.configuration.resolve_experiment import resolve_experiment
-from input.configuration.resolved_lock import prepare_lock
+from input.configuration.resolved_lock import prepare_lock, replay_lock
 from modules.runtime_dispatch import load_software_runtimes, software_action_groups
 from modules.software.kubecontrol import descriptor, runtime
 from modules.software.kubecontrol.node_artifact import NodeArtifact
@@ -92,6 +92,15 @@ class KubecontrolRuntimeTests(unittest.TestCase):
         selection, = experiment.software
         self.assertNotIsInstance(selection.config['node_artifact'], dict)
         prepared_lock = prepare_lock(experiment)
+        self.assertNotIn('kube_version', options)
+        self.assertEqual(selection.config['kube_version'], 'v1.27.0')
+        self.assertIn(('kube-proxy:v1.27.0', (1, 2)), {
+            (image.local_name, image.target_vm_ids)
+            for image in prepared_lock.plan.image_declarations
+        })
+        replayed, plan = replay_lock(json.loads(prepared_lock.serialized))
+        self.assertEqual(plan, prepared_lock.plan)
+        self.assertEqual(prepare_lock(replayed), prepared_lock)
         admitted = load_software_runtimes(experiment, prepared_lock.plan, repo_root=ROOT)
         owner, = admitted
         self.assertEqual((owner.id, admitted[owner].module_type), ('columbo', 'kubecontrol'))
