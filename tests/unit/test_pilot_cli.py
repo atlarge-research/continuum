@@ -22,6 +22,7 @@ from modules.infrastructure.qemu import runtime
 from modules.pilot_execution import RetainedLegCompletion, RetainedLegFailure
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
+from input.configuration.runtime_receipt import canonical_json
 
 
 class PilotCLITests(unittest.TestCase):
@@ -200,41 +201,61 @@ assert not retired.intersection(sys.modules), retired.intersection(sys.modules)
                         self.assertNotIn(event, fixture.events)
                     fixture.effects['RegctlTransport'].assert_not_called()
 
+    def _check_phase_report(self, completion, status=1):
+        """Print a receipt path only for a successful, verified phase."""
+        with redirect_stdout(io.StringIO()) as output:
+            # pylint: disable-next=protected-access
+            self.assertEqual(continuum._report_pilot_result(completion), status)
+        name = "phase_leg.json" if completion.targets else "retained_leg.json"
+        self.assertEqual(output.getvalue(), "" if status else f"{completion.directory / name}\n")
+
     def test_fresh_phase_report_requires_matching_saved_lock_state_and_policy(self):
+        """Reject altered canonical receipts and incomplete snapshots."""
         fixture = pilot_case(self)
         source = fixture.fresh_case(software=True, delete=False)
         result = fixture.invoke(installed_runtime=True, source=source)
         receipt = result.directory / 'phase_leg.json'
         original = receipt.read_bytes()
-        self.assertEqual(continuum._report_pilot_result(result), 0)
+        self._check_phase_report(result, 0)
         variants = (
             {'requested_targets': ['infrastructure']}, {'guests': 'deleted'},
             {'phase_completed': 'infrastructure'}, {'temporary_resource_cleanup': 'failed'},
             {'deployment_teardown': {'requested': True, 'status': 'succeeded'}},
             {'primary_failure_type': 'OSError'}, {'uncertain_resources': ['qemu']},
+            {'lock_sha256': 'sha256:' + 'a' * 64},
             {'deployment_state': {'path': '../state', 'size': 1, 'sha256': 'sha256:' + 'a' * 64}},
         )
         for changes in variants:
             with self.subTest(changes=changes):
                 document = json.loads(original)
                 document.update(changes)
-                receipt.write_text(json.dumps(document))
-                self.assertEqual(continuum._report_pilot_result(result), 1)
+                receipt.write_bytes(canonical_json(document) + b'\n')
+                self._check_phase_report(result)
         receipt.write_bytes(original)
         for name in ('experiment_lock.json', 'deployment_state.json', 'phase_leg.json'):
             path = result.directory / name
             raw = path.read_bytes()
             path.write_bytes(raw + b' ')
-            if name != 'phase_leg.json':
-                self.assertEqual(continuum._report_pilot_result(result), 1)
-            path.unlink()
-            self.assertEqual(continuum._report_pilot_result(result), 1)
+            self._check_phase_report(result)
+            saved = path.rename(path.with_suffix('.saved'))
+            self._check_phase_report(result)
+            saved.rename(path)
             path.write_bytes(raw)
-        self.assertEqual(continuum._report_pilot_result(
-            replace(result, phase_completed='infrastructure')), 1)
-        self.assertEqual(continuum._report_pilot_result(
-            replace(result, delete_requested=True)), 1)
+        self._check_phase_report(result, 0)
+        self._check_phase_report(replace(result, phase_completed='infrastructure'))
+        self._check_phase_report(replace(result, delete_requested=True))
 
+    def test_phase_report_rejects_fifo_before_reading_the_lock(self):
+        """Reject a non-file without waiting for a writer."""
+        fixture = pilot_case(self)
+        source = fixture.fresh_case(software=False, delete=True)
+        result = fixture.invoke(installed_runtime=True, source=source)
+        lock = result.directory / "experiment_lock.json"
+        lock.unlink()
+        os.mkfifo(lock, 0o600)
+        # Intercept the old blocking open while exercising the private nonblocking reader.
+        with patch.object(Path, "read_text", side_effect=AssertionError("unsafe FIFO read")):
+            self._check_phase_report(result)
 
     def test_positional_cli_runs_one_endpoint_selected_ordinary_runtime_offline(self):
         for repository in ("docker.io/redplanet00/ordinary-fixture", "docker.io/library/busybox"):
@@ -354,19 +375,19 @@ assert not retired.intersection(sys.modules), retired.intersection(sys.modules)
             ), 0)
         infrastructure, result, _ = (call.args[0] for call in report.call_args_list)
         directory = fixture.cli_paths["software"]
-        receipt = directory / "retained_leg.json"
-
-        def check(completion, status=1):
-            with redirect_stdout(io.StringIO()) as output:
-                self.assertEqual(continuum._report_pilot_result(completion), status)
-            self.assertEqual(output.getvalue(), "" if status else f"{receipt}\n")
-
-        check(result, 0)
+        self.assertEqual(result.directory, directory)
+        self._check_phase_report(result, 0)
+        experiment = result.prepared.experiment
+        source, *profiles = experiment.sources
+        other = prepare_lock(replace(
+            experiment, sources=(replace(source, sha256="a" * 64), *profiles),
+        ))
+        self.assertEqual(other.resume_fingerprint, result.prepared.resume_fingerprint)
         for changes in (
             {"phase_completed": infrastructure.phase_completed},
             {"phase_completed": None},
             {"run_id": infrastructure.run_id},
-            {"lock_sha256": infrastructure.lock_sha256},
+            {"prepared": other},
             {"cleanup": "unverified"},
             {"guests": "unverified"},
             {"primary_failure": RuntimeError("phase failed")},
@@ -374,22 +395,24 @@ assert not retired.intersection(sys.modules), retired.intersection(sys.modules)
             {"uncertain_resources": ("qemu",)},
         ):
             with self.subTest(changes=changes):
-                check(replace(result, **changes))
+                self._check_phase_report(replace(result, **changes))
 
-        for name in ("deployment_state.json", "experiment_lock.json", receipt.name):
+        for name in ("deployment_state.json", "experiment_lock.json", "retained_leg.json"):
             with self.subTest(file=name):
                 path = directory / name
                 original = path.read_bytes()
                 try:
                     path.write_bytes(b"{")
-                    check(result)
+                    self._check_phase_report(result)
                 finally:
                     path.write_bytes(original)
 
     def test_retained_failure_reports_only_a_published_evidence_location(self):
         with tempfile.TemporaryDirectory() as directory:
+            source = Path(__file__).resolve().parents[2] / "configs/experiments/template.yaml"
+            prepared = prepare_lock(resolve_experiment(source))
             result = RetainedLegCompletion(
-                "run", Path(directory), "sha256:" + "a" * 64, "infrastructure",
+                "run", Path(directory), prepared, "infrastructure",
                 "unverified", "unverified", RuntimeError("software failed"), (), ("qemu",),
             )
             failure = RetainedLegFailure(result)

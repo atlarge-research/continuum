@@ -40,7 +40,7 @@ from infrastructure.qemu.qemu import BaseRecipe, validate_base_recipe_variables
 from infrastructure.registry_forwarding import registry_forwards
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_experiment import Phase
-from input.configuration.resolved_lock import prepare_lock
+from input.configuration.resolved_lock import PreparedLock, prepare_lock
 from input.configuration.runtime_receipt import canonical_json, decode_json, write_private_receipt
 from input.configuration.validation_utils import is_int
 from modules.infrastructure.qemu import runtime as qemu_runtime
@@ -902,11 +902,11 @@ def _finish_fresh_benchmark(prepared, directory, run_id, progress, finalize_resu
 
 @dataclass(frozen=True)
 class PhaseLegCompletion:
-    """Phase-only evidence, including the unchanged historical retained-leg representation."""
+    """Bind the final phase report to the lock prepared before execution."""
 
     run_id: str
     directory: Path
-    lock_sha256: str
+    prepared: PreparedLock = field(repr=False)
     phase_completed: Phase | None
     guests: str
     cleanup: str
@@ -941,7 +941,8 @@ RetainedLegFailure = PhaseLegFailure
 def _leg_receipt(result):
     """Shared nonbenchmark receipt fields; the original retained variant stays readable."""
     return {
-        "schema_version": 1, "run_id": result.run_id, "lock_sha256": result.lock_sha256,
+        "schema_version": 1, "run_id": result.run_id,
+        "lock_sha256": _sha256(result.prepared.serialized),
         "phase_completed": result.phase_completed, "guests": result.guests,
         "temporary_resource_cleanup": result.cleanup,
         "primary_failure_type": (
@@ -1151,7 +1152,7 @@ def _finish_fresh_phase(prepared, directory, run_id, progress, deployment):
     )
     delete = experiment.provider.config["delete_on_exit"]
     result = PhaseLegCompletion(
-        str(run_id), directory, _sha256(prepared.serialized),
+        str(run_id), directory, prepared,
         progress.phase, ("deleted" if delete else "intentionally-retained") if verified
         else "unverified", cleanup, progress.primary, tuple(progress.cleanup_failures),
         tuple(progress.uncertain_resources), targets=experiment.run.targets,
@@ -1405,7 +1406,7 @@ def _run_retained_experiment(experiment, prepared, admission, *, repo_root, atte
     elif progress.uncertain_resources or not progress.deployment_entered:
         cleanup = "unverified"
     result = RetainedLegCompletion(
-        str(run_id), directory, _sha256(prepared.serialized),
+        str(run_id), directory, prepared,
         progress.phase, "intentionally-retained" if (
             progress.deployment_entered and "qemu-rollback" not in progress.uncertain_resources
         ) else "unverified",

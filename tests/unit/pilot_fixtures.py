@@ -549,8 +549,8 @@ class PilotCase(unittest.TestCase):
         write_state(prior, prepared, deployment.owners, deployment.allocations, state)
         write_private_receipt(root / "experiment_lock.json", prepared.serialized, "lock")
         write_private_receipt(directory / "experiment_lock.json", prepared.serialized, "lock")
-        completion = pilot_execution.PhaseLegCompletion(str(UUID(int=100)), directory,
-            "sha256:" + hashlib.sha256(prepared.serialized).hexdigest(), "software",
+        completion = pilot_execution.PhaseLegCompletion(
+            str(UUID(int=100)), directory, prepared, "software",
             "intentionally-retained", "verified", None, (), ())
         leg = {**pilot_execution._leg_receipt(completion), "kind": "ContinuumPhaseLeg"}
         if producer == "fresh":

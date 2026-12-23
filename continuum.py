@@ -40,15 +40,13 @@ def _report_pilot_result(result_path):
 def _report_phase_result(completion):
     """Match the coordinator's completion to the saved phase, lock and state."""
     # pylint: disable=import-outside-toplevel
-    from input.configuration.resolved_lock import load_lock, prepare_lock
     from modules.pilot_execution import read_fresh_phase_result, read_retained_phase_result
 
     if completion.failed or completion.cleanup != "verified":
         return 1
     directory = completion.directory
+    prepared = completion.prepared
     try:
-        experiment, _plan = load_lock(directory / "experiment_lock.json")
-        prepared = prepare_lock(experiment)
         if completion.targets:
             receipt = read_fresh_phase_result(directory, prepared, run_id=completion.run_id)
             teardown = receipt["deployment_teardown"]
@@ -61,7 +59,6 @@ def _report_phase_result(completion):
             receipt = read_retained_phase_result(directory, prepared, run_id=completion.run_id)
             path = directory / "retained_leg.json"
         if (receipt["run_id"] != completion.run_id
-                or receipt["lock_sha256"] != completion.lock_sha256
                 or receipt["phase_completed"] != completion.phase_completed
                 or receipt["guests"] != completion.guests):
             return 1
