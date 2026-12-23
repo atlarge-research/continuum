@@ -1287,14 +1287,6 @@ def _domain_uuids(config, owner, *filters):
     return uuids
 
 
-def _domain_names(config, owner):
-    return {
-        line.strip()
-        for line in _system_virsh(config, owner, "list", "--all", "--name")
-        if line.strip()
-    }
-
-
 def _domain_xml(config, owner, uuid, *options):
     output = _system_virsh(config, owner, "dumpxml", *options, uuid)
     try:
@@ -1306,12 +1298,12 @@ def _domain_xml(config, owner, uuid, *options):
     return domain
 
 
-def _disk_paths(config, owner, domain, *, startup):
+def _disk_paths(config, owner, domain):
     paths = set()
     for source in domain.findall("./devices/disk//source"):
         paths.update(source.get(key) for key in ("file", "dev", "dir") if source.get(key))
         pool, volume = source.get("pool"), source.get("volume")
-        if startup and (pool or volume):
+        if pool or volume:
             if not (pool and volume):
                 raise RuntimeError(f"Incomplete libvirt volume source on {owner.name}")
             result = _system_virsh(config, owner, "vol-path", f"--pool={pool}", f"--vol={volume}")
@@ -1368,54 +1360,39 @@ def _owned_startup_workspaces(config, owner, workspaces):
     return {path for path, workspace_uid in zip(directories, uids) if workspace_uid == uid[0]}
 
 
-def _cleanup_targets(config, owner, *, startup):
-    """Read inventory and prove ownership before the caller mutates any host."""
+def _fresh_inventory(config, owner):
+    """Refuse conflicting guests and return the full pre-launch UUID set for rollback."""
     expected = set(
         owner.cloud_controller_names + owner.cloud_names + owner.edge_names
         + owner.endpoint_names + owner.base_names
     )
     # Domain names carry the controller username, which may differ from the worker login.
-    suffix = r"[^/\s]+" if startup else re.escape(config["username"])
     names = re.compile(
         r"(?:cloud_controller|(?:cloud|edge|endpoint|base)[0-9]+"
         r"|base_(?:cloud|edge)_[a-zA-Z0-9_-]+_np1_mm[01]_[0-9]+"
-        r"|base_endpoint_np1_mm[01]_[0-9]+)_" + suffix
+        r"|base_endpoint_np1_mm[01]_[0-9]+)_[^/\s]+"
     )
     uuids = _domain_uuids(config, owner)
     transient = set(_domain_uuids(config, owner, "--transient"))
     if not transient.issubset(uuids):
-        raise RuntimeError(f"System libvirt inventory changed during cleanup on {owner.name}")
+        raise RuntimeError(f"System libvirt inventory changed during inspection on {owner.name}")
 
     base = config["infrastructure"]["base_path"]
     root = os.path.join(base, ".continuum/images")
     lexical_root = os.path.normpath(root)
     entries = []
     references = set()
-    identities = [(uuid, None) for uuid in uuids]
-    if not startup:
-        identities = []
-        for name in sorted(expected & _domain_names(config, owner)):
-            if not names.fullmatch(name):
-                raise RuntimeError(f"Unexpected saved QEMU domain name {name!r} on {owner.name}")
-            result = _system_virsh(config, owner, "domuuid", name)
-            matching = [line.strip() for line in result if line.strip()]
-            if len(matching) != 1 or matching[0] not in uuids:
-                raise RuntimeError(f"Cannot bind saved domain {name} to a UUID on {owner.name}")
-            identities.append((matching[0], name))
-
-    for uuid, expected_name in identities:
+    for uuid in uuids:
         active_xml = _domain_xml(config, owner, uuid)
         name = active_xml.findtext("name")
-        if expected_name is not None and name != expected_name:
-            raise RuntimeError(f"Saved domain {expected_name} changed identity on {owner.name}")
-        sources = _disk_paths(config, owner, active_xml, startup=startup)
-        if startup and uuid not in transient:
+        sources = _disk_paths(config, owner, active_xml)
+        if uuid not in transient:
             inactive = _domain_xml(config, owner, uuid, "--inactive")
-            sources.update(_disk_paths(config, owner, inactive, startup=True))
+            sources.update(_disk_paths(config, owner, inactive))
         references.update(sources)
         disks = _domain_file_disks(active_xml)
         old_root = ""
-        if startup and uuid in transient and names.fullmatch(name) and disks.get("vda"):
+        if uuid in transient and names.fullmatch(name) and disks.get("vda"):
             parent = os.path.dirname(disks["vda"])
             if (os.path.isabs(parent) and parent.endswith("/.continuum/images")
                     and disks == _expected_disk_pair(name, parent)):
@@ -1450,65 +1427,31 @@ def _cleanup_targets(config, owner, *, startup):
                 startup_workspaces[uuid] = workspace
     owned_workspaces = _owned_startup_workspaces(config, owner, set(startup_workspaces.values()))
 
-    targets = []
-    for uuid, name, disks, sources, _ in entries:
-        owned = (
-            startup_workspaces.get(uuid) in owned_workspaces if startup else
-            uuid in transient and {dev: paths.get(path) for dev, path in disks.items()}
-            == _expected_disk_pair(name, canonical_root)
-        )
-        if owned:
-            targets.append((uuid, name))
+    conflicts = []
+    for uuid, name, _, sources, _ in entries:
+        if startup_workspaces.get(uuid) in owned_workspaces:
+            conflicts.append(f"{name} ({uuid})")
             continue
-        if name in expected or (startup and any(
+        if name in expected or any(
             os.path.commonpath([canonical_root, paths[path]]) == canonical_root
             or (os.path.isabs(lexical_root) and os.path.isabs(path)
                 and os.path.commonpath([lexical_root, path]) == lexical_root)
             for path in sources
-        )):
+        ):
             raise RuntimeError(
                 f"Protected system libvirt domain {name} ({uuid}) on {owner.name} "
                 f"conflicts with the planned workspace {canonical_root}"
             )
-    return expected, targets, set(uuids)
-
-
-def _cleanup_domains(config, machines, *, startup):
-    inventories = [
-        (owner, *_cleanup_targets(config, owner, startup=startup)) for owner in machines
-    ]
-    failures = []
-    for owner, expected, targets, initial_uuids in inventories:
-        for uuid, name in targets:
-            try:
-                _system_virsh(config, owner, "destroy", uuid)
-            except RuntimeError as exc:
-                failures.append(f"{name} ({uuid}) on {owner.name}: {exc}")
-
-        try:
-            remaining_uuids = set(_domain_uuids(config, owner))
-            if startup and remaining_uuids - initial_uuids:
-                failures.append(f"System libvirt inventory changed during startup on {owner.name}")
-            remaining_names = _domain_names(config, owner)
-            for uuid, name in targets:
-                if uuid in remaining_uuids:
-                    failures.append(f"{name} ({uuid}) still present on {owner.name}")
-            conflicts = (expected | {name for _, name in targets}) & remaining_names
-            if conflicts:
-                failures.append(f"Domains still present on {owner.name}: {', '.join(sorted(conflicts))}")
-        except RuntimeError as exc:
-            failures.append(str(exc))
-    if failures:
-        raise RuntimeError("QEMU cleanup could not be verified:\n" + "\n".join(failures))
-
-
-def cleanup_startup(config, machines):
-    """Stop old Continuum guests owned by the physical login on each host."""
-    _cleanup_domains(config, machines, startup=True)
+    if conflicts:
+        raise RuntimeError(
+            f"Unexpected same-account QEMU reclaim candidates on {owner.name}: "
+            + ", ".join(conflicts)
+        )
+    return frozenset(uuids)
 
 
 def inspect_fresh_start(config, owner, *, required_vcpus):
-    """Read the system inventory and refuse any account-wide reclaim in a pilot."""
+    """Check KVM capacity and the system inventory without reclaiming existing guests."""
     output = _system_virsh(config, owner, "domcapabilities", "--virttype", "kvm")
     try:
         capabilities = ElementTree.fromstring("\n".join(output))
@@ -1517,13 +1460,7 @@ def inspect_fresh_start(config, owner, *, required_vcpus):
         raise RuntimeError(f"Cannot verify KVM domain capabilities on {owner.name}") from exc
     if capabilities.findtext("domain") != "kvm" or vcpus < required_vcpus:
         raise RuntimeError(f"KVM on {owner.name} cannot host a {required_vcpus}-vCPU guest")
-    _, targets, uuids = _cleanup_targets(config, owner, startup=True)
-    if targets:
-        names = ", ".join(f"{name} ({uuid})" for uuid, name in targets)
-        raise RuntimeError(
-            f"Unexpected same-account QEMU reclaim candidates on {owner.name}: {names}"
-        )
-    return frozenset(uuids)
+    return _fresh_inventory(config, owner)
 
 
 @dataclass(frozen=True)
@@ -1655,11 +1592,6 @@ def destroy_bound_domains(config, owner, bound):
         failures.append(f"Bound QEMU domains remain on {owner.name}: {', '.join(retained)}")
     if failures:
         raise RuntimeError("\n".join(failures))
-
-
-def delete_vms(config, machines):
-    """Tear down only the state-attributed transient domains of this deployment."""
-    _cleanup_domains(config, machines, startup=False)
 
 
 def add_options(_config):
@@ -2223,7 +2155,7 @@ def scrub_unattached_seeds(config, owner):
         for domain in domains:
             names.add(domain.findtext("name"))
             disk_sources.update(_owner_realpaths(
-                config, owner, _disk_paths(config, owner, domain, startup=True)))
+                config, owner, _disk_paths(config, owner, domain)))
     if not transient <= uuids or set(_domain_uuids(config, owner)) != uuids:
         raise RuntimeError("QEMU inventory changed before seed cleanup")
     retired = set()

@@ -653,14 +653,12 @@ class RunnerUtilityTests(unittest.TestCase):
 [ "$1" = --connect ] && [ "$2" = qemu:///system ] || exit 0
 shift 2
 case "$1" in
-  list) case "$*" in *--name) cut -d" " -f2 "$DOMAINS";;
-                      *) cut -d" " -f1 "$DOMAINS";; esac ;;
+  list) cut -d" " -f1 "$DOMAINS" ;;
   dumpxml) n=$(awk -v id="$2" '$1 == id { print $2 }' "$DOMAINS")
     printf '<domain><name>%s</name><uuid>%s</uuid><devices>' "$n" "$2"
     printf '<disk type="file"><source file="%s/%s.qcow2"/><target dev="vda"/></disk>' "$IMAGES" "$n"
     printf '<disk type="file"><source file="%s/user_data_%s.img"/><target dev="vdb"/></disk>' "$IMAGES" "$n"
     printf '</devices></domain>' ;;
-  domuuid) awk -v name="$2" '$2 == name { print $1 }' "$DOMAINS" ;;
   destroy) sed -i "/^$2 /d" "$DOMAINS" ;;
   *) exit 2 ;;
 esac
@@ -684,9 +682,8 @@ exec /bin/sh -c "$*"
             remote = root / "remote-domains"
             config = {
                 "username": "test",
-                "infrastructure": {"base_path": tempdir, "delete_on_exit": True,
-                                   "infra_only": False, "provider": "qemu"},
-                "benchmark": {"resource_manager_only": False},
+                "infrastructure": {"base_path": tempdir},
+                "qemu_owner_roots": {"operator@external.invalid": tempdir},
             }
             with mock.patch.dict(os.environ, {
                 "PATH": os.pathsep.join((tempdir, os.defpath)),
@@ -698,11 +695,16 @@ exec /bin/sh -c "$*"
                     with self.subTest(owner=name):
                         owner = Machine(name, is_local)
                         owner.cloud_names = ["cloud0_test"]
-                        unrelated = "00000000-0000-4000-8000-000000000002 unrelated_other\n"
+                        previous = "00000000-0000-4000-8000-000000000002"
+                        unrelated = f"{previous} unrelated_other\n"
                         original = "00000000-0000-4000-8000-000000000001 cloud0_test\n" + unrelated
                         local.write_text(original, encoding="utf-8")
                         remote.write_text(original, encoding="utf-8")
-                        qemu.delete_vms(config, [owner])
+                        bound, problems = qemu.bind_new_domains(config, owner, {previous})
+                        self.assertEqual(problems, ())
+                        self.assertEqual([d.name for d in bound], ["cloud0_test"])
+                        qemu.verify_bound_domains(config, owner, bound)
+                        qemu.destroy_bound_domains(config, owner, bound)
                         target, other = (local, remote) if is_local else (remote, local)
                         self.assertEqual(target.read_text(encoding="utf-8"), unrelated)
                         self.assertEqual(other.read_text(encoding="utf-8"), original)

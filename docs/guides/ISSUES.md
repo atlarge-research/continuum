@@ -4,7 +4,7 @@ Preserve the exact CLI output and the reported invocation directory. Identify th
 
 ## Provisioning or teardown
 
-**Domain already exists or reappears.** The system libvirt connection matters. On node2 a bare `virsh` used the empty session connection while guests remained on `qemu:///system`. Inspect the latter on every physical owner. Check the actual UUID, both disks, workspace, login, name and concurrent inventory. A name suffix or private directory alone cannot prove ownership. The ordinary CLI refuses same-account reclaim candidates even across workspaces. The legacy QEMU cleanup helper can stop verified older guests. Keep it out of fresh launches. Protect retained allocations before retrying.
+**Domain already exists or reappears.** The system libvirt connection matters. On node2 a bare `virsh` used the empty session connection while guests remained on `qemu:///system`. Inspect the latter on every physical owner. Check the actual UUID, both disks, workspace, login, name and concurrent inventory. A name suffix or private directory alone cannot prove ownership. The ordinary CLI refuses same-account reclaim candidates even across workspaces. During teardown it rechecks the owner, name and disks of each bound transient UUID before stopping it and confirms that the UUID is gone. Protect retained allocations before retrying.
 
 **Guest remains after requested deletion.** Check the delete policy and each owner’s result. Preserve state, logs, XML, disk references and unrelated inventory. Verify absence on the original connection after authorized scoped cleanup. Stop on uncertainty. A dropped guard or closed local SSH process leaves the remote outcome unknown. [Failure evidence](../development/rework_release_handoff.md#provisioning-and-teardown)
 

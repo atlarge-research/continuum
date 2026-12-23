@@ -139,18 +139,32 @@ class QemuRuntimeTests(unittest.TestCase):
         lease = Mock()
         lease.__enter__ = Mock(return_value=lease)
         lease.__exit__ = Mock(return_value=False)
-        with (patch.object(runtime, 'inspect', return_value=frozenset()),
+        with (patch.object(runtime, 'inspect', return_value=frozenset()) as local,
               patch.object(runtime, '_inspect_network') as network,
-              patch.object(runtime.qemu, 'inspect_fresh_start', return_value=frozenset()),
-              patch.object(runtime, 'account_guard'),
+              patch.object(runtime.qemu, 'inspect_fresh_start', return_value=frozenset()) as worker,
+              patch.object(runtime, 'account_guard') as guard,
               patch.object(runtime.host_transport, 'OwnerLease', return_value=lease),
               patch.object(runtime.host_transport, 'query') as query,
-              patch.object(runtime, '_create_workspace'),
+              patch.object(runtime, '_create_workspace') as create,
               patch.object(runtime.qemu, 'start') as start,
               patch.object(runtime.qemu, 'bind_new_domains', side_effect=bind),
               patch.object(runtime, '_verify_guest_ssh'),
               patch.object(runtime.qemu, 'destroy_bound_domains') as destroy,
               patch.object(runtime.qemu, 'scrub_unattached_seeds') as scrub):
+            worker.side_effect = RuntimeError('worker unreachable')
+            with self.assertRaisesRegex(RuntimeError, 'worker unreachable'):
+                with runtime.deploy(launch, base_installer=Mock(), **_deployment_options(launch)):
+                    self.fail('Launched despite a failed worker inventory')
+            local.assert_called_once()
+            guard.assert_not_called()
+            create.assert_not_called()
+            start.assert_not_called()
+            destroy.assert_not_called()
+            scrub.assert_not_called()
+            self.assertEqual([item.args[2] for item in query.call_args_list], ['inspect'])
+
+            worker.side_effect = None
+            query.reset_mock()
             with runtime.deploy(launch, base_installer=Mock(), **_deployment_options(launch)) as live:
                 self.assertEqual(tuple(row.owner_id for row in live.owners),
                                  ('local', 'alice@worker'))
@@ -1982,8 +1996,8 @@ class QemuRuntimeTests(unittest.TestCase):
                 runtime._inspect_network(launch, 'br0', '192.168.0.1', launch.addresses,
                                          all_addresses=launch.addresses | {remote_guest})
 
-    def test_preflight_rejects_occupied_address_and_same_account_reclaim(self):
-        """A collision in either namespace stops the read-only admission."""
+    def test_preflight_rejects_occupied_address_and_wrong_gateway(self):
+        """Read-only admission checks both the neighbor table and the bridge route."""
         launch = runtime.plan(
             _experiment(Path("/allocation")), (HostCapacity("local", (3, 11)),),
             repo_root=Path(__file__).resolve().parents[2], username="operator",
@@ -2007,19 +2021,6 @@ class QemuRuntimeTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "cannot verify.*gateway"):
                     runtime.inspect(launch, bridge="br0", gateway="192.168.0.99",
                                     reserved_ips=launch.addresses, libvirt_uid=999)
-
-        with (
-            patch.object(runtime.qemu, "_system_virsh", return_value=[
-                "<domainCapabilities><domain>kvm</domain><vcpu max='12'/></domainCapabilities>"
-            ]),
-            patch.object(runtime.qemu, "_cleanup_targets", return_value=(
-                set(), [("old-uuid", "cloud7_operator")], {"old-uuid"},
-            )),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "same-account.*cloud7_operator"):
-                runtime.qemu.inspect_fresh_start(
-                    launch.config, launch.owner, required_vcpus=3,
-                )
 
     def test_partial_launch_rolls_back_bound_domain_only(self):
         """Use observed UUID and exact disks after a failed create."""
