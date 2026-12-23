@@ -29,7 +29,7 @@ class KataDockerPackageTests(unittest.TestCase):
             return kata_query(fixture, context, _context, guest, args, **kwargs)
 
         with mock.patch.object(runtime.artifact, 'verify_archive', return_value=Path('/kata')), \
-                mock.patch.object(runtime.kubecontrol, 'verify_node_artifact', return_value=node), \
+                mock.patch.object(runtime.kubecontrol, 'read_node_manifest', return_value=node), \
                 mock.patch.object(runtime, 'retained_query', side_effect=query), \
                 mock.patch.object(runtime.kubecontrol.kubernetes, 'retained_query',
                                   side_effect=query), \

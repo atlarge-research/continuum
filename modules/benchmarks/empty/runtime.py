@@ -32,7 +32,7 @@ from modules.infrastructure.qemu.runtime import Deployment
 from modules.infrastructure.qemu.deployment_state import GuestBinding
 from modules.runtime_dispatch import BenchmarkRuntime
 from modules.software.kubecontrol import runtime as kubecontrol
-from modules.software.kubecontrol.node_artifact import verify_node_artifact, NodeArtifact
+from modules.software.kubecontrol.node_artifact import read_node_manifest, NodeArtifact
 from modules.software.kubernetes.runtime_assets import check_cri_image, static_mirror_native_uid
 from modules.benchmarks.empty import analysis
 from resource_manager.owned_plan import ModuleInvocation
@@ -851,7 +851,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                                               owner, declarations)
         software_phase, = (phase for phase in plan.phases if phase.phase == 'software')
         bound_software = software_images(software_phase, software, staged, forwards)
-        artifact = verify_node_artifact(software.config['node_artifact'])
+        artifact = read_node_manifest(software.config['node_artifact'])
         trace.require(artifact.source['patch_sha256'] == trace.PATCH_SHA256,
                       'R03 requires the corrected correlated instrumentation source')
         (directory/'benchmark').mkdir(mode=0o700)

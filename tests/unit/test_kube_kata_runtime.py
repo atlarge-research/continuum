@@ -470,7 +470,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
 
         with mock.patch.object(runtime.artifact, "verify_archive",
                                return_value=Path("/kata.tar.xz")), \
-                mock.patch.object(runtime.kubecontrol, "verify_node_artifact", return_value=node), \
+                mock.patch.object(runtime.kubecontrol, "read_node_manifest", return_value=node), \
                 mock.patch.object(runtime, "retained_query", side_effect=query), \
                 mock.patch.object(runtime.kubecontrol.kubernetes, "retained_query",
                                   side_effect=query), \
@@ -722,7 +722,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
             return output
 
         with mock.patch.object(runtime.artifact, 'verify_archive', return_value=Path('/kata.xz')), \
-                mock.patch.object(runtime.kubecontrol, 'verify_node_artifact', return_value=node), \
+                mock.patch.object(runtime.kubecontrol, 'read_node_manifest', return_value=node), \
                 mock.patch.object(runtime, 'retained_query', side_effect=query), \
                 mock.patch.object(runtime.kubecontrol.kubernetes, 'retained_query',
                                   side_effect=query), \
@@ -761,7 +761,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
             return kata_query(fixture, context, *args, **kwargs)
 
         with mock.patch.object(runtime.artifact, "verify_archive") as archive, \
-                mock.patch.object(runtime.kubecontrol, "verify_node_artifact", return_value=node), \
+                mock.patch.object(runtime.kubecontrol, "read_node_manifest", return_value=node), \
                 mock.patch.object(runtime.kubecontrol.kubernetes, "retained_query",
                                   side_effect=query), \
                 mock.patch("modules.software.kubernetes.runtime_assets.FLANNEL_MANIFEST_SHA256",
@@ -793,7 +793,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
 
         with mock.patch.object(runtime.artifact, "verify_archive",
                                return_value=Path("/kata.tar.xz")), \
-                mock.patch.object(runtime.kubecontrol, "verify_node_artifact", return_value=node), \
+                mock.patch.object(runtime.kubecontrol, "read_node_manifest", return_value=node), \
                 mock.patch.object(runtime, "retained_query", side_effect=query), \
                 mock.patch.object(runtime.kubecontrol.kubernetes, "retained_query",
                                   side_effect=query), \
@@ -834,7 +834,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
 
         with mock.patch.object(runtime.artifact, "verify_archive",
                                return_value=Path("/kata.tar.xz")), \
-                mock.patch.object(runtime.kubecontrol, "verify_node_artifact", return_value=node), \
+                mock.patch.object(runtime.kubecontrol, "read_node_manifest", return_value=node), \
                 mock.patch.object(runtime, "retained_query", side_effect=query), \
                 mock.patch("modules.software.phase_execution.retained_query", side_effect=query), \
                 mock.patch.object(runtime.kubecontrol.kubernetes, "retained_query",

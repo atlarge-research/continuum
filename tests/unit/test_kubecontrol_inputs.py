@@ -1,6 +1,6 @@
 """Offline kubecontrol descriptor and portable node artifact admission tests."""
 
-# pylint: disable=missing-class-docstring,missing-function-docstring,import-outside-toplevel
+# pylint: disable=missing-class-docstring,missing-function-docstring
 
 import copy
 import hashlib
@@ -10,7 +10,11 @@ import unittest
 from unittest import mock
 import zlib
 
+from modules.software.kubecontrol.archive import Budget
 from modules.software.kubecontrol.descriptor import DESCRIPTOR
+from modules.software.kubecontrol.node_artifact import (
+    read_node_manifest, resolve_option, verify_node_artifact,
+)
 from projects.columbo import artifacts
 from tests.unit.kubernetes_fixtures import control_config, control_options
 from tests.unit.node_artifact_fixtures import node_archive, save_manifest
@@ -57,7 +61,6 @@ class KubecontrolInputTests(unittest.TestCase):
                 control_config(options)
 
     def test_locator_is_closed_canonical_and_hash_pinned(self):
-        from modules.software.kubecontrol.node_artifact import resolve_option
         valid = control_options()["node_artifact"]
         for key, value in (("archive", "relative"), ("manifest", "/a/../b"),
                            ("archive", "//private/file"), ("archive", "/private//file"),
@@ -69,7 +72,6 @@ class KubecontrolInputTests(unittest.TestCase):
             resolve_option({})
 
     def test_locator_accepts_immutable_mappings_without_relaxing_its_closed_contract(self):
-        from modules.software.kubecontrol.node_artifact import resolve_option
         valid = control_options()['node_artifact']
         normalized = resolve_option(MappingProxyType(valid))
         self.assertEqual(normalized, valid)
@@ -82,17 +84,15 @@ class KubecontrolInputTests(unittest.TestCase):
                 resolve_option(value)
 
     def test_verified_record_contains_only_runtime_inputs(self):
-        from modules.software.kubecontrol.node_artifact import verify_node_artifact
         result, option = node_archive(self)
         artifact = verify_node_artifact(option)
         self.assertEqual(artifact.archive, Path(option["archive"]))
         self.assertEqual(set(artifact.member_hashes), set(artifacts.NODE_ROLES))
         self.assertEqual(artifact.source, result["source"])
         self.assertEqual(artifact.native_requirements, result["native_requirements"])
+        self.assertEqual(read_node_manifest(option), artifact)
 
     def test_manifest_and_archive_share_the_callers_read_budget(self):
-        from modules.software.kubecontrol.archive import Budget
-        from modules.software.kubecontrol.node_artifact import verify_node_artifact
         _, option = node_archive(self)
         total = sum(Path(option[key]).stat().st_size + 1 for key in ("manifest", "archive"))
         budget = Budget(read_cap=total - 1)
@@ -104,7 +104,6 @@ class KubecontrolInputTests(unittest.TestCase):
         self.assertEqual(exact.read_bytes, total)
 
     def test_missing_corrupt_hash_and_symlink_inputs_fail(self):
-        from modules.software.kubecontrol.node_artifact import verify_node_artifact
         _result, option = node_archive(self)
         for key in ("sha256", "manifest_sha256"):
             with self.subTest(key=key), self.assertRaises(ValueError):
@@ -122,7 +121,6 @@ class KubecontrolInputTests(unittest.TestCase):
             verify_node_artifact(option)
 
     def test_manifest_shape_native_projection_and_binary_members_fail_closed(self):
-        from modules.software.kubecontrol.node_artifact import verify_node_artifact
         result, option = node_archive(self)
         cases = []
         for key, value in (("kind", "foreign"), ("schema_version", True),
@@ -142,11 +140,11 @@ class KubecontrolInputTests(unittest.TestCase):
             cases.append(value)
         for value in cases:
             save_manifest(value, option)
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                verify_node_artifact(option)
+            for read in (verify_node_artifact, read_node_manifest):
+                with self.subTest(value=value, read=read), self.assertRaises(ValueError):
+                    read(option)
 
     def test_pinned_manifest_rejects_ambiguous_json_in_an_unused_field(self):
-        from modules.software.kubecontrol.node_artifact import verify_node_artifact
         _, option = node_archive(self)
         manifest = Path(option["manifest"])
         manifest.chmod(0o600)
@@ -164,7 +162,6 @@ class KubecontrolInputTests(unittest.TestCase):
                         verify_node_artifact(option)
 
     def test_rehashed_corrupt_archive_is_rejected(self):
-        from modules.software.kubecontrol.node_artifact import verify_node_artifact
         result, option = node_archive(self)
         archive = Path(option["archive"])
         raw = archive.read_bytes()

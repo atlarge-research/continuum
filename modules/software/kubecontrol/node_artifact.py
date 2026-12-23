@@ -42,7 +42,7 @@ def resolve_option(value):
 
 @dataclass(frozen=True)
 class NodeArtifact:
-    """Verified archive identity and the inputs needed by the software lifecycle."""
+    """Pinned source and expected binary identities for one node archive."""
 
     archive: Path
     sha256: str
@@ -80,13 +80,10 @@ def _native(value):
                  "Static binary has dynamic requirements")
 
 
-def verify_node_artifact(option, budget=None):
-    """Read bounded pinned metadata and verify the exact canonical node archive."""
+def _manifest(option, budget):
     option = resolve_option(option)
-    budget = budget or archive.Budget()
-    archive_path, manifest = Path(option["archive"]), Path(option["manifest"])
-    for path in (archive_path, manifest):
-        _require(path.resolve(strict=True) == path, "Canonical artifact path required")
+    manifest = Path(option["manifest"])
+    _require(manifest.resolve(strict=True) == manifest, "Canonical artifact path required")
     raw = archive.read_bytes(
         manifest, {"bytes": manifest.stat().st_size, "sha256": option["manifest_sha256"]},
         budget, cap=16 * archive.MIB,
@@ -102,8 +99,7 @@ def verify_node_artifact(option, budget=None):
     node = value.get("node_archive")
     _require(isinstance(node, dict) and set(node) == {"bytes", "sha256"}
              and type(node["bytes"]) is int and 0 < node["bytes"] <= 640 * archive.MIB
-             and node["sha256"] == option["sha256"]
-             and archive_path.stat().st_size == node["bytes"], "Node archive pin/size mismatch")
+             and node["sha256"] == option["sha256"], "Node archive pin/size mismatch")
     members = value.get("node_members")
     _require(isinstance(members, dict) and all(isinstance(name, str) for name in members),
              "Invalid node member projection")
@@ -117,8 +113,31 @@ def verify_node_artifact(option, budget=None):
                  and type(row.get("mode")) is int and row["mode"] == 0o755
                  and type(row.get("bytes")) is int and row["bytes"] > 0
                  and _sha(row.get("sha256")), "Invalid executable node binary member")
-    archive.verify_archive(archive_path, members, epoch, budget, option["sha256"])
+    artifact = NodeArtifact(
+        Path(option["archive"]), option["sha256"], value["source"],
+        {role: members[prefix + role]["sha256"] for role in archive.NODE_ROLES},
+        value["native_requirements"],
+    )
+    return artifact, value
+
+
+def read_node_manifest(option):
+    """Read pinned expectations for checks against installed binaries."""
+    budget = archive.Budget()
+    artifact, value = _manifest(option, budget)
+    archive.check_manifest(value["node_members"], file_cap=320 * archive.MIB)
     budget.check(terminal=True)
-    return NodeArtifact(archive_path, option["sha256"], value["source"],
-                        {role: members[prefix + role]["sha256"] for role in archive.NODE_ROLES},
-                        value["native_requirements"])
+    return artifact
+
+
+def verify_node_artifact(option, budget=None):
+    """Verify the complete installation archive before building or reusing a base."""
+    budget = budget or archive.Budget()
+    artifact, value = _manifest(option, budget)
+    path = artifact.archive
+    _require(path.resolve(strict=True) == path, "Canonical artifact path required")
+    _require(path.stat().st_size == value["node_archive"]["bytes"],
+             "Node archive pin/size mismatch")
+    archive.verify_archive(path, value["node_members"], value["epoch"], budget, artifact.sha256)
+    budget.check(terminal=True)
+    return artifact

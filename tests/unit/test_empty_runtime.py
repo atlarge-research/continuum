@@ -949,7 +949,7 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
             with patch.object(runtime.shared, '_bound_images', return_value=(
                     {1: run.controller, 2: run.worker}, images)), \
                     patch.object(runtime, 'software_images', return_value={}), \
-                    patch.object(runtime, 'verify_node_artifact', return_value=SimpleNamespace(
+                    patch.object(runtime, 'read_node_manifest', return_value=SimpleNamespace(
                         source={'patch_sha256': trace.PATCH_SHA256})), \
                     patch.object(runtime, '_Run', return_value=run), \
                     patch.object(runtime.clock, 'Window'), \
@@ -2061,7 +2061,7 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                 guests = {1: SimpleNamespace(), 2: SimpleNamespace()}
                 with patch.object(runtime.shared, '_bound_images', return_value=(guests, images)), \
                         patch.object(runtime, 'software_images', return_value={}), \
-                        patch.object(runtime, 'verify_node_artifact', return_value=SimpleNamespace(
+                        patch.object(runtime, 'read_node_manifest', return_value=SimpleNamespace(
                             source={'patch_sha256': trace.PATCH_SHA256})), \
                         patch.object(runtime, '_Run', return_value=fake), \
                         self.assertRaises(BenchmarkFailure) as caught:

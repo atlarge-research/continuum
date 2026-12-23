@@ -14,7 +14,7 @@ from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks.execution import CaptureFailure
 from modules.benchmarks.empty import runtime as r03, trace
 from modules.benchmarks.empty import clock
-from modules.software.kubecontrol.node_artifact import verify_node_artifact
+from modules.software.kubecontrol.node_artifact import read_node_manifest
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from modules.benchmarks import analysis
 from modules.benchmarks.empty.analysis import parse_event
@@ -924,9 +924,9 @@ class Capture(r03._Run):
                 before.update(log=row, prefix=raw)
 
     def inputs(self):
-        """Bind the actual instrumented node archive and four selected software images."""
+        """Bind the pinned node manifest and four selected software images."""
         self.driver.node_artifact = None
-        self.artifact = verify_node_artifact(self.selection.config['node_artifact'])
+        self.artifact = read_node_manifest(self.selection.config['node_artifact'])
         trace.require(self.artifact.source['patch_sha256'] == trace.PATCH_SHA256
                       or successor_source(self.artifact),
                       'Unrecognized R04 instrumented source')

@@ -8,7 +8,7 @@ import re
 from infrastructure.qemu.qemu import BaseRecipe
 from modules.runtime_dispatch import SoftwareRuntime
 from modules.software.kubecontrol.descriptor import _resolve_options
-from modules.software.kubecontrol.node_artifact import verify_node_artifact
+from modules.software.kubecontrol.node_artifact import read_node_manifest, verify_node_artifact
 from modules.software.kubernetes import runtime as kubernetes
 
 
@@ -110,7 +110,7 @@ def base_recipe(selection, registry_authority):
 
 def prepare(context):
     """Use admitted custom images in the existing inventories and native readiness."""
-    artifact = verify_node_artifact(context.selection.config["node_artifact"])
+    artifact = read_node_manifest(context.selection.config["node_artifact"])
     return kubernetes.prepare(
         context, expected_binary_version=source_version(artifact.source),
         kubectl_stderr_policy=accept_kubectl_trace_stderr,

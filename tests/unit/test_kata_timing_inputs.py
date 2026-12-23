@@ -487,7 +487,7 @@ class KataTimingInputTests(unittest.TestCase):
             'patch_sha256': 'bc36a71cd539ce07e1e6622d1d4e78c1427940355c35d6c49c1ce591594b2bc1'})
         capture = timing_inputs.Capture(run, SimpleNamespace(config={'node_artifact': {}}),
                                         None, (), None)
-        with (patch.object(timing_inputs, 'verify_node_artifact', return_value=artifact) as verify,
+        with (patch.object(timing_inputs, 'read_node_manifest', return_value=artifact) as verify,
               patch.object(r03, 'software_images', return_value={})):
             capture.inputs()
         verify.assert_called_once_with({})
@@ -519,7 +519,7 @@ class KataTimingInputTests(unittest.TestCase):
         stdout, stderr = json.dumps(response).encode(), self._successor_stderr(record)
         args = ('/usr/bin/kubectl', '--namespace=default', '--request-timeout=10s',
                 'create', '-f', '-', '-o', 'json')
-        with (patch.object(timing_inputs, 'verify_node_artifact') as verify,
+        with (patch.object(timing_inputs, 'read_node_manifest') as verify,
               patch.object(runtime.execution, 'capture', return_value=(0, stdout, stderr))):
             self.assertEqual(run.command(run.controller, args,
                 payload=runtime.canonical_json(request)), stdout)
@@ -609,7 +609,7 @@ class KataTimingInputTests(unittest.TestCase):
             'commit': '1b4ffff113e941f5197a7161b86e04f85ce40795',
             'patch_sha256': 'bc36a71cd539ce07e1e6622d1d4e78c1427940355c35d6c49c1ce591594b2bc1'})
         self.capture.selection.config['node_artifact'] = {}
-        with (patch.object(timing_inputs, 'verify_node_artifact', return_value=artifact),
+        with (patch.object(timing_inputs, 'read_node_manifest', return_value=artifact),
               patch.object(r03, 'software_images', side_effect=ValueError('image identity')),
               self.assertRaisesRegex(ValueError, 'image identity')):
             self.capture.inputs()
@@ -621,7 +621,7 @@ class KataTimingInputTests(unittest.TestCase):
                 {'commit': 'f'*40, 'patch_sha256': timing_inputs.R04_PATCH_SHA256},
                 {'commit': timing_inputs.R04_SOURCE_COMMIT, 'patch_sha256': 'f'*64}):
             with (self.subTest(source=source),
-                  patch.object(timing_inputs, 'verify_node_artifact',
+                  patch.object(timing_inputs, 'read_node_manifest',
                                return_value=SimpleNamespace(source=source)),
                   patch.object(r03, 'software_images') as images,
                   self.assertRaisesRegex(ValueError, 'Unrecognized')):
@@ -633,7 +633,7 @@ class KataTimingInputTests(unittest.TestCase):
         for artifact in (None, SimpleNamespace(source={'patch_sha256': trace.PATCH_SHA256})):
             with self.subTest(artifact=artifact):
                 if artifact is not None:
-                    with (patch.object(timing_inputs, 'verify_node_artifact',
+                    with (patch.object(timing_inputs, 'read_node_manifest',
                                        return_value=artifact),
                           patch.object(r03, 'software_images', return_value={})):
                         self.capture.inputs()
@@ -716,7 +716,7 @@ class KataTimingInputTests(unittest.TestCase):
                               'sha256': hashlib.sha256(raw).hexdigest(),
                               'data': base64.b64encode(raw).decode()}
             return 0, json.dumps(result).encode(), b''
-        with (patch.object(timing_inputs, 'verify_node_artifact', return_value=artifact),
+        with (patch.object(timing_inputs, 'read_node_manifest', return_value=artifact),
               patch.object(r03, 'software_images', return_value=images),
               patch.object(runtime.execution, 'capture', side_effect=capture)):
             self.capture.selection.config['node_artifact'] = {'explicit': 'node input'}

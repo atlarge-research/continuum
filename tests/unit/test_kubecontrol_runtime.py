@@ -120,10 +120,17 @@ class KubecontrolRuntimeTests(unittest.TestCase):
         self.assertEqual(recipe.variables['rm_kubecontrol_node_expected_version'], version)
         self.assertEqual(set(json.loads(recipe.variables['rm_kubecontrol_node_members_json'])),
                          set(artifacts.NODE_ROLES))
+        Path(option['archive']).unlink()
+        with self.assertRaises((ValueError, OSError)):
+            runtime.base_recipe(selection, '127.0.0.1:5000')
         context = SimpleNamespace(selection=selection)
         prepared = object()
         with mock.patch.object(runtime.kubernetes, 'prepare', return_value=prepared) as backend:
             self.assertIs(runtime.prepare(context), prepared)
+            record['source']['version'] = 'v1.27.0'
+            save_manifest(record, dict(option))
+            with self.assertRaisesRegex(ValueError, 'Input hash changed'):
+                runtime.prepare(context)
         backend.assert_called_once_with(context, expected_binary_version=version,
                                         kubectl_stderr_policy=runtime.accept_kubectl_trace_stderr)
 
@@ -177,7 +184,7 @@ class KubecontrolRuntimeTests(unittest.TestCase):
         with mock.patch.object(runtime.kubernetes, "preflight") as preflight:
             runtime.preflight("experiment", "plan", selection, "actions")
             preflight.assert_called_once_with("experiment", "plan", selection, "actions")
-        with mock.patch.object(runtime, "verify_node_artifact", return_value=self.artifact()), \
+        with mock.patch.object(runtime, "read_node_manifest", return_value=self.artifact()), \
                 mock.patch.object(runtime.kubernetes, "prepare",
                                   return_value="prepared") as prepare:
             self.assertEqual(runtime.prepare(context), "prepared")
@@ -255,7 +262,7 @@ class KubecontrolRuntimeTests(unittest.TestCase):
             program += ');os.write(2,' + repr(error) + ')'
             return popen([sys.executable, '-I', '-B', '-c', program], **kwargs)
 
-        with mock.patch.object(runtime, "verify_node_artifact", return_value=self.artifact()), \
+        with mock.patch.object(runtime, "read_node_manifest", return_value=self.artifact()), \
                 mock.patch('modules.software.phase_execution.subprocess.Popen',
                            side_effect=local_query), \
                 mock.patch('modules.software.kubernetes.runtime.time.sleep'), \
