@@ -268,6 +268,16 @@ class OpsServerlessRetainedTests(unittest.TestCase):
                                        deployment.owners, deployment.allocations)
             consumer = admission.evidence_root/UUID(int=201).hex
             consumer.mkdir(mode=0o700)
+            path = result.directory/'phase_leg.json'
+            receipt = json.loads(path.read_bytes())
+            failed = admission.evidence_root/UUID(int=202).hex
+            failed.mkdir(mode=0o700)
+            write_private_receipt(failed/'experiment_lock.json', seed.serialized, 'prior lock')
+            write_private_receipt(failed/'phase_leg.json', canonical_json({
+                **receipt, 'run_id': str(UUID(hex=failed.name)),
+                'primary_failure_type': 'RuntimeError',
+            })+b'\n', 'failed prior attempt without a snapshot')
+
             prior = pilot._admit_prior_software(bench.experiment, bench, state,
                                                 admission, consumer, images)
             self.assertEqual(prior.prior.serialized, seed.serialized)
@@ -275,10 +285,16 @@ class OpsServerlessRetainedTests(unittest.TestCase):
             self.assertEqual(len(prior.state.guests), 7)
             self.assertEqual((consumer/'retained/software_leg.json').read_bytes(),
                              (result.directory/'phase_leg.json').read_bytes())
-            receipt = json.loads((result.directory/'phase_leg.json').read_bytes())
+            write_private_receipt(path, canonical_json({**receipt, 'unexpected': 1})+b'\n',
+                                  'inert extra field')
+            self.assertEqual(pilot.read_fresh_phase_result(
+                result.directory, seed, run_id=result.run_id)['unexpected'], 1)
+            with self.assertRaisesRegex(ValueError, 'predecessor evidence'):
+                pilot._admit_prior_software(bench.experiment, bench, state,
+                                            admission, consumer, images)
+
             receipt['primary_failure_type'] = 'RuntimeError'
-            write_private_receipt(result.directory/'phase_leg.json',
-                                  canonical_json(receipt)+b'\n', 'inert tampering')
+            write_private_receipt(path, canonical_json(receipt)+b'\n', 'inert tampering')
             with self.assertRaisesRegex(ValueError, 'one exact successful'):
                 pilot._admit_prior_software(bench.experiment, bench, state,
                                             admission, consumer, images)

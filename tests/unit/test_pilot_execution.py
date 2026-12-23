@@ -482,6 +482,8 @@ class PilotExecutionTests(PilotCase):
         moved = self.root / 'moved-network-result'
         shutil.copytree(result.directory, moved)
         self.assertEqual((moved / artifact['path']).read_bytes(), self.network_capture_data)
+        self.assertEqual(pilot_execution.read_fresh_phase_result(
+            moved, self.selected_prepared, run_id=result.run_id), receipt)
 
     def test_fresh_phase_binds_final_replay_and_rejects_missing_corrupt_or_failed_bytes(self):
         """Only the finalized complete replay report with verified cleanup can pass readback."""
@@ -535,12 +537,19 @@ class PilotExecutionTests(PilotCase):
         self.assertTrue(receipt['replay_validation_missing'])
 
     def test_fresh_missing_network_capture_reaches_owned_rollback(self):
-        source = self.fresh_case(network=True)
-        with self.assertRaises(pilot_execution.PhaseLegFailure) as raised:
-            self.invoke(installed_runtime=True, source=source)
-        self.assertIn('network', str(raised.exception.completion.primary_failure))
-        self.assertIn('rollback', self.events)
-        self.assertNotIn('software', self.events)
+        """Refuse absent and malformed provider results before committing a deployment."""
+        for raw in (None, b'{"schema_version":true,"status":"complete"}',
+                    b'{"schema_version":1,"status":"failed","status":"complete"}'):
+            with self.subTest(raw=raw):
+                case = pilot_case(self)
+                source = case.fresh_case(network=True)
+                if raw is not None:
+                    case.network_capture_data = raw
+                with self.assertRaises(pilot_execution.PhaseLegFailure) as raised:
+                    case.invoke(installed_runtime=True, source=source)
+                self.assertIn('network', str(raised.exception.completion.primary_failure))
+                self.assertIn('rollback', case.events)
+                self.assertNotIn('software', case.events)
 
     def test_failed_network_capture_keeps_failure_receipt_when_snapshot_is_absent(self):
         source = self.fresh_case(network=True)
@@ -690,6 +699,27 @@ class PilotExecutionTests(PilotCase):
         self.assertTrue(all(image.owner.startswith('software.module:')
                             for image in self.selected_prepared.plan.image_declarations))
         self.runtime_load.assert_not_called()
+
+    def test_successful_phase_requires_the_saved_state(self):
+        """A missing snapshot after guest handling cannot produce a success receipt."""
+        write = pilot_execution.write_private_receipt
+
+        def lose_snapshot(path, raw, label):
+            write(path, raw, label)
+            if path.name == "deployment_state.json":
+                path.unlink()
+
+        for producer in ("fresh", "retained"):
+            with self.subTest(producer=producer):
+                case = pilot_case(self)
+                with (patch.object(pilot_execution, "write_private_receipt", lose_snapshot),
+                      self.assertRaises(pilot_execution.PhaseLegFailure) as failure):
+                    case.benchmark_continuation(producer=producer, produce_entries=True)
+                result = failure.exception.completion
+                self.assertIsInstance(result.primary_failure, FileNotFoundError)
+                self.assertEqual(result.phase_completed,
+                                 "software" if producer == "fresh" else "infrastructure")
+                self.assertFalse(list(result.directory.glob("*_leg.json")))
 
     def test_fresh_snapshot_failure_keeps_confirmed_phase_and_original_error(self):
         source = self.fresh_case(software=True, delete=False)

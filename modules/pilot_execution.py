@@ -7,7 +7,6 @@ from contextlib import contextmanager, ExitStack
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import hashlib
-import json
 import logging
 import os
 import pwd
@@ -40,7 +39,7 @@ from infrastructure.registry_forwarding import registry_forwards
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_experiment import Phase
 from input.configuration.resolved_lock import prepare_lock, load_lock
-from input.configuration.runtime_receipt import canonical_json, write_private_receipt
+from input.configuration.runtime_receipt import canonical_json, decode_json, write_private_receipt
 from input.configuration.validation_utils import is_int
 from modules.infrastructure.qemu import runtime as qemu_runtime
 from modules.infrastructure.qemu import host_workspace, python_bootstrap
@@ -161,13 +160,12 @@ def _enter_owned(stack, manager, name, progress):
     return resource
 
 
-def _strict_pairs(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate admission key {key!r}")
-        result[key] = value
-    return result
+def _sha256(raw):
+    return 'sha256:' + hashlib.sha256(raw).hexdigest()
+
+
+def _file_pin(filename, raw):
+    return {'path': filename, 'size': len(raw), 'sha256': _sha256(raw)}
 
 
 def _canonical_path(value, label) -> Path:
@@ -637,6 +635,20 @@ def _base_installer(launch, invocation_dir, bundle, progress):
     return install
 
 
+def _network_complete(filename, raw, *, canonical=False):
+    """Check the final provider outcome, including live replay cleanup when selected."""
+    try:
+        report = decode_json(raw)
+    except ValueError as exc:
+        raise ValueError(f'Invalid {filename}: {exc}') from exc
+    if (not isinstance(report, dict) or not is_int(report.get('schema_version'))
+        or report['schema_version'] != 1
+        or canonical and canonical_json(report) + b'\n' != raw):
+        raise ValueError(f'Invalid {filename}')
+    return report.get('status') == 'complete' and (
+        filename != 'replay_validation.json' or report.get('cleanup') == 'verified')
+
+
 def _snapshot_fresh_network(experiment, admission, deployment, directory):
     """Preserve the provider's exact owned link evidence before runtime teardown."""
     required = experiment.provider.config["netperf"] or experiment.infrastructure.network.emulation
@@ -649,9 +661,7 @@ def _snapshot_fresh_network(experiment, admission, deployment, directory):
     if not required or Path(source) != expected:
         raise ValueError("fresh network evidence differs from the admitted runtime path")
     raw = _private_bytes(expected)
-    payload = json.loads(raw)
-    if (not isinstance(payload, dict) or payload.get("schema_version") != 1
-        or payload.get("status") != "complete"):
+    if not _network_complete(expected.name, raw):
         raise ValueError("fresh network validation did not complete")
     write_private_receipt(directory / "network_validation.json", raw, "network validation snapshot")
 
@@ -675,13 +685,9 @@ def _snapshot_final_replay(experiment, admission, directory, progress):
             return  # Admission/base setup failed before any replay scope existed.
         raw = _private_bytes(source)
         write_private_receipt(directory/'replay_validation.json', raw, 'final replay snapshot')
-        payload = json.loads(raw)
-        if (not isinstance(payload, dict) or not is_int(payload.get('schema_version'))
-            or payload.get('schema_version') != 1):
-            raise ValueError('invalid final replay evidence')
-        if (payload.get('status') != 'complete' or payload.get('cleanup') != 'verified'):
-            if progress.primary is None and not progress.cleanup_failures:
-                raise ValueError('replay execution or live cleanup did not complete')
+        if (not _network_complete(source.name, raw)
+                and progress.primary is None and not progress.cleanup_failures):
+            raise ValueError('replay execution or live cleanup did not complete')
     except Exception as error:  # Preserve the original phase failure and evidence uncertainty.
         progress.cleanup_failures.append(('qemu-replay-evidence', error))
         progress.uncertain_resources.append('qemu-replay-evidence')
@@ -815,7 +821,7 @@ def run_pilot(
             or not isinstance(expected_lock_sha256, str)
             or not re.fullmatch('sha256:[0-9a-f]{64}', expected_lock_sha256)):
             raise ValueError('runner handoff requires a paired UUID4 and exact lock SHA-256')
-        actual = 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest()
+        actual = _sha256(prepared.serialized)
         if actual != expected_lock_sha256:
             raise ValueError('runner expected lock differs from the actual prepared lock')
     admission = prepare_invocation(
@@ -865,7 +871,7 @@ def _finish_fresh_benchmark(prepared, directory, run_id, progress, finalize_resu
     elif progress.uncertain_resources or not progress.deployment_entered:
         cleanup = "unverified"
     record = PilotCompletion(
-        str(run_id), directory, "sha256:" + hashlib.sha256(prepared.serialized).hexdigest(),
+        str(run_id), directory, _sha256(prepared.serialized),
         progress.phase, progress.benchmark, cleanup, progress.primary,
         tuple(progress.cleanup_failures), tuple(progress.uncertain_resources),
         retained_artifacts=(*_fresh_network_artifacts(experiment),
@@ -902,6 +908,12 @@ class PhaseLegCompletion:
     delete_requested: bool | None = None
     deployment_teardown: str | None = None
 
+    @property
+    def failed(self):
+        """A primary failure, a cleanup failure or unresolved ownership prevents success."""
+        return self.primary_failure is not None or bool(
+            self.cleanup_failures or self.uncertain_resources)
+
 
 class PhaseLegFailure(RuntimeError):
     """Preserve primary and independent cleanup evidence for a failed phase leg."""
@@ -933,6 +945,16 @@ def _leg_receipt(result):
     }
 
 
+def _successful_leg(run_id, lock, phase, *, delete):
+    """Expected fields shared by phase readback and software predecessor selection."""
+    return {
+        'schema_version': 1, 'run_id': str(UUID(str(run_id))), 'lock_sha256': _sha256(lock),
+        'phase_completed': phase, 'guests': 'deleted' if delete else 'intentionally-retained',
+        'temporary_resource_cleanup': 'verified', 'primary_failure_type': None,
+        'cleanup_failures': [], 'uncertain_resources': [],
+    }
+
+
 def read_fresh_phase_result(directory, prepared, *, run_id):
     """Read the exact saved fresh-phase receipt, lock and bound state without effects."""
     directory = Path(directory)
@@ -947,15 +969,10 @@ def read_fresh_phase_result(directory, prepared, *, run_id):
     delete = prepared.experiment.provider.config['delete_on_exit']
     teardown = 'succeeded' if delete else 'not_requested'
     expected = {
-        'kind': 'ContinuumPhaseLeg', 'schema_version': 1, 'run_id': str(UUID(str(run_id))),
-        'lock_sha256': 'sha256:'+hashlib.sha256(lock_raw).hexdigest(),
-        'requested_targets': list(targets), 'phase_completed': targets[-1],
-        'guests': 'deleted' if delete else 'intentionally-retained',
-        'temporary_resource_cleanup': 'verified', 'primary_failure_type': None,
-        'cleanup_failures': [], 'uncertain_resources': [],
+        **_successful_leg(run_id, lock_raw, targets[-1], delete=delete),
+        'kind': 'ContinuumPhaseLeg', 'requested_targets': list(targets),
         'deployment_teardown': {'requested': delete, 'status': teardown},
-        'deployment_state': {'path': 'deployment_state.json', 'size': len(state_raw),
-                             'sha256': 'sha256:'+hashlib.sha256(state_raw).hexdigest()},
+        'deployment_state': _file_pin('deployment_state.json', state_raw),
     }
     valid = (
         targets in (('infrastructure',), ('infrastructure', 'software')),
@@ -971,16 +988,10 @@ def read_fresh_phase_result(directory, prepared, *, run_id):
     )
     if not all(valid):
         raise ValueError('fresh phase outcome, identity, state or cleanup differs')
-    for role, filename in _fresh_network_artifacts(prepared.experiment):
+    for _role, filename in _fresh_network_artifacts(prepared.experiment):
         raw = _private_bytes(directory/filename)
-        pin = {'path': filename, 'size': len(raw),
-               'sha256': 'sha256:'+hashlib.sha256(raw).hexdigest()}
-        native = json.loads(raw, object_pairs_hook=_strict_pairs)
-        if (receipt.get(filename.removesuffix('.json')) != pin or not isinstance(native, dict)
-            or not is_int(native.get('schema_version'))
-            or native.get('schema_version') != 1
-            or native.get('status') != 'complete'
-            or role == 'infrastructure.replay_validation' and native.get('cleanup') != 'verified'):
+        if (receipt.get(filename.removesuffix('.json')) != _file_pin(filename, raw)
+                or not _network_complete(filename, raw)):
             raise ValueError('fresh phase '+filename+' evidence differs')
     return receipt
 
@@ -1119,7 +1130,7 @@ def _finish_fresh_phase(prepared, directory, run_id, progress, deployment):
     )
     delete = experiment.provider.config["delete_on_exit"]
     result = PhaseLegCompletion(
-        str(run_id), directory, "sha256:" + hashlib.sha256(prepared.serialized).hexdigest(),
+        str(run_id), directory, _sha256(prepared.serialized),
         progress.phase, ("deleted" if delete else "intentionally-retained") if verified
         else "unverified", cleanup, progress.primary, tuple(progress.cleanup_failures),
         tuple(progress.uncertain_resources), targets=experiment.run.targets,
@@ -1128,32 +1139,23 @@ def _finish_fresh_phase(prepared, directory, run_id, progress, deployment):
         ) if verified else "unverified",
     )
     try:
-        state_path = directory / "deployment_state.json"
-        state = None
-        if state_path.is_file():
-            raw = state_path.read_bytes()
-            state = {"path": state_path.name, "size": len(raw),
-                     "sha256": "sha256:" + hashlib.sha256(raw).hexdigest()}
         receipt = {
             **_leg_receipt(result), "kind": "ContinuumPhaseLeg",
             "requested_targets": result.targets,
             "deployment_teardown": {"requested": delete, "status": result.deployment_teardown},
-            "deployment_state": state,
+            "deployment_state": _state_snapshot_pin(directory, required=not result.failed),
         }
         for _role, filename in _fresh_network_artifacts(experiment):
             key = filename.removesuffix('.json')
             try:
                 raw = _private_bytes(directory / filename)
             except FileNotFoundError:
-                if result.primary_failure is None:
+                if not result.failed:
                     raise
                 receipt[key] = None
                 receipt[key+"_missing"] = True
             else:
-                receipt[key] = {
-                    "path": filename, "size": len(raw),
-                    "sha256": "sha256:" + hashlib.sha256(raw).hexdigest(),
-                }
+                receipt[key] = _file_pin(filename, raw)
         write_private_receipt(directory / "phase_leg.json", canonical_json(receipt) + b"\n",
                               "phase leg")
     except BaseException as exc:
@@ -1161,7 +1163,7 @@ def _finish_fresh_phase(prepared, directory, run_id, progress, deployment):
             result = replace(result, primary_failure=exc)
         else:
             logging.error("Could not publish failed phase-leg evidence")
-    if result.primary_failure is not None or result.cleanup_failures or result.uncertain_resources:
+    if result.failed:
         raise PhaseLegFailure(result) from result.primary_failure
     if (result.phase_completed == "software" and result.guests == "intentionally-retained"
             and result.cleanup == "verified"):
@@ -1382,7 +1384,7 @@ def _run_retained_experiment(experiment, prepared, admission, *, repo_root, atte
     elif progress.uncertain_resources or not progress.deployment_entered:
         cleanup = "unverified"
     result = RetainedLegCompletion(
-        str(run_id), directory, "sha256:" + hashlib.sha256(prepared.serialized).hexdigest(),
+        str(run_id), directory, _sha256(prepared.serialized),
         progress.phase, "intentionally-retained" if (
             progress.deployment_entered and "qemu-rollback" not in progress.uncertain_resources
         ) else "unverified",
@@ -1392,15 +1394,14 @@ def _run_retained_experiment(experiment, prepared, admission, *, repo_root, atte
         write_private_receipt(directory / "retained_leg.json", canonical_json({
             **_leg_receipt(result), "kind": "ContinuumRetainedLeg",
             "same_source_revision": result.same_source_revision,
-            "deployment_state": (_state_snapshot_pin(directory)
-                                 if (directory / 'deployment_state.json').exists() else None),
+            "deployment_state": _state_snapshot_pin(directory, required=not result.failed),
         }) + b"\n", "retained leg")
     except BaseException as exc:
         if result.primary_failure is None:
             result = replace(result, primary_failure=exc)
         else:
             logging.error("Could not publish failed retained-leg evidence")
-    if result.primary_failure is not None or result.cleanup_failures or result.uncertain_resources:
+    if result.failed:
         raise RetainedLegFailure(result) from result.primary_failure
     return result
 
@@ -1408,16 +1409,20 @@ def _run_retained_experiment(experiment, prepared, admission, *, repo_root, atte
 def _retained_document(path):
     """Read exact canonical framework receipt bytes with the existing private reader."""
     raw = _private_bytes(path)
-    value = json.loads(raw, object_pairs_hook=_strict_pairs)
+    value = decode_json(raw)
     if not isinstance(value, dict) or canonical_json(value) + b"\n" != raw:
         raise ValueError(f"Expected a canonical retained receipt: {path}")
     return raw, value
 
 
-def _state_snapshot_pin(directory):
-    raw = _private_bytes(directory / 'deployment_state.json')
-    return {'path': 'deployment_state.json', 'size': len(raw),
-            'sha256': 'sha256:'+hashlib.sha256(raw).hexdigest()}
+def _state_snapshot_pin(directory, *, required=True):
+    path = directory / 'deployment_state.json'
+    try:
+        return _file_pin(path.name, _private_bytes(path))
+    except FileNotFoundError:
+        if required:
+            raise
+        return None
 
 
 def _snapshot_retained_state(admission, directory):
@@ -1430,7 +1435,7 @@ def _check_expected_state(admission, expected):
     """Compare the runner predecessor inside the existing retained guest guard."""
     if expected is not None:
         raw = _private_bytes(admission.base_path / '.continuum/state.json')
-        if expected != 'sha256:'+hashlib.sha256(raw).hexdigest():
+        if expected != _sha256(raw):
             raise ValueError('retained predecessor state differs from runner handoff')
 
 
@@ -1441,16 +1446,13 @@ def read_retained_phase_result(directory, prepared, *, run_id):
         raise ValueError('retained phase result requires a canonical directory')
     _raw, receipt = _retained_document(directory / 'retained_leg.json')
     lock, _ = _retained_document(directory / 'experiment_lock.json')
-    _state_raw, state = _retained_document(directory / 'deployment_state.json')
+    state_raw, state = _retained_document(directory / 'deployment_state.json')
     expected = {
-        'kind': 'ContinuumRetainedLeg', 'schema_version': 1,
-        'run_id': str(UUID(str(run_id))),
-        'lock_sha256': 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest(),
-        'phase_completed': prepared.experiment.run.targets[-1],
-        'guests': 'intentionally-retained', 'temporary_resource_cleanup': 'verified',
-        'primary_failure_type': None, 'cleanup_failures': [], 'uncertain_resources': [],
+        **_successful_leg(run_id, prepared.serialized, prepared.experiment.run.targets[-1],
+                          delete=False),
+        'kind': 'ContinuumRetainedLeg',
         'same_source_revision': 'operator-precondition',
-        'deployment_state': _state_snapshot_pin(directory),
+        'deployment_state': _file_pin('deployment_state.json', state_raw),
     }
     if (lock != prepared.serialized or receipt != expected
         or not is_int(receipt.get('schema_version'))
@@ -1489,7 +1491,6 @@ def _admit_prior_software(experiment, prepared, state, admission, directory, ima
         or prior.provider.config["delete_on_exit"] is not False
         or prior_prepared.resume_fingerprint != prepared.resume_fingerprint):
         raise ValueError("retained lock does not describe compatible retained software")
-    sha = lambda raw: "sha256:" + hashlib.sha256(raw).hexdigest()
     candidates = []
     entries = tuple(path for path in admission.evidence_root.iterdir()
                     if re.fullmatch(r"[0-9a-f]{32}", path.name))
@@ -1508,16 +1509,15 @@ def _admit_prior_software(experiment, prepared, state, admission, directory, ima
             if not os.path.lexists(path):
                 continue
             raw, receipt = _retained_document(path)
-            expected = {
-                "schema_version": 1, "run_id": str(UUID(hex=source.name)),
-                "lock_sha256": sha(lock), "phase_completed": "software",
-                "guests": "intentionally-retained", "temporary_resource_cleanup": "verified",
-                "primary_failure_type": None, "cleanup_failures": [], "uncertain_resources": [],
-            }
+            expected = _successful_leg(source.name, lock, 'software', delete=False)
             if (not is_int(receipt.get("schema_version"))
                 or any(receipt.get(key) != value for key, value in expected.items())):
                 continue
-            copies = {"software_leg.json": raw}
+            snapshot = _private_bytes(source / 'deployment_state.json')
+            pin = _file_pin('deployment_state.json', snapshot)
+            if snapshot != state_raw or receipt.get('deployment_state') != pin:
+                raise ValueError('software predecessor state snapshot differs')
+            copies = {'software_leg.json': raw, 'software_state.json': snapshot}
             if filename == "phase_leg.json":
                 network_fields = {filename.removesuffix('.json')
                                   for _role, filename in _fresh_network_artifacts(experiment)}
@@ -1532,21 +1532,11 @@ def _admit_prior_software(experiment, prepared, state, admission, directory, ima
                     or any(os.path.lexists(root / name) for name in
                            ("phase_attempt.json", "phase_attempt_completed.json"))):
                     raise ValueError("fresh software predecessor evidence differs")
-                snapshot = _private_bytes(source / "deployment_state.json")
-                if (snapshot != state_raw or receipt["deployment_state"] != {
-                    "path": "deployment_state.json", "size": len(snapshot), "sha256": sha(snapshot),
-                }):
-                    raise ValueError("fresh software predecessor snapshot differs")
-                copies["software_state.json"] = snapshot
-                for role, filename in _fresh_network_artifacts(experiment):
-                    network_raw, network = _retained_document(source / filename)
-                    if (not is_int(network.get("schema_version"))
-                        or network["schema_version"] != 1 or network.get("status") != "complete"
-                        or role == 'infrastructure.replay_validation'
-                        and network.get('cleanup') != 'verified'
-                        or receipt[filename.removesuffix('.json')] != {
-                            "path": filename, "size": len(network_raw),
-                            "sha256": sha(network_raw)}
+                for _role, filename in _fresh_network_artifacts(experiment):
+                    network_raw = _private_bytes(source / filename)
+                    key = filename.removesuffix('.json')
+                    if (not _network_complete(filename, network_raw, canonical=True)
+                        or receipt[key] != _file_pin(filename, network_raw)
                         or network_raw != _private_bytes(root / filename)):
                         raise ValueError("fresh software network predecessor differs")
                     copies['software_'+filename] = network_raw
@@ -1558,10 +1548,6 @@ def _admit_prior_software(experiment, prepared, state, admission, directory, ima
                     or receipt["kind"] != "ContinuumRetainedLeg"
                     or receipt["same_source_revision"] != "operator-precondition"):
                     raise ValueError("software predecessor leg receipt differs")
-                snapshot = _private_bytes(source / 'deployment_state.json')
-                if snapshot != state_raw or receipt['deployment_state'] != _state_snapshot_pin(source):
-                    raise ValueError('retained software state snapshot differs')
-                copies['software_state.json'] = snapshot
                 started_raw, started = _retained_document(root / "phase_attempt.json")
                 completed_raw, completed = _retained_document(root / "phase_attempt_completed.json")
                 previous_lock = _private_bytes(source / "predecessor_lock.json")
@@ -1570,16 +1556,17 @@ def _admit_prior_software(experiment, prepared, state, admission, directory, ima
                     "kind": "ContinuumPhaseAttempt", "schema_version": 1, "status": "started",
                     "deployment_id": state.deployment_id, "phase": "software",
                     "resume_fingerprint": prepared.resume_fingerprint,
-                    "predecessor_lock_sha256": sha(previous_lock),
-                    "predecessor_state_sha256": sha(previous_state),
-                    "intended_lock_sha256": sha(lock), "same_source_revision": "operator-precondition",
+                    "predecessor_lock_sha256": _sha256(previous_lock),
+                    "predecessor_state_sha256": _sha256(previous_state),
+                    "intended_lock_sha256": _sha256(lock),
+                    "same_source_revision": "operator-precondition",
                 }
                 expected_completed = {
                     "kind": "ContinuumPhaseAttemptCompletion", "schema_version": 1,
-                    "status": "completed", "started_sha256": sha(started_raw),
+                    "status": "completed", "started_sha256": _sha256(started_raw),
                     "deployment_id": state.deployment_id, "phase": "software",
                     "resume_fingerprint": prepared.resume_fingerprint,
-                    "lock_sha256": sha(lock), "state_sha256": sha(state_raw),
+                    "lock_sha256": _sha256(lock), "state_sha256": _sha256(state_raw),
                 }
                 if (set(started) != set(expected_started) | {"attempt_id"}
                     or str(UUID(started["attempt_id"])) != started["attempt_id"]
@@ -1603,7 +1590,7 @@ def _admit_prior_software(experiment, prepared, state, admission, directory, ima
     if (lock != _private_bytes(root / "experiment_lock.json")
         or state_raw != _private_bytes(root / "state.json")):
         raise ValueError("software predecessor changed while preserving evidence")
-    return RetainedSoftwareEvidence(prior_prepared, state, source, sha(raw), images,
+    return RetainedSoftwareEvidence(prior_prepared, state, source, _sha256(raw), images,
                                     f"127.0.0.1:{admission.registry_port}",
                                     admission.registry_namespace)
 
@@ -1809,7 +1796,7 @@ def _run_retained_benchmark(experiment, prepared, admission, *, repo_root, attes
             "uncertain_resources": progress.uncertain_resources,
         }) + b"\n", "retained benchmark transaction")
         record = PilotCompletion(str(run_id), directory,
-            "sha256:" + hashlib.sha256(prepared.serialized).hexdigest(), progress.phase,
+            _sha256(prepared.serialized), progress.phase,
             progress.benchmark, cleanup, progress.primary, tuple(progress.cleanup_failures),
             tuple(progress.uncertain_resources), delete, teardown_status,
             _retained_artifacts(directory, network_required=network_required))
