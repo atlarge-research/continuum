@@ -173,6 +173,19 @@ class DirectedLinksTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "999"):
             render_tc(links, {1: "ens2"})
 
+    def test_netperf_probes_every_mixed_tier_direction_in_vm_order(self):
+        """Each nonself direction gets one latency and one throughput probe."""
+        resources, guests = _fixture(("cloud", "cloud", "edge", "edge", "endpoint"))
+        links = plan_static_links(_network(), resources[::-1], guests[::-1])
+        pairs = [(a, b) for a in guests for b in guests if a != b]
+        self.assertEqual([(link.source, link.target) for link in links], pairs)
+        probes = plan_netperf(links[::-1])
+        self.assertEqual(
+            [(p.source_vm_id, p.target_vm_id, p.metric, p.argv[2]) for p in probes],
+            [(a.vm_id, b.vm_id, metric, b.ip)
+             for a, b in pairs for metric in ("rtt", "throughput")],
+        )
+
     def test_netperf_uses_reverse_delay_and_keeps_measured_rate_separate(self):
         """Normalize measured TCP_RR microseconds and retain raw observation identity."""
         resources, guests = _fixture(("endpoint", "endpoint"))

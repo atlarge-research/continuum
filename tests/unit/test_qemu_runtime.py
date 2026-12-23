@@ -885,6 +885,20 @@ class QemuRuntimeTests(unittest.TestCase):
 
     """Check pure planning and the boundary around host effects."""
 
+    def test_netperf_requires_a_peer_before_deployment(self):
+        """A single guest can use emulation, but cannot supply a Netperf pair."""
+        experiment = _experiment(Path("/private/single"))
+        provider = experiment.provider
+        experiment = replace(
+            experiment,
+            provider=replace(provider, config=freeze({**provider.config, "netperf": True})),
+            infrastructure=replace(experiment.infrastructure,
+                                   resources=experiment.infrastructure.resources[:1]),
+        )
+        with self.assertRaisesRegex(ValueError, "at least one planned directed guest link"):
+            runtime.plan(experiment, (HostCapacity("local", (3, 11)),),
+                         repo_root=Path(__file__).resolve().parents[2], username="operator")
+
     def test_single_guest_emulation_publishes_empty_network_evidence(self):
         """A configured network with no peers still has an explicit complete receipt."""
         for enabled in (False, True):

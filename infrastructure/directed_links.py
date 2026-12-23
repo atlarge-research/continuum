@@ -112,11 +112,7 @@ def plan_static_links(
                     raise ValueError(f'unsupported replay core {key}')
         # Replay selects only the physical core profile here. Its cellular capacity
         # comes from directional trace scheduling, never a substituted 4g/5g cap.
-        values = network.tc_values({
-            "infrastructure": {
-                **settings.overrides, "wireless_network_preset": settings.wireless_preset,
-            },
-        })
+        values = network.tc_values(settings.wireless_preset, settings.overrides)
         profiles = {
             tiers: LinkProfile(*value) for tiers, value in zip(_PROFILE_TIERS, values)
         }
@@ -177,8 +173,9 @@ def render_tc(
         argv = []
         for ordinal, ((_, profile), destinations) in enumerate(classes.items(), start=1):
             values = (profile.delay_ms, profile.jitter_ms, profile.rate_mbps)
-            argv.extend(network.generate_tc_commands({}, values, destinations, ordinal,
-                                                    interface=interface))
+            argv.extend(network.generate_tc_commands(
+                values, destinations, ordinal, interface=interface,
+            ))
         commands[source] = tuple(tuple(command) for command in argv)
     return commands
 
