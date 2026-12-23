@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from applications.signal_classification.src import build_image as recipe
+from infrastructure import oci_image_build as oci_build
 from tests.unit.test_classification_image_inputs import oci_archive
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -190,10 +191,15 @@ class SignalImageBuildTests(unittest.TestCase):
             (directory / 'buildkit-metadata.json').write_text('{}')
             oci_archive(directory / 'image.oci.tar')
 
-        with patch.object(recipe, '_admit_builder', return_value={
-                'client': '/private/buildctl', 'address': 'unix:///private/socket'}) as binding, (
-                patch.object(recipe, '_invoke', side_effect=exported)) as invoke, (
-                patch.object(recipe, '_snapshot', wraps=recipe._snapshot)) as snapshot:
+        with (
+            patch.object(oci_build, '_admit_builder', return_value={
+                'client': '/private/buildctl', 'address': 'unix:///private/socket',
+            }) as binding,
+            patch.object(oci_build, '_invoke', side_effect=exported) as invoke,
+            patch.object(recipe, '_snapshot', wraps=recipe._snapshot) as snapshot,
+            patch.object(oci_build, 'verify_oci_archive',
+                         wraps=oci_build.verify_oci_archive) as verification,
+        ):
             result = recipe.build(expected.parent, record(expected)['sha256'],
                                   self.root / 'builder',
                                   'c' * 64, output, 300)
@@ -204,6 +210,8 @@ class SignalImageBuildTests(unittest.TestCase):
         self.assertTrue(all(value is False for value in observed['qualification'].values()))
         snapshot.assert_called_once_with(expected.parent, json.loads(expected.read_bytes()),
                                          output, max_file_bytes=320 * 1024**2)
+        verification.assert_called_once_with(output / 'image.oci.tar',
+                                             max_expanded_bytes=3 * 1024**3)
         binding.assert_called_once()
         self.assertIn('platform=linux/amd64', invoke.call_args.args[0])
         self.assertIn('attest:provenance=mode=max', invoke.call_args.args[0])
@@ -214,16 +222,18 @@ class SignalImageBuildTests(unittest.TestCase):
         path = expected.parent / 'context/src/model.keras'
         original = path.read_bytes()
         path.write_bytes(b'changed')
-        with patch.object(recipe, '_admit_builder') as binding, (
-                self.assertRaises(recipe.BuildFailure)):
+        with patch.object(oci_build, '_admit_builder') as binding, (
+                self.assertRaises(oci_build.BuildFailure)):
             recipe.build(expected.parent, record(expected)['sha256'], self.root / 'builder',
                          'c' * 64, self.root / 'failed-build')
         binding.assert_not_called()
         path.write_bytes(original)
         cancellation = KeyboardInterrupt('stop owned build')
-        with patch.object(recipe, '_admit_builder', return_value={'client': 'x', 'address': 'y'}), (
-                patch.object(recipe, '_invoke', side_effect=cancellation)), (
-                self.assertRaises(KeyboardInterrupt)) as raised:
+        with (
+            patch.object(oci_build, '_admit_builder', return_value={'client': 'x', 'address': 'y'}),
+            patch.object(oci_build, '_invoke', side_effect=cancellation),
+            self.assertRaises(KeyboardInterrupt) as raised,
+        ):
             recipe.build(expected.parent, record(expected)['sha256'], self.root / 'builder',
                          'c' * 64, self.root / 'cancelled-build')
         self.assertIs(raised.exception, cancellation)
@@ -233,7 +243,10 @@ class SignalImageBuildTests(unittest.TestCase):
 
     def test_help_does_not_prepare_or_invoke_builder(self):
         """The normal command exposes its interface without native or builder execution."""
-        with patch.object(recipe, 'prepare') as prepare, patch.object(recipe, '_invoke') as invoke:
+        with (
+            patch.object(recipe, 'prepare') as prepare,
+            patch.object(oci_build, '_invoke') as invoke,
+        ):
             with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as raised:
                 recipe.main(['--help'])
         self.assertEqual(raised.exception.code, 0)
@@ -299,8 +312,10 @@ class SignalImageBuildTests(unittest.TestCase):
             (directory / "buildkit-metadata.json").write_text("{}")
             oci_archive(directory / "image.oci.tar")
 
-        with patch.object(recipe, "_admit_builder", return_value={"client": "x", "address": "y"}), \
-             patch.object(recipe, "_invoke", side_effect=exported):
+        with (
+            patch.object(oci_build, "_admit_builder", return_value={"client": "x", "address": "y"}),
+            patch.object(oci_build, "_invoke", side_effect=exported),
+        ):
             observed = recipe.build(expected.parent, record(expected)["sha256"],
                 self.root / "admission", "c" * 64, self.root / "publisher-build")
         self.assertEqual(json.loads(observed.read_bytes())["role"], "publisher")
@@ -308,8 +323,8 @@ class SignalImageBuildTests(unittest.TestCase):
         for role in ("function", "other"):
             raw["role"] = role
             expected.write_text(json.dumps(raw))
-            with self.subTest(role=role), patch.object(recipe, "_admit_builder") as binding, \
-                 self.assertRaises(recipe.BuildFailure):
+            with self.subTest(role=role), patch.object(oci_build, "_admit_builder") as binding, \
+                 self.assertRaises(oci_build.BuildFailure):
                 recipe.build(expected.parent, record(expected)["sha256"],
                     self.root / "admission", "c" * 64, self.root / ("bad-" + role))
             binding.assert_not_called()

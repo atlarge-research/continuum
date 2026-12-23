@@ -2,7 +2,6 @@
 # The standalone workload entry point uses existing repository build primitives.
 # pylint: disable=wrong-import-position,protected-access,unidiomatic-typecheck
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -15,13 +14,11 @@ _SRC = Path(__file__).resolve().parent
 _REPO = _SRC.parents[2]
 sys.path.insert(0, str(_REPO))
 from applications.signal_classification.src import protocol
-from infrastructure.oci_image_archive import verify_oci_archive
 from infrastructure.oci_image_build import (
-    _admit_builder, _copy, _invoke, _private, _regular, _snapshot, _unique,
+    BuildFailure, _copy, _private, _publish, _regular, _sha, _snapshot, _unique,
+    export_oci, observe_build,
 )
-from input.configuration.runtime_receipt import (
-    canonical_json, read_json_object, write_private_receipt,
-)
+from input.configuration.runtime_receipt import write_private_receipt
 
 _MAX_INPUT = 320 * 1024**2
 _MAX_WHEELS = 48
@@ -39,31 +36,12 @@ def _require(condition, message):
         raise ValueError(message)
 
 
-def _sha(data):
-    return hashlib.sha256(data).hexdigest()
-
-
-def _file_sha(path):
-    hashed = hashlib.sha256()
-    with path.open('rb') as stream:
-        while chunk := stream.read(1024**2):
-            hashed.update(chunk)
-    return hashed.hexdigest()
-
-
 def _fresh(path):
     path = Path(path)
     _require(path.is_absolute(), 'Absolute output required')
     _private(path.parent)
     path.mkdir(mode=0o700)
     return _private(path)
-
-
-def _publish(path, value):
-    if path.exists():
-        raise FileExistsError(path)
-    write_private_receipt(path, canonical_json(value) + b'\n', 'signal image receipt')
-    return path
 
 
 def _manifest(role='function'):
@@ -256,13 +234,6 @@ def prepare_publisher(references, tensors, output):
         raise
 
 
-class BuildFailure(RuntimeError):
-    """An observed failed build retains its receipt locator."""
-    def __init__(self, detail, receipt):
-        super().__init__(detail)
-        self.receipt = receipt
-
-
 def build(prepared, expected_sha, admission, admission_sha, output, timeout=1800):
     # pylint: disable=too-many-positional-arguments
     """Use the existing private builder binding, bounded invocation and OCI verification."""
@@ -273,9 +244,7 @@ def build(prepared, expected_sha, admission, admission_sha, output, timeout=1800
         'status': 'failed', 'image': None,
         'qualification': {'container_cpu_http': False, 'two_clean_builds': False,
                           'distribution': False}}
-    primary = None
-    try:
-        _require(type(timeout) is int and 1 <= timeout <= 3600, 'Invalid build timeout')
+    with observe_build(directory, observation, timeout) as path:
         prepared = _private(Path(prepared))
         raw = _regular(prepared / 'expected.json', 2 * 1024**2)
         _require(_sha(raw) == expected_sha, 'Expected receipt SHA differs')
@@ -294,42 +263,10 @@ def build(prepared, expected_sha, admission, admission_sha, output, timeout=1800
                  'Prepared manifest differs')
         _dockerfile(_regular(context / 'Dockerfile'), manifest['references']['sha256'])
         write_private_receipt(directory / 'expected.json', raw, 'signal build inputs')
-        binding = _admit_builder(admission, admission_sha, directory)
-        argv = [binding['client'], '--addr', binding['address'], 'build',
-            '--frontend', 'dockerfile.v0', '--local', 'context=' + str(context),
-            '--local', 'dockerfile=' + str(context), '--opt', 'platform=linux/amd64',
-            '--opt', 'attest:provenance=mode=max', '--opt',
-            'build-arg:SOURCE_DATE_EPOCH=' + str(expected['producer_git']['epoch']),
-            '--output', 'type=oci,compression=gzip,rewrite-timestamp=true,dest='
-            + str(directory / 'image.oci.tar'), '--metadata-file',
-            str(directory / 'buildkit-metadata.json'), '--progress', 'plain']
-        observation['argv'] = argv
-        _invoke(argv, directory, timeout)
-        _regular(directory / 'buildkit-metadata.json', 4 * 1024**2)
-        read_json_object(directory / 'buildkit-metadata.json', 'BuildKit metadata')
-        observation['image'] = verify_oci_archive(directory / 'image.oci.tar')
-        observation.update(status='observed', input_set=manifest['input_set'],
+        export_oci(context, expected['producer_git']['epoch'], admission, timeout, observation,
+                   max_expanded_bytes=3 * 1024**3)
+        observation.update(input_set=manifest['input_set'],
                            asset_manifest_sha256=_sha(manifest_raw))
-    except BaseException as error:
-        primary = error
-        observation['detail'] = str(error) or type(error).__name__
-        if not isinstance(error, Exception):
-            observation['detail'] += '; build cancelled; builder effects remain uncertain'
-    path = directory / 'observed.json'
-    try:
-        observation['artifacts'] = {file.name: {'sha256': _file_sha(file),
-            'size': file.stat().st_size} for file in directory.iterdir()
-            if file.is_file() and file.name != 'buildctl'}
-        _publish(path, observation)
-    except BaseException as secondary:
-        if primary is None:
-            raise
-        primary.add_note(f'Build receipt failed: {secondary}')
-    if primary is not None:
-        if not isinstance(primary, Exception):
-            primary.add_note(f'Build receipt: {path}; builder effects uncertain')
-            raise primary.with_traceback(primary.__traceback__)
-        raise BuildFailure(observation['detail'], path) from primary
     return path
 
 

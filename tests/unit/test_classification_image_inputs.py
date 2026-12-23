@@ -1,6 +1,6 @@
 """Offline classification build contexts, builder bindings and OCI byte verification."""
 
-# Directly test the small standalone helper's admission and immutable constants.
+# Exercise shared builder admission and the recipe's immutable input constraints.
 # pylint: disable=protected-access
 
 import ast
@@ -25,7 +25,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from infrastructure import oci_image_archive
+from infrastructure import oci_image_build as oci_build
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1439,11 +1439,11 @@ class ClassificationImageInputsTests(unittest.TestCase):
                 expected["files"]["Dockerfile"]["sha256"] = hashlib.sha256(dockerfile).hexdigest()
                 prepared.write_text(json.dumps(expected))
                 with (
-                    mock.patch.object(self.recipe, "_admit_builder", return_value={
+                    mock.patch.object(oci_build, "_admit_builder", return_value={
                         "client": "/private/buildctl", "address": "unix:///private/buildkit.sock",
                     }) as admission,
-                    mock.patch.object(self.recipe, "_invoke") as invoke,
-                    self.assertRaises(self.recipe.BuildFailure) as raised,
+                    mock.patch.object(oci_build, "_invoke") as invoke,
+                    self.assertRaises(oci_build.BuildFailure) as raised,
                 ):
                     self.recipe.build(
                         "publisher", prepared.parent,
@@ -1469,10 +1469,10 @@ class ClassificationImageInputsTests(unittest.TestCase):
                     raise cancellation
 
                 with (
-                    mock.patch.object(self.recipe, "_admit_builder", return_value={
+                    mock.patch.object(oci_build, "_admit_builder", return_value={
                         "client": "/private/buildctl", "address": "unix:///private/buildkit.sock",
                     }),
-                    mock.patch.object(self.recipe, "_invoke", side_effect=invocation) as invoke,
+                    mock.patch.object(oci_build, "_invoke", side_effect=invocation) as invoke,
                 ):
                     try:
                         self.recipe.build(
@@ -1500,10 +1500,10 @@ class ClassificationImageInputsTests(unittest.TestCase):
         prepared = self.prepare()
         cancellation = KeyboardInterrupt("cancel")
         output = self.workspace / "writer-failure"
-        with mock.patch.object(self.recipe, "_admit_builder", return_value={
+        with mock.patch.object(oci_build, "_admit_builder", return_value={
             "client": "/private/buildctl", "address": "unix:///private/buildkit.sock",
-        }), mock.patch.object(self.recipe, "_invoke", side_effect=cancellation), (
-            mock.patch.object(self.recipe, "_publish", side_effect=OSError("receipt disk failed"))
+        }), mock.patch.object(oci_build, "_invoke", side_effect=cancellation), (
+            mock.patch.object(oci_build, "_publish", side_effect=OSError("receipt disk failed"))
         ), self.assertRaises(KeyboardInterrupt) as raised:
             self.recipe.build(
                 "publisher", prepared.parent, hashlib.sha256(prepared.read_bytes()).hexdigest(),
@@ -1522,10 +1522,10 @@ class ClassificationImageInputsTests(unittest.TestCase):
         child.__enter__.return_value = child
         child.poll.side_effect = [None, None]
         child.terminate.side_effect = OSError("termination failed")
-        with mock.patch.object(self.recipe.subprocess, "Popen", return_value=child), (
-            mock.patch.object(self.recipe.time, "monotonic", side_effect=[0, cancellation])
+        with mock.patch.object(oci_build.subprocess, "Popen", return_value=child), (
+            mock.patch.object(oci_build.time, "monotonic", side_effect=[0, cancellation])
         ), self.assertRaises(KeyboardInterrupt) as raised:
-            self.recipe._invoke(["/private/buildctl"], output, 1)
+            oci_build._invoke(["/private/buildctl"], output, 1)
         self.assertIs(raised.exception, cancellation)
         self.assertTrue(any("termination failed" in note
                             for note in getattr(cancellation, "__notes__", [])))
@@ -1534,7 +1534,7 @@ class ClassificationImageInputsTests(unittest.TestCase):
         """Attestation manifests are authenticated metadata, never the runnable image."""
         archive = self.workspace / "image.tar"
         leaf, config, diff_id = oci_archive(archive, attestation=True)
-        result = self.recipe.verify_oci_archive(archive)
+        result = oci_build.verify_oci_archive(archive)
         self.assertEqual(result["manifest_digest"], leaf)
         self.assertEqual(result["config_digest"], config)
         self.assertEqual(result["layers"][0]["verified_diff_id"], diff_id)
@@ -1542,26 +1542,26 @@ class ClassificationImageInputsTests(unittest.TestCase):
         for change in ({"wrong_diff": True}, {"corrupt_layer": True}):
             oci_archive(archive, **change)
             with self.assertRaises(ValueError):
-                self.recipe.verify_oci_archive(archive)
+                oci_build.verify_oci_archive(archive)
         oci_archive(archive)
         with self.assertRaisesRegex(ValueError, "budget"):
-            self.recipe.verify_oci_archive(archive, max_expanded_bytes=32)
+            oci_build.verify_oci_archive(archive, max_expanded_bytes=32)
         for limit in (True, 0, -1, 1.5, 3 * 1024**3 + 1):
             with self.subTest(limit=limit), self.assertRaises(ValueError):
-                self.recipe.verify_oci_archive(archive, max_expanded_bytes=limit)
+                oci_build.verify_oci_archive(archive, max_expanded_bytes=limit)
 
     def test_oci_index_media_type_can_be_absent_only_in_known_index_contexts(self):
         """The layout envelope and an explicitly typed nested index allow omission."""
         archive = self.workspace / "optional-index.tar"
         leaf, config, diff_id = oci_archive(archive, attestation=True)
-        baseline = self.recipe.verify_oci_archive(archive)
+        baseline = oci_build.verify_oci_archive(archive)
         for options in ({"omit_index_media_type": True},
                         {"nested": True, "omit_nested_media_type": True},
                         {"nested": True, "omit_index_media_type": True,
                          "omit_nested_media_type": True}):
             with self.subTest(options=options):
                 oci_archive(archive, attestation=True, **options)
-                result = self.recipe.verify_oci_archive(archive)
+                result = oci_build.verify_oci_archive(archive)
                 self.assertEqual(result["manifest_digest"], leaf)
                 self.assertEqual(result["config_digest"], config)
                 self.assertEqual(result["layers"][0]["verified_diff_id"], diff_id)
@@ -1580,16 +1580,16 @@ class ClassificationImageInputsTests(unittest.TestCase):
                 with self.subTest(options=options):
                     oci_archive(archive, **options)
                     with self.assertRaises(ValueError):
-                        self.recipe.verify_oci_archive(archive)
+                        oci_build.verify_oci_archive(archive)
         oci_archive(archive, nested=True, omit_descriptor_media_type=True,
                     omit_nested_media_type=True)
         with self.assertRaises(KeyError):
-            self.recipe.verify_oci_archive(archive)
+            oci_build.verify_oci_archive(archive)
         for options in ({"wrong_diff": True}, {"corrupt_layer": True}):
             oci_archive(archive, nested=True, omit_index_media_type=True,
                         omit_nested_media_type=True, **options)
             with self.assertRaises(ValueError):
-                self.recipe.verify_oci_archive(archive)
+                oci_build.verify_oci_archive(archive)
     def test_build_invocation_is_fixed_and_failure_keeps_logs_and_partial_output(self):
         """Only a supplied admitted client/socket may receive the fixed OCI build request."""
         prepared = self.prepare()
@@ -1611,9 +1611,9 @@ class ClassificationImageInputsTests(unittest.TestCase):
             (directory / "image.oci.tar").write_bytes(b"partial OCI")
             raise subprocess.TimeoutExpired(argv, 1)
 
-        with mock.patch.object(self.recipe, "_admit_builder", return_value=admitted) as admission, (
-            mock.patch.object(self.recipe, "_invoke", side_effect=invocation)
-        ), self.assertRaises(self.recipe.BuildFailure) as raised:
+        with mock.patch.object(oci_build, "_admit_builder", return_value=admitted) as admission, (
+            mock.patch.object(oci_build, "_invoke", side_effect=invocation)
+        ), self.assertRaises(oci_build.BuildFailure) as raised:
             self.recipe.build(
                 "publisher", prepared.parent, hashlib.sha256(prepared.read_bytes()).hexdigest(),
                 proof, proof_sha, self.workspace / "build", 1,
@@ -1643,8 +1643,8 @@ class ClassificationImageInputsTests(unittest.TestCase):
         proof.write_text("{}")
         source = prepared.parent / "context/src/publisher.py"
         source.write_bytes(b"changed")
-        with mock.patch.object(self.recipe, "_invoke") as invoke, (
-            self.assertRaises(self.recipe.BuildFailure)
+        with mock.patch.object(oci_build, "_invoke") as invoke, (
+            self.assertRaises(oci_build.BuildFailure)
         ):
             self.recipe.build(
                 "publisher", prepared.parent, hashlib.sha256(prepared.read_bytes()).hexdigest(),
@@ -1655,6 +1655,9 @@ class ClassificationImageInputsTests(unittest.TestCase):
     def test_observed_build_keeps_distinct_identity_and_open_qualification_gates(self):
         """A mocked builder can produce verified fixture bytes but no runtime qualification."""
         prepared = self.prepare()
+        raw = prepared.read_bytes()
+        expected = json.loads(raw)
+        expected_sha = hashlib.sha256(raw).hexdigest()
         proof = self.workspace / "builder.json"
         proof.write_text("{}")
 
@@ -1664,21 +1667,28 @@ class ClassificationImageInputsTests(unittest.TestCase):
             (directory / "build.stdout").write_bytes(b"mocked builder stdout")
             (directory / "build.stderr").write_bytes(b"")
 
-        with mock.patch.object(self.recipe, "_invoke", side_effect=invocation), (
-            mock.patch.object(self.recipe, "_admit_builder", return_value={
+        with mock.patch.object(oci_build, "_invoke", side_effect=invocation), (
+            mock.patch.object(oci_build, "_admit_builder", return_value={
                 "client": "/private/buildctl", "address": "unix:///private/buildkit.sock",
             })
         ), (
-            mock.patch.object(self.recipe, "verify_oci_archive",
-                              wraps=self.recipe.verify_oci_archive)
+            mock.patch.object(oci_build, "verify_oci_archive",
+                              wraps=oci_build.verify_oci_archive)
         ) as verification:
             path = self.recipe.build(
-                "publisher", prepared.parent, hashlib.sha256(prepared.read_bytes()).hexdigest(),
+                "publisher", prepared.parent, expected_sha,
                 proof, hashlib.sha256(proof.read_bytes()).hexdigest(), self.workspace / "build",
             )
         result = json.loads(path.read_bytes())
         verification.assert_called_once_with(path.parent / "image.oci.tar",
                                              max_expanded_bytes=1024**3)
+        self.assertEqual(result["kind"], "ContinuumClassificationBuildObservation")
+        self.assertIs(type(result["schema_version"]), int)
+        self.assertEqual(result["schema_version"], 1)
+        self.assertEqual(result["role"], "publisher")
+        self.assertEqual(result["expected_sha256"], expected_sha)
+        self.assertEqual(result["input_set"], expected["input_set"])
+        self.assertEqual(result["asset_manifest_sha256"], expected["asset_manifest_sha256"])
         self.assertEqual(result["status"], "observed")
         self.assertNotEqual(result["image"]["index_digest"], result["image"]["manifest_digest"])
         self.assertEqual(len(result["image"]["attestations"]), 1)
@@ -1703,7 +1713,7 @@ class ClassificationImageInputsTests(unittest.TestCase):
             "root_ino": root_stat.st_ino, "store": str(store), "store_dev": store_stat.st_dev,
             "store_ino": store_stat.st_ino, "socket": str(address), "socket_dev": sock_stat.st_dev,
             "socket_ino": sock_stat.st_ino, "listener_pid": os.getpid(),
-            "listener_start_ticks": self.recipe._start_ticks(os.getpid()),
+            "listener_start_ticks": oci_build._start_ticks(os.getpid()),
             "buildctl": str(tool), "buildctl_sha256": hashlib.sha256(tool.read_bytes()).hexdigest(),
             "platform": "linux/amd64", "qualified_rootless_isolation": True,
         }
@@ -1723,12 +1733,12 @@ class ClassificationImageInputsTests(unittest.TestCase):
 
         with (
             mock.patch.object(Path, "stat", new=observed_stat),
-            mock.patch.object(self.recipe.socket, "socket") as socket_factory,
+            mock.patch.object(oci_build.socket, "socket") as socket_factory,
         ):
             socket_factory.return_value.__enter__.return_value.getsockopt.return_value = (
                 struct.pack("3i", os.getpid(), os.getuid(), os.getgid())
             )
-            binding = self.recipe._admit_builder(
+            binding = oci_build._admit_builder(
                 file, hashlib.sha256(file.read_bytes()).hexdigest(), output,
             )
             socket_factory.assert_called_once_with(socket.AF_UNIX)
@@ -1737,7 +1747,7 @@ class ClassificationImageInputsTests(unittest.TestCase):
         proof["listener_start_ticks"] += 1
         file.write_text(json.dumps(proof))
         with mock.patch.object(Path, "stat", new=observed_stat), self.assertRaises(ValueError):
-            self.recipe._admit_builder(file, hashlib.sha256(file.read_bytes()).hexdigest(), output)
+            oci_build._admit_builder(file, hashlib.sha256(file.read_bytes()).hexdigest(), output)
 
     def test_shipped_recipe_is_pinned_offline_and_keeps_source_print_protocol(self):
         """Preserve historical prints and verify the one post-service queue observation."""

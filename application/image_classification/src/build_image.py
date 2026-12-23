@@ -14,7 +14,6 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
-import socket  # pylint: disable=unused-import  # Retain the existing admission mock boundary.
 import stat
 import subprocess
 import sys
@@ -26,15 +25,11 @@ sys.dont_write_bytecode = True
 _SRC = Path(__file__).resolve().parent
 _REPO = _SRC.parents[2]
 sys.path.insert(0, str(_REPO))
-from infrastructure.oci_image_archive import verify_oci_archive
 from infrastructure.oci_image_build import (
-    _admit_builder, _copy, _invoke, _private, _regular, _snapshot, _unique,
+    BuildFailure, _copy, _private, _publish, _regular, _sha, _snapshot, _unique,
+    export_oci, observe_build,
 )
-# Retain the existing identity-probe entry point as well as the build callbacks.
-from infrastructure.oci_image_build import _start_ticks  # pylint: disable=unused-import
-from input.configuration.runtime_receipt import (
-    canonical_json, read_json_object, write_private_receipt,
-)
+from input.configuration.runtime_receipt import canonical_json, write_private_receipt
 
 _BASE_REF = (
     "docker.io/library/python@sha256:"
@@ -154,35 +149,12 @@ def _shared_sources(role):
     return sources
 
 
-def _sha(data):
-    return hashlib.sha256(data).hexdigest()
-
-
-def _file_sha(path):
-    hashed = hashlib.sha256()
-    with path.open("rb") as stream:
-        while chunk := stream.read(1024**2):
-            hashed.update(chunk)
-    return hashed.hexdigest()
-
-
-
-
-
-
 def _fresh(path):
     path = Path(path).absolute()
     if path.parent.resolve() != path.parent:
         raise ValueError("Output parent must be canonical")
     path.mkdir(mode=0o700)
     return _private(path)
-
-
-def _publish(path, value):
-    if path.exists():
-        raise FileExistsError(path)
-    write_private_receipt(path, canonical_json(value) + b"\n", "classification build receipt")
-    return path
 
 
 def _source_git(role):
@@ -868,14 +840,6 @@ def prepare(role, wheelhouse, output):
 
 
 
-class BuildFailure(RuntimeError):
-    """An incomplete build preserving its primary error and observed receipt."""
-
-    def __init__(self, detail, receipt):
-        super().__init__(detail)
-        self.receipt = receipt
-
-
 def build(role, prepared, expected_sha, admission, admission_sha, output, timeout=1800):
     # pylint: disable=too-many-positional-arguments
     """Consume exact prepared inputs using only the supplied independently qualified builder."""
@@ -886,10 +850,7 @@ def build(role, prepared, expected_sha, admission, admission_sha, output, timeou
                "status": "failed", "image": None,
                "qualification": {"bookworm_runtime": False, "broker": False,
                                  "two_clean_builds": False, "distribution": False}}
-    cause = None
-    try:
-        if type(timeout) is not int or not 1 <= timeout <= 3600:
-            raise ValueError("Build timeout must be an integer from 1 to 3600")
+    with observe_build(directory, receipt, timeout) as path:
         prepared = _private(Path(prepared).absolute())
         raw = _regular(prepared / "expected.json", 2 * 1024**2)
         if _sha(raw) != expected_sha:
@@ -911,46 +872,8 @@ def build(role, prepared, expected_sha, admission, admission_sha, output, timeou
             receipt["asset_manifest_sha256"] = expected["asset_manifest_sha256"]
         _fixed_from(_regular(context / "Dockerfile"))
         write_private_receipt(directory / "expected.json", raw, "classification build inputs")
-        binding = _admit_builder(admission, admission_sha, directory)
-        argv = [
-            binding["client"], "--addr", binding["address"], "build", "--frontend", "dockerfile.v0",
-            "--local", "context=" + str(context), "--local", "dockerfile=" + str(context),
-            "--opt", "platform=linux/amd64", "--opt", "attest:provenance=mode=max",
-            "--opt", "build-arg:SOURCE_DATE_EPOCH=" + str(expected["producer_git"]["epoch"]),
-            "--output",
-            "type=oci,compression=gzip,rewrite-timestamp=true,dest=" + str(directory / "image.oci.tar"),
-            "--metadata-file", str(directory / "buildkit-metadata.json"), "--progress", "plain",
-        ]
-        receipt["argv"] = argv
-        _invoke(argv, directory, timeout)
-        _regular(directory / "buildkit-metadata.json", 4 * 1024**2)
-        read_json_object(directory / "buildkit-metadata.json", "BuildKit metadata")
-        receipt["image"] = verify_oci_archive(directory / "image.oci.tar",
-                                               max_expanded_bytes=1024**3)
-        receipt["status"] = "observed"
-    except BaseException as exc:
-        cause = exc
-        receipt["detail"] = str(exc) or type(exc).__name__
-        if not isinstance(exc, Exception):
-            receipt["detail"] += "; build cancelled; builder effects remain uncertain"
-    path = directory / "observed.json"
-    try:
-        receipt["artifacts"] = {
-            path.name: {"sha256": _file_sha(path), "size": path.stat().st_size}
-            for path in directory.iterdir() if path.is_file() and path.name != "buildctl"
-        }
-        _publish(path, receipt)
-    except BaseException as publication_error:
-        if cause is None:
-            raise
-        cause.add_note(f"Failed to publish build receipt {path}: {publication_error}")
-    if cause is not None and not isinstance(cause, Exception):
-        cause.add_note(
-            f"Build receipt: {path}; builder effects uncertain; no daemon cleanup claimed"
-        )
-        raise cause.with_traceback(cause.__traceback__)
-    if cause is not None:
-        raise BuildFailure(receipt["detail"], path) from cause
+        export_oci(context, expected["producer_git"]["epoch"], admission, timeout, receipt,
+                   max_expanded_bytes=1024**3)
     return path
 
 
