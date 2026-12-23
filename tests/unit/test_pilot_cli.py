@@ -343,39 +343,48 @@ assert not retired.intersection(sys.modules), retired.intersection(sys.modules)
                 print_receipt.assert_called_once_with(result_path)
 
     def test_retained_result_requires_success_and_a_saved_matching_receipt(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory)
-            result = RetainedLegCompletion(
-                "run", path, "sha256:" + "a" * 64, "software", "intentionally-retained",
-                "verified", None, (), (),
-            )
-            receipt = path / "retained_leg.json"
-            receipt.write_text(
-                '{"kind":"ContinuumRetainedLeg","schema_version":1,"run_id":"run",'
-                '"lock_sha256":"sha256:' + "a" * 64 + '","phase_completed":"software",'
-                '"guests":"intentionally-retained","temporary_resource_cleanup":"verified",'
-                '"primary_failure_type":null,"cleanup_failures":[],"uncertain_resources":[]}'
-            )
-            with patch("builtins.print") as printed, \
-                    patch('input.configuration.resolved_lock.load_lock', return_value=(None, None)), \
-                    patch('input.configuration.resolved_lock.prepare_lock'), \
-                    patch('modules.pilot_execution.read_retained_phase_result') as validate:
-                self.assertEqual(continuum._report_pilot_result(result), 0)
-                validate.assert_called_once()
-            printed.assert_called_once_with(receipt)
-            variants = (
-                replace(result, phase_completed=None), replace(result, cleanup="unverified"),
-                replace(result, guests="unverified"),
-                replace(result, primary_failure=RuntimeError("phase failed")),
-                replace(result, cleanup_failures=(("registry", RuntimeError("cleanup")),)),
-                replace(result, uncertain_resources=("qemu",)),
-            )
-            for variant in variants:
-                with self.subTest(variant=variant), patch("builtins.print") as printed:
-                    self.assertEqual(continuum._report_pilot_result(variant), 1)
-                    printed.assert_not_called()
-            receipt.write_text('{"kind":"foreign receipt"}')
-            self.assertEqual(continuum._report_pilot_result(result), 1)
+        """Validate an actual saved leg against the completion and changed artifacts."""
+        # pylint: disable=protected-access
+        fixture = pilot_case(self)
+        with patch.object(
+            continuum, "_report_pilot_result", wraps=continuum._report_pilot_result,
+        ) as report:
+            self.assertEqual(fixture.benchmark_continuation(
+                producer="retained", produce_entries=True, cli=True,
+            ), 0)
+        infrastructure, result, _ = (call.args[0] for call in report.call_args_list)
+        directory = fixture.cli_paths["software"]
+        receipt = directory / "retained_leg.json"
+
+        def check(completion, status=1):
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(continuum._report_pilot_result(completion), status)
+            self.assertEqual(output.getvalue(), "" if status else f"{receipt}\n")
+
+        check(result, 0)
+        for changes in (
+            {"phase_completed": infrastructure.phase_completed},
+            {"phase_completed": None},
+            {"run_id": infrastructure.run_id},
+            {"lock_sha256": infrastructure.lock_sha256},
+            {"cleanup": "unverified"},
+            {"guests": "unverified"},
+            {"primary_failure": RuntimeError("phase failed")},
+            {"cleanup_failures": (("registry", RuntimeError("cleanup")),)},
+            {"uncertain_resources": ("qemu",)},
+        ):
+            with self.subTest(changes=changes):
+                check(replace(result, **changes))
+
+        for name in ("deployment_state.json", "experiment_lock.json", receipt.name):
+            with self.subTest(file=name):
+                path = directory / name
+                original = path.read_bytes()
+                try:
+                    path.write_bytes(b"{")
+                    check(result)
+                finally:
+                    path.write_bytes(original)
 
     def test_retained_failure_reports_only_a_published_evidence_location(self):
         with tempfile.TemporaryDirectory() as directory:

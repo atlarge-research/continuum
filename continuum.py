@@ -1,7 +1,6 @@
 """Plan or run a composed Continuum experiment."""
 
 import argparse
-import hashlib
 import logging
 import os
 import sys
@@ -25,75 +24,51 @@ def _show_plan(source):
 
 
 def _report_pilot_result(result_path):
+    """Report the saved result and return its verified exit status."""
+    # Load runtime modules only for execution, keeping --help and --plan independent.
+    # pylint: disable=import-outside-toplevel
     from modules.benchmarks.result_bundle import load_result_bundle
-    from input.configuration.runtime_receipt import read_json_object
     from modules.pilot_execution import PhaseLegCompletion
 
     if isinstance(result_path, PhaseLegCompletion):
-        completion = result_path
-        if completion.targets:
-            return _report_fresh_phase_result(completion)
-        if (
-            completion.phase_completed not in ("infrastructure", "software")
-            or completion.guests != "intentionally-retained" or completion.cleanup != "verified"
-            or completion.primary_failure is not None or completion.cleanup_failures
-            or completion.uncertain_resources
-        ):
-            return 1
-        result_path = completion.directory / "retained_leg.json"
-        document = read_json_object(result_path, "retained leg")
-        expected = {
-            "kind": "ContinuumRetainedLeg", "schema_version": 1,
-            "run_id": completion.run_id, "lock_sha256": completion.lock_sha256,
-            "phase_completed": completion.phase_completed, "guests": completion.guests,
-            "temporary_resource_cleanup": completion.cleanup,
-            "primary_failure_type": None, "cleanup_failures": [], "uncertain_resources": [],
-        }
-        if (
-            type(document.get("schema_version")) is not int
-            or any(document.get(key) != value for key, value in expected.items())
-        ):
-            return 1
-        from input.configuration.resolved_lock import load_lock, prepare_lock
-        from modules.pilot_execution import read_retained_phase_result
-
-        experiment, _plan = load_lock(completion.directory / 'experiment_lock.json')
-        read_retained_phase_result(completion.directory, prepare_lock(experiment),
-                                   run_id=completion.run_id)
-        print(result_path)
-        return 0
+        return _report_phase_result(result_path)
     result = load_result_bundle(result_path.parent)
     print(result_path)
     return 0 if result["acceptance"]["passed"] else 1
 
 
-def _report_fresh_phase_result(completion):
-    """Check a saved phase-only result against its exact lock and confirmed state."""
+def _report_phase_result(completion):
+    """Match the coordinator's completion to the saved phase, lock and state."""
+    # pylint: disable=import-outside-toplevel
     from input.configuration.resolved_lock import load_lock, prepare_lock
-    from modules.pilot_execution import read_fresh_phase_result
+    from modules.pilot_execution import read_fresh_phase_result, read_retained_phase_result
 
-    if (completion.targets not in (("infrastructure",), ("infrastructure", "software"))
-        or completion.phase_completed != completion.targets[-1]
-        or type(completion.delete_requested) is not bool
-        or completion.cleanup != "verified" or completion.primary_failure is not None
-        or completion.cleanup_failures or completion.uncertain_resources):
+    if completion.failed or completion.cleanup != "verified":
         return 1
-    delete = completion.delete_requested
-    teardown = "succeeded" if delete else "not_requested"
-    if (completion.guests != ("deleted" if delete else "intentionally-retained")
-        or completion.deployment_teardown != teardown):
-        return 1
+    directory = completion.directory
     try:
-        experiment, _plan = load_lock(completion.directory/'experiment_lock.json')
+        experiment, _plan = load_lock(directory / "experiment_lock.json")
         prepared = prepare_lock(experiment)
-        if ('sha256:'+hashlib.sha256(prepared.serialized).hexdigest() != completion.lock_sha256
-            or experiment.run.targets != completion.targets
-            or experiment.provider.config['delete_on_exit'] is not delete):
+        if completion.targets:
+            receipt = read_fresh_phase_result(directory, prepared, run_id=completion.run_id)
+            teardown = receipt["deployment_teardown"]
+            if (tuple(receipt["requested_targets"]) != completion.targets
+                    or teardown["requested"] is not completion.delete_requested
+                    or teardown["status"] != completion.deployment_teardown):
+                return 1
+            path = directory / "phase_leg.json"
+        else:
+            receipt = read_retained_phase_result(directory, prepared, run_id=completion.run_id)
+            path = directory / "retained_leg.json"
+        if (receipt["run_id"] != completion.run_id
+                or receipt["lock_sha256"] != completion.lock_sha256
+                or receipt["phase_completed"] != completion.phase_completed
+                or receipt["guests"] != completion.guests):
             return 1
-        read_fresh_phase_result(completion.directory, prepared, run_id=completion.run_id)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        logging.error("Cannot verify phase result in %s: %s", directory, exc)
         return 1
-    print(completion.directory/'phase_leg.json')
+    print(path)
     return 0
 
 
