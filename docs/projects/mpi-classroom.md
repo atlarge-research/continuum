@@ -10,9 +10,39 @@ On the approved image builder, build `projects/mpi-classroom/` for `linux/amd64`
 
 The [snapshot](https://snapshot.debian.org/archive/debian/20260703T000000Z/) needs the [ISRG Root X1 certificate](https://letsencrypt.org/certs/isrgrootx1.pem) in the build context. The Dockerfile checks its digest, mounts it read-only and uses it only for the snapshot host. Preserve TLS and Debian signature verification.
 
-The selected operator is MPI Operator v0.7.0 at `07a32d9a8cb5e667d754a107cfb0629712811619`. Its upstream manifest SHA-256 is `507d5dc8e12bcef43be5b9c89bc93c450581fedb316c62282d7831720ef7b5c4`, and its selected amd64 controller leaf is `sha256:8215654a81b488a6a1f27205aa6c46dc64c98128ff50b46b411fccebc8890bb0`. Before classroom use, the instructor must verify the manifest, install it through the approved operator workflow and qualify the exact operator on the course’s Kubernetes 1.27 cluster. Upstream v0.7.0 uses Kubernetes 1.34 dependencies. [Operator release](https://github.com/kubeflow/mpi-operator/releases/tag/v0.7.0) · [Pinned manifest](https://github.com/kubeflow/mpi-operator/blob/07a32d9a8cb5e667d754a107cfb0629712811619/deploy/v2beta1/mpi-operator.yaml)
-
 The [launcher](../../projects/mpi-classroom/launch.sh) derives worker host trust from the current MPIJob SSH secret. The pinned worker `sshd` uses that key. Verify four distinct worker hosts with one slot each. The 90-second SSH readiness check precedes the timed command. Prepare student allocation keys for the host and VMs separately. [Operator SSH implementation](https://github.com/kubeflow/mpi-operator/blob/07a32d9a8cb5e667d754a107cfb0629712811619/pkg/controller/mpi_job_controller.go)
+
+### Install the operator
+
+Only an authorized instructor should do this on a fresh two-VM teaching cluster. The [v0.7.0 manifest](https://github.com/kubeflow/mpi-operator/blob/07a32d9a8cb5e667d754a107cfb0629712811619/deploy/v2beta1/mpi-operator.yaml) creates nine resources including cluster-wide roles, a binding and the MPIJob resource definition. Keep the administrator context separate from the students’ context. In a fresh Bash session set `CLASS_ADMIN_CONTEXT` to that cluster and `LESSON_DIR` to an existing absolute private directory outside the checkout.
+
+```bash
+set -euo pipefail
+umask 077
+admin=(kubectl --context="${CLASS_ADMIN_CONTEXT:?}")
+work=$(mktemp -d "${LESSON_DIR:?}/operator.XXXXXXXX")
+cd "$work"
+commit=07a32d9a8cb5e667d754a107cfb0629712811619
+curl -fsS -o upstream.yaml "https://raw.githubusercontent.com/kubeflow/mpi-operator/$commit/deploy/v2beta1/mpi-operator.yaml"
+echo '507d5dc8e12bcef43be5b9c89bc93c450581fedb316c62282d7831720ef7b5c4  upstream.yaml' | sha256sum -c -
+operator=docker.io/mpioperator/mpi-operator@sha256:8215654a81b488a6a1f27205aa6c46dc64c98128ff50b46b411fccebc8890bb0
+sed "s|image: mpioperator/mpi-operator:0[.]7[.]0$|image: $operator|" upstream.yaml > operator.yaml
+grep -Fx "        image: $operator" operator.yaml
+"${admin[@]}" get nodes -o wide
+"${admin[@]}" get -f operator.yaml --ignore-not-found -o name
+```
+
+Check that the two expected nodes are Ready and the last command lists no existing resources. Review `operator.yaml` before [creating the resources](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_create/). If any step fails, stop and inspect what was created before attempting recovery.
+
+```bash
+"${admin[@]}" create -f operator.yaml
+"${admin[@]}" wait --for=condition=Established --timeout=75s crd/mpijobs.kubeflow.org
+"${admin[@]}" -n mpi-operator rollout status deployment/mpi-operator --timeout=150s
+"${admin[@]}" -n mpi-operator get pods -l app=mpi-operator \
+    -o 'custom-columns=IMAGE:.spec.containers[*].image,READY:.status.containerStatuses[*].ready,ID:.status.containerStatuses[*].imageID'
+```
+
+Expect one Ready operator Pod. Check the [image digest](https://kubernetes.io/docs/concepts/containers/images/#image-names) in both `IMAGE` and `ID`. The development lesson ran on Kubernetes v1.27.0 with the same digest from a private mirror. The operator [uses client-go v0.34.1](https://github.com/kubeflow/mpi-operator/blob/07a32d9a8cb5e667d754a107cfb0629712811619/go.mod). Verify the lesson on the selected course cluster before handing it to students. The public reference above requires guest access to Docker Hub. Verify access to the lesson image from both VMs and assign each allocation its own namespace. Retire the operator with the disposable cluster.
 
 ## Run the two placement exercises
 
