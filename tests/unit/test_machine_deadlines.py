@@ -35,14 +35,13 @@ class MachineDeadlineTests(unittest.TestCase):
         }
         with (
             mock.patch.object(machine_module.subprocess, "Popen") as launch,
-            mock.patch.object(machine_module, "_repair_known_hosts") as repair,
+            mock.patch.object(machine_module.subprocess, "run", side_effect=AssertionError),
         ):
             launch.return_value.communicate.return_value = (
                 b"", b"REMOTE HOST IDENTIFICATION HAS CHANGED!",
             )
             launch.return_value.returncode = 255
             self.machine.process(config, ["hostname"], ssh="guest@192.0.2.2")
-            repair.assert_not_called()
             launch.assert_called_once()
         command = launch.call_args.args[0]
         self.assertEqual(command[:3], ["ssh", "-F", "/dev/null"])
@@ -124,7 +123,7 @@ class MachineDeadlineTests(unittest.TestCase):
                 launch.assert_not_called()
 
     def test_bounded_ssh_failure_does_not_retry_or_repair_host_keys(self):
-        """Read-only diagnostic calls cannot enter unbounded key-repair paths."""
+        """A host-key error remains visible after a single bounded SSH attempt."""
         fake_ssh = self.root / "ssh"
         fake_ssh.write_text(
             "#!" + sys.executable + "\nimport sys\n"
@@ -133,13 +132,14 @@ class MachineDeadlineTests(unittest.TestCase):
         )
         fake_ssh.chmod(0o700)
         path = str(self.root) + os.pathsep + os.environ["PATH"]
-        with mock.patch.dict(os.environ, {"PATH": path}), \
-                mock.patch("infrastructure.machine._repair_known_hosts") as repair, \
-                mock.patch("infrastructure.machine.time.sleep") as sleep:
+        with (
+            mock.patch.dict(os.environ, {"PATH": path}),
+            mock.patch.object(machine_module.subprocess, "run", side_effect=AssertionError),
+            mock.patch.object(machine_module.time, "sleep") as sleep,
+        ):
             result = self.machine.process({"ssh_key": "unused"}, ["true"],
                                           ssh="user@192.0.2.1", timeout_seconds=2)
         self.assertIn("IDENTIFICATION HAS CHANGED", " ".join(result[0][1]))
-        repair.assert_not_called()
         sleep.assert_not_called()
 
     def test_cancellation_terminates_and_reaps_started_child(self):

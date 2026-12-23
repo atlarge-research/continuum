@@ -3,7 +3,6 @@ Define Machine object and functions to work with this object
 The Machine object represents a physical machine used to run this benchmark
 """
 
-import fcntl  # Linux-only, which is OK for Continuum deployments
 import getpass
 import logging
 import math
@@ -202,56 +201,6 @@ def _classify_ssh_error(stderr_lines, stdout_lines):
         return "transient"
 
     return None
-
-
-def _locked_known_hosts_update(known_hosts_path, fn):
-    """Acquire an exclusive lock on known_hosts while mutating it.
-
-    Args:
-        known_hosts_path (str): Path to known_hosts file
-        fn (function): Function to execute with the lock
-    """
-    os.makedirs(os.path.dirname(known_hosts_path), exist_ok=True)
-    # a+ ensures file exists
-    with open(known_hosts_path, "a+", encoding="utf-8") as f:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-        try:
-            fn()
-        finally:
-            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-
-
-def _repair_known_hosts(known_hosts_path, host):
-    """Remove stale known_hosts entry and re-scan host key.
-
-    Note: We keep this as a pragmatic 'self-healing' step, but we do it under a file lock
-    and without shell=True to reduce surprises/races.
-
-    Args:
-        known_hosts_path (str): Path to known_hosts file
-        host (str): Host to remove and re-scan
-    """
-    if not host:
-        return
-
-    def _do():
-        subprocess.run(
-            ["ssh-keygen", "-f", known_hosts_path, "-R", host],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
-        scan = subprocess.run(
-            ["ssh-keyscan", "-H", host],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
-        if scan.stdout:
-            with open(known_hosts_path, "a", encoding="utf-8") as out:
-                out.write(scan.stdout.decode("utf-8", errors="replace"))
-
-    _locked_known_hosts_update(known_hosts_path, _do)
 
 
 def _async_reap(process, desc=""):
@@ -458,27 +407,27 @@ BASE_NAMES                  %s""" % (
         env=None,
         ssh=None,
         ssh_key=True,
-        retryonoutput=False,
+        *,
         wait=True,
         timeout_seconds=None,
-        *,
         report_nonzero=False,
     ):
         """Execute a process using subprocess, return the output/error of the process.
 
-        Managed SSH to this machine's physical address uses the operator's verified host keys.
+        Physical SSH uses the operator's verified host keys. Never replace keys on failure.
+        One command or one SSH target can be repeated across the batch. Otherwise counts
+        must match before the first command starts.
 
         Args:
             command (str or list): command(s) to be executed
             config (dict): Parsed configuration
             shell (bool): run locally via /bin/bash if True
             env (dict): env vars
-            ssh (str or list[str]): SSH target(s) for guest or physical host commands
+            ssh (str or sequence of str): Guest or physical targets. None runs locally.
             ssh_key (bool): Use the custom SSH key for VMs
-            retryonoutput (bool): Retry on empty output
             wait (bool): If False, return immediately (used for nohup/& patterns)
-            timeout_seconds (float | None): Opt-in single waited command budget, no retries
-                or host-key repair; timeout/cancellation cleanup has a separate two-second grace.
+            timeout_seconds (float | None): Single waited command budget without retries.
+                Timeout and cancellation cleanup have a separate two-second grace.
             report_nonzero (bool): Report nonzero status even with an explicit stdout failure.
 
         Returns:
@@ -503,18 +452,25 @@ BASE_NAMES                  %s""" % (
         if not commands:
             if timeout_seconds is not None:
                 raise ValueError("timeout_seconds requires exactly one command")
-            return [] if not wait else []
+            return []
 
         # Expand ssh targets to per-command list
         ssh_targets = [None] * len(commands)
         if ssh is not None:
             if isinstance(ssh, str):
                 ssh = [ssh]
-            if len(ssh) == 1 and len(commands) > 1:
+            if not isinstance(ssh, (list, tuple)) or not ssh or any(
+                not isinstance(target, str) or not re.fullmatch(r"[^\s\x00]+", target)
+                for target in ssh
+            ):
+                raise ValueError("Expected nonempty SSH targets without whitespace or NUL")
+            if len(ssh) == 1:
                 ssh = ssh * len(commands)
-            if len(commands) == 1 and len(ssh) > 1:
+            elif len(commands) == 1:
                 commands = commands * len(ssh)
                 ssh_targets = [None] * len(commands)
+            elif len(ssh) != len(commands):
+                raise ValueError("SSH target count must match the number of commands")
 
             # Guest trust may be scoped to the run. Physical owners use OpenSSH's trust store.
             home = config.get("home", os.path.expanduser("~"))
@@ -526,8 +482,6 @@ BASE_NAMES                  %s""" % (
             guest_key_policy = config.get("ssh_strict_host_key_checking", "accept-new")
 
             for i, (c, s) in enumerate(zip(commands, ssh)):
-                if s is None:
-                    continue
                 if self.is_local and s == self.name:
                     # can't ssh to the machine you're already on
                     continue
@@ -552,8 +506,7 @@ BASE_NAMES                  %s""" % (
                     ]
                 if ssh_key and s != self.name:
                     ssh_argv += ["-i", config["ssh_key"]]
-                if physical_host or pinned:
-                    ssh_argv.append("--")
+                ssh_argv.append("--")
 
                 # remote command portion
                 if shell:
@@ -647,91 +600,40 @@ BASE_NAMES                  %s""" % (
             # preserve current semantics: fire-and-forget returns empty list
             return []
 
-        # Retry policy (configurable via config keys, but defaults keep behavior compact)
-        max_transient_retries = int(config.get("ssh_transient_retries", 3))
-        max_hostkey_retries = (
-            0 if config.get("ssh_pinned_host_keys") else int(config.get("ssh_hostkey_retries", 2))
-        )
-        max_auth_retries = int(config.get("ssh_auth_retries", 1))
-        max_output_retries = int(config.get("output_retries", 5))
-
-        transient_counts = {i: 0 for i in all_indices}
-        hostkey_counts = {i: 0 for i in all_indices}
-        auth_counts = {i: 0 for i in all_indices}
-        output_counts = {i: 0 for i in all_indices}
-
+        limits = {
+            "transient": int(config.get("ssh_transient_retries", 3)),
+            "auth": int(config.get("ssh_auth_retries", 1)),
+        }
+        attempts = {kind: [0] * len(commands) for kind in limits}
+        pending = all_indices
         while True:
             retry_indices = []
             max_attempt_for_sleep = 0
-            any_sleep = False
-
-            for idx in all_indices:
-                out, err = outputs[idx]
-                rc = rcs[idx]
-
-                # Only retry failures (except retryonoutput behaviour)
-                is_failure = (rc is None) or (rc != 0)
-
-                # Retry on empty output (even if rc==0) when explicitly requested
-                if retryonoutput and (not out) and output_counts[idx] < max_output_retries:
-                    output_counts[idx] += 1
-                    retry_indices.append(idx)
-                    any_sleep = True
-                    max_attempt_for_sleep = max(max_attempt_for_sleep, output_counts[idx])
-                    continue
-
-                # SSH-specific retries
+            for idx in pending:
                 target = ssh_targets[idx]
-                if not target or not is_failure:
+                # OpenSSH uses 255 for transport errors. A remote command can also exit 255.
+                if not target or rcs[idx] != 255:
                     continue
 
-                err_type = _classify_ssh_error(err, out)
-                if not err_type:
+                out, err = outputs[idx]
+                kind = _classify_ssh_error(err, out)
+                if kind not in limits or attempts[kind][idx] >= limits[kind]:
                     continue
 
-                host = _ssh_target_host(target)
-
-                if err_type == "transient" and transient_counts[idx] < max_transient_retries:
-                    transient_counts[idx] += 1
-                    retry_indices.append(idx)
-                    any_sleep = True
-                    max_attempt_for_sleep = max(max_attempt_for_sleep, transient_counts[idx])
-
-                elif (
-                    err_type == "hostkey"
-                    and target != self.name
-                    and hostkey_counts[idx] < max_hostkey_retries
-                ):
-                    hostkey_counts[idx] += 1
-                    # Repair known_hosts for this host and retry
-                    home = config.get("home", os.path.expanduser("~"))
-                    known_hosts = config.get(
-                        "ssh_known_hosts_file",
-                        os.path.join(home, ".ssh", "known_hosts"),
-                    )
-                    logging.warning("SSH hostkey issue for %s; repairing %s", host, known_hosts)
-                    _repair_known_hosts(known_hosts, host)
-                    retry_indices.append(idx)
-                    any_sleep = True
-                    max_attempt_for_sleep = max(max_attempt_for_sleep, hostkey_counts[idx])
-
-                elif err_type == "auth" and auth_counts[idx] < max_auth_retries:
-                    auth_counts[idx] += 1
-                    # One retry only; if it keeps failing, surface it clearly.
+                attempts[kind][idx] += 1
+                attempt = attempts[kind][idx]
+                if kind == "auth":
                     logging.warning(
-                        "SSH auth issue for %s; retrying (%d/%d)",
-                        host,
-                        auth_counts[idx],
-                        max_auth_retries,
+                        "SSH auth issue for %s, retrying (%d/%d)",
+                        _ssh_target_host(target), attempt, limits[kind],
                     )
-                    retry_indices.append(idx)
-                    any_sleep = True
-                    max_attempt_for_sleep = max(max_attempt_for_sleep, auth_counts[idx])
+                retry_indices.append(idx)
+                max_attempt_for_sleep = max(max_attempt_for_sleep, attempt)
 
             if not retry_indices:
                 break
 
-            sleep_s = _backoff_seconds(max_attempt_for_sleep, cap=30.0) if any_sleep else 0.0
+            sleep_s = _backoff_seconds(max_attempt_for_sleep, cap=30.0)
             logging.warning(
                 "Retrying %d command(s) in %.1fs (attempt=%d)",
                 len(retry_indices),
@@ -740,7 +642,8 @@ BASE_NAMES                  %s""" % (
             )
             time.sleep(sleep_s)
 
-            _run_indices(retry_indices, do_wait=True)
+            pending = retry_indices
+            _run_indices(pending, do_wait=True)
 
         for idx in all_indices:
             out, err = outputs[idx]

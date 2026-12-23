@@ -29,7 +29,6 @@ class MachineProcessDiagnosticsTests(unittest.TestCase):
             "ssh_known_hosts_file": "/inert-fixture/known_hosts",
             "ssh_strict_host_key_checking": "accept-new",
             "ssh_transient_retries": 0,
-            "ssh_hostkey_retries": 0,
             "ssh_auth_retries": 0,
         }
 
@@ -43,7 +42,6 @@ class MachineProcessDiagnosticsTests(unittest.TestCase):
             mock.patch.object(machine_module.subprocess, "Popen", return_value=process) as popen,
             mock.patch.object(machine_module.subprocess, "run", side_effect=AssertionError),
             mock.patch.object(machine_module.time, "sleep", side_effect=AssertionError),
-            mock.patch.object(machine_module, "_repair_known_hosts", side_effect=AssertionError),
         ):
             yield popen
             popen.assert_called_once()
@@ -199,6 +197,92 @@ class MachineProcessDiagnosticsTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, message):
                     self._cache_check(Machine("owner@node3", False), self._ssh_config())
 
+    def test_incomplete_ssh_batch_stops_before_any_command(self):
+        """Unpaired commands must never fall back to execution on the local host."""
+        machine = Machine("local", True)
+        first, second = "guest@192.0.2.1", "guest@192.0.2.2"
+        with mock.patch.object(machine_module.subprocess, "Popen") as launch:
+            launch.return_value.communicate.return_value = (b"", b"")
+            launch.return_value.returncode = 0
+            self.assertEqual(machine.process({}, [], ssh=[]), [])
+            for count, targets in (
+                (1, []), (3, [first, second]), (2, [first, second, first]),
+                (2, [first, None]), (2, [first, " "]), (2, [first, "bad\0target"]),
+            ):
+                with self.subTest(count=count, targets=targets):
+                    with self.assertRaisesRegex(ValueError, "SSH"):
+                        machine.process({}, [["hostname"]] * count, ssh=targets, ssh_key=False)
+                    launch.assert_not_called()
+
+    def test_ssh_broadcast_preserves_destinations_and_command_order(self):
+        """Accept both one command per guest and multiple commands for one guest."""
+        first, second = "guest@192.0.2.1", "guest@192.0.2.2"
+        for commands, targets, expected in (
+            (["hostname"], [first, second], [(first, "hostname"), (second, "hostname")]),
+            ([["one"], ["two"]], (first,), [(first, "one"), (first, "two")]),
+            ([["one"], ["two"]], [first, second], [(first, "one"), (second, "two")]),
+        ):
+            with self.subTest(targets=targets), mock.patch.object(
+                machine_module.subprocess, "Popen",
+            ) as launch:
+                launch.return_value.communicate.return_value = (b"ok", b"")
+                launch.return_value.returncode = 0
+                Machine("local", True).process({}, commands, ssh=targets, ssh_key=False)
+                self.assertEqual(
+                    [call.args[0][-3:] for call in launch.call_args_list],
+                    [["--", target, command] for target, command in expected],
+                )
+
+    def test_guest_key_failure_cannot_trigger_repair_or_hide_behind_a_retry(self):
+        """Host identity failures take precedence over authentication and transport errors."""
+        message = "Host key verification failed. Permission denied. Connection closed."
+        with tempfile.TemporaryDirectory() as directory:
+            trust = pathlib.Path(directory) / "known_hosts"
+            trust.write_bytes(b"existing trust\n")
+            config = {"ssh_known_hosts_file": str(trust)}
+            with self._mock_process(b"", message.encode(), returncode=255):
+                output, errors = Machine("local", True).process(
+                    config, ["hostname"], ssh="guest@192.0.2.1", ssh_key=False,
+                )[0]
+            self.assertEqual(output, [])
+            self.assertIn(message, errors)
+            self.assertEqual(trust.read_bytes(), b"existing trust\n")
+
+    def test_remote_command_failure_is_not_an_ssh_retry(self):
+        """A command can report its own permission or network error after doing work."""
+        for code, error in (
+            (1, "cannot write result: Permission denied"), (7, "Connection refused"),
+        ):
+            with self.subTest(code=code), self._mock_process(
+                b"already started", error.encode(), returncode=code,
+            ):
+                output, errors = Machine("local", True).process(
+                    {}, ["job"], ssh="guest@192.0.2.1", ssh_key=False,
+                )[0]
+                self.assertEqual(output, ["already started"])
+                self.assertEqual(errors[0], error)
+                self.assertIn(f"non-zero return code {code}:", errors[1])
+
+    def test_ssh_retry_leaves_successful_peer_and_result_order_intact(self):
+        """Retry only the failed guest while preserving the original batch order."""
+        first, second = "guest@192.0.2.1", "guest@192.0.2.2"
+        children = [mock.Mock(returncode=code) for code in (255, 0, 0)]
+        children[0].communicate.return_value = (b"", b"Permission denied (publickey).")
+        children[1].communicate.return_value = (b"second", b"")
+        children[2].communicate.return_value = (b"first", b"")
+        with (
+            mock.patch.object(machine_module.subprocess, "Popen", side_effect=children) as launch,
+            mock.patch.object(machine_module.time, "sleep") as sleep,
+            self.assertLogs(level="WARNING"),
+        ):
+            results = Machine("local", True).process(
+                {}, ["hostname"], ssh=[first, second], ssh_key=False,
+            )
+        hosts = [call.args[0][-2] for call in launch.call_args_list]
+        self.assertEqual(hosts, [first, second, first])
+        self.assertEqual(results, [[["first"], []], [["second"], []]])
+        sleep.assert_called_once()
+
     def test_managed_ssh_keeps_configured_host_key_policy(self):
         """Guest transport keeps the configured policy and run-scoped host keys."""
         config = self._ssh_config()
@@ -216,7 +300,6 @@ class MachineProcessDiagnosticsTests(unittest.TestCase):
         """Fail before provisioning when the worker key is missing or changed."""
         config = self._ssh_config()
         config["infrastructure"] = {"provider": "qemu"}
-        config["ssh_hostkey_retries"] = 2
         worker = Machine("owner@node3", False)
         with (
             self._mock_process(b"", b"Host key verification failed.\n", returncode=255) as popen,
