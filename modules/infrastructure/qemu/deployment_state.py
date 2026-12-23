@@ -268,6 +268,20 @@ def _guest_snapshot(guest: GuestBinding) -> dict:
     return row
 
 
+def state_bytes(state: DeploymentState) -> bytes:
+    """Serialize a snapshot without changing the order of its guest bindings."""
+    document = {
+        "kind": _KIND,
+        "schema_version": _VERSION,
+        "deployment_id": state.deployment_id,
+        "phase_completed": state.phase_completed,
+        "created_at": _timestamp(state.created_at).isoformat(),
+        "resume_fingerprint": state.resume_fingerprint,
+        "guests": [_guest_snapshot(guest) for guest in state.guests],
+    }
+    return canonical_json(document) + b"\n"
+
+
 def write_state(
     experiment: ResolvedExperiment,
     prepared: PreparedLock,
@@ -285,18 +299,8 @@ def write_state(
         raise ValueError("completed state phase is not selected by the experiment")
     path = state_file_path(experiment)
     _validate_publication(path, state, experiment, prepared, owners, allocations)
-    document = {
-        "kind": _KIND,
-        "schema_version": _VERSION,
-        "deployment_id": state.deployment_id,
-        "phase_completed": state.phase_completed,
-        "created_at": _timestamp(state.created_at).isoformat(),
-        "resume_fingerprint": state.resume_fingerprint,
-        "guests": [
-            _guest_snapshot(guest) for guest in sorted(state.guests, key=lambda guest: guest.vm_id)
-        ],
-    }
-    write_private_receipt(path, canonical_json(document) + b"\n", "state")
+    ordered = replace(state, guests=tuple(sorted(state.guests, key=lambda guest: guest.vm_id)))
+    write_private_receipt(path, state_bytes(ordered), "state")
     return path
 
 

@@ -22,7 +22,7 @@ from input.configuration.resolved_lock import load_lock, prepare_lock
 from input.configuration.validation_utils import is_int, is_float_representable_number
 from modules.benchmarks.result_bundle import load_result_bundle
 from modules.infrastructure.qemu.directed_links import _route_observations, _tc_comparison
-from modules.infrastructure.qemu.phase_attempt import _private_bytes
+from modules.infrastructure.qemu.phase_attempt import _private_bytes, read_attempt
 from modules.pilot_execution import _retained_document
 from modules.benchmarks.empty import analysis
 from scripts.test import static_audit
@@ -447,6 +447,8 @@ def _check_canonical_retained_chain(entries):
     first, software, benchmark = entries
     directories = [entry.directory for entry in entries]
     locks = [_private_bytes(path / "experiment_lock.json") for path in directories]
+    if any(entry.prepared.serialized != lock for entry, lock in zip(entries, locks, strict=True)):
+        raise ValueError("retained lock changed after reading the phase result")
     initial = _private_bytes(first.directory / "deployment_state.json")
     installed = _private_bytes(software.directory / "deployment_state.json")
     for entry, prior_state, prior_lock in (
@@ -478,64 +480,16 @@ def _check_canonical_retained_chain(entries):
         retained / "software_leg.json"
     ) != _private_bytes(software.directory / "retained_leg.json"):
         raise ValueError("final bundle does not bind this retained software observation")
-    for phase, started_name, completed_name, prior_state, prior_lock, lock in (
-        (
-            "software",
-            "software_attempt.json",
-            "software_attempt_completed.json",
-            initial,
-            locks[0],
-            locks[1],
-        ),
-        (
-            "benchmark",
-            "benchmark_attempt.json",
-            "benchmark_attempt_completed.json",
-            installed,
-            locks[1],
-            locks[2],
-        ),
-    ):
-        started_raw, started = _retained_document(retained / started_name)
-        _completed_raw, completed = _retained_document(retained / completed_name)
-        expected_started = {
-            "kind": "ContinuumPhaseAttempt",
-            "schema_version": 1,
-            "status": "started",
-            "deployment_id": deployment_id,
-            "phase": phase,
-            "resume_fingerprint": fingerprint,
-            "predecessor_state_sha256": _sha256(prior_state),
-            "predecessor_lock_sha256": _sha256(prior_lock),
-            "intended_lock_sha256": _sha256(lock),
-            "same_source_revision": "operator-precondition",
-        }
-        expected_completed = {
-            "kind": "ContinuumPhaseAttemptCompletion",
-            "schema_version": 1,
-            "status": "completed",
-            "started_sha256": _sha256(started_raw),
-            "deployment_id": deployment_id,
-            "phase": phase,
-            "resume_fingerprint": fingerprint,
-            "lock_sha256": _sha256(lock),
-        }
-        if (
-            set(started) != set(expected_started) | {"attempt_id"}
-            or not is_int(started.get("schema_version"))
-            or str(UUID(started["attempt_id"])) != started["attempt_id"]
-            or any(started.get(key) != value for key, value in expected_started.items())
-        ):
-            raise ValueError("retained guarded phase attempt differs")
-        if (
-            not is_int(completed.get("schema_version"))
-            or set(completed) != set(expected_completed) | {"state_sha256"}
-            or any(completed.get(key) != value for key, value in expected_completed.items())
-            or not re.fullmatch("sha256:[0-9a-f]{64}", completed["state_sha256"])
-        ):
-            raise ValueError("retained guarded phase attempt or completion differs")
-        if phase == "software" and completed["state_sha256"] != _sha256(installed):
-            raise ValueError("retained guarded software state differs")
+    read_attempt(
+        retained / "software_attempt.json", retained / "software_attempt_completed.json",
+        software.prepared, deployment_id=deployment_id, predecessor_lock=locks[0],
+        predecessor_state=initial, completed_state=installed,
+    )
+    read_attempt(
+        retained / "benchmark_attempt.json", retained / "benchmark_attempt_completed.json",
+        benchmark.prepared, deployment_id=deployment_id, predecessor_lock=locks[1],
+        predecessor_state=installed, completed_state=None,
+    )
     _raw, transaction = _retained_document(retained / "transaction.json")
     if (
         transaction

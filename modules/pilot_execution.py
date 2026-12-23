@@ -46,7 +46,9 @@ from modules.infrastructure.qemu import host_workspace, python_bootstrap
 from modules.infrastructure.qemu.directed_links import (
     verify_retained as verify_retained_links,
 )
-from modules.infrastructure.qemu.phase_attempt import begin_attempt, complete_attempt, _private_bytes
+from modules.infrastructure.qemu.phase_attempt import (
+    begin_attempt, complete_attempt, read_attempt, _private_bytes,
+)
 from modules.infrastructure.qemu.deployment_state import (
     advance_state,
     record_infrastructure,
@@ -1548,33 +1550,14 @@ def _admit_prior_software(experiment, prepared, state, admission, directory, ima
                     or receipt["kind"] != "ContinuumRetainedLeg"
                     or receipt["same_source_revision"] != "operator-precondition"):
                     raise ValueError("software predecessor leg receipt differs")
-                started_raw, started = _retained_document(root / "phase_attempt.json")
-                completed_raw, completed = _retained_document(root / "phase_attempt_completed.json")
                 previous_lock = _private_bytes(source / "predecessor_lock.json")
                 previous_state = _private_bytes(source / "predecessor_state.json")
-                expected_started = {
-                    "kind": "ContinuumPhaseAttempt", "schema_version": 1, "status": "started",
-                    "deployment_id": state.deployment_id, "phase": "software",
-                    "resume_fingerprint": prepared.resume_fingerprint,
-                    "predecessor_lock_sha256": _sha256(previous_lock),
-                    "predecessor_state_sha256": _sha256(previous_state),
-                    "intended_lock_sha256": _sha256(lock),
-                    "same_source_revision": "operator-precondition",
-                }
-                expected_completed = {
-                    "kind": "ContinuumPhaseAttemptCompletion", "schema_version": 1,
-                    "status": "completed", "started_sha256": _sha256(started_raw),
-                    "deployment_id": state.deployment_id, "phase": "software",
-                    "resume_fingerprint": prepared.resume_fingerprint,
-                    "lock_sha256": _sha256(lock), "state_sha256": _sha256(state_raw),
-                }
-                if (set(started) != set(expected_started) | {"attempt_id"}
-                    or str(UUID(started["attempt_id"])) != started["attempt_id"]
-                    or not is_int(started["schema_version"])
-                    or any(started.get(key) != value for key, value in expected_started.items())
-                    or not is_int(completed.get("schema_version"))
-                    or completed != expected_completed):
-                    raise ValueError("software predecessor attempt is incomplete or mismatched")
+                started_raw, completed_raw = read_attempt(
+                    root / "phase_attempt.json", root / "phase_attempt_completed.json",
+                    prior_prepared, deployment_id=state.deployment_id,
+                    predecessor_lock=previous_lock, predecessor_state=previous_state,
+                    completed_state=state_raw,
+                )
                 copies.update(software_attempt=started_raw, software_attempt_completed=completed_raw,
                               software_predecessor_lock=previous_lock,
                               software_predecessor_state=previous_state)

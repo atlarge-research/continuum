@@ -6,17 +6,17 @@ The started marker remains immutable, including when completion syncing fails.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
-from datetime import timezone
+from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
+import re
 import stat
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from input.configuration.runtime_receipt import canonical_json, write_private_receipt
+from input.configuration.runtime_receipt import canonical_json, decode_json, write_private_receipt
 from input.configuration.resolved_lock import PreparedLock
-from modules.infrastructure.qemu.deployment_state import DeploymentState
+from modules.infrastructure.qemu.deployment_state import DeploymentState, state_bytes
 
 
 @dataclass(frozen=True)
@@ -49,16 +49,56 @@ def _sha(contents: bytes) -> str:
     return "sha256:" + hashlib.sha256(contents).hexdigest()
 
 
-def _state_bytes(state) -> bytes:
-    document = asdict(state)
-    document.update(kind="ContinuumState", schema_version=3)
-    document["created_at"] = state.created_at.astimezone(timezone.utc).isoformat()
-    document["guests"] = [
-        {**asdict(guest), "overlay_path": str(guest.overlay_path),
-         "cloud_init_path": str(guest.cloud_init_path)}
-        for guest in state.guests
-    ]
-    return canonical_json(document) + b"\n"
+def _started_bytes(prepared, deployment_id, attempt_id, predecessor_lock, predecessor_state):
+    phase, = prepared.experiment.run.targets
+    return canonical_json({
+        "kind": "ContinuumPhaseAttempt", "schema_version": 1, "status": "started",
+        "attempt_id": attempt_id, "deployment_id": deployment_id,
+        "phase": phase, "resume_fingerprint": prepared.resume_fingerprint,
+        "predecessor_lock_sha256": _sha(predecessor_lock),
+        "predecessor_state_sha256": _sha(predecessor_state),
+        "intended_lock_sha256": _sha(prepared.serialized),
+        "same_source_revision": "operator-precondition",
+    }) + b"\n"
+
+
+def _completed_bytes(prepared, deployment_id, started, state_sha256):
+    phase, = prepared.experiment.run.targets
+    return canonical_json({
+        "kind": "ContinuumPhaseAttemptCompletion", "schema_version": 1,
+        "status": "completed", "started_sha256": _sha(started),
+        "deployment_id": deployment_id, "phase": phase,
+        "resume_fingerprint": prepared.resume_fingerprint,
+        "lock_sha256": _sha(prepared.serialized), "state_sha256": state_sha256,
+    }) + b"\n"
+
+
+def read_attempt(started_path, completed_path, prepared, *, deployment_id,
+                 predecessor_lock, predecessor_state, completed_state) -> tuple[bytes, bytes]:
+    """Verify the transition. The benchmark bundle records the final state by digest."""
+    started = _private_bytes(started_path)
+    completed = _private_bytes(completed_path)
+    record = decode_json(started)
+    attempt_id = record.get("attempt_id") if isinstance(record, dict) else None
+    if not isinstance(attempt_id, str) or str(UUID(attempt_id)) != attempt_id:
+        raise ValueError("invalid phase attempt ID")
+    if started != _started_bytes(
+        prepared, deployment_id, attempt_id, predecessor_lock, predecessor_state,
+    ):
+        raise ValueError("guarded phase attempt differs")
+
+    if prepared.experiment.run.targets == ("software",) and completed_state is not None:
+        digest = _sha(completed_state)
+    elif prepared.experiment.run.targets == ("benchmark",) and completed_state is None:
+        record = decode_json(completed)
+        digest = record.get("state_sha256") if isinstance(record, dict) else None
+        if not isinstance(digest, str) or not re.fullmatch("sha256:[0-9a-f]{64}", digest):
+            raise ValueError("invalid benchmark state digest")
+    else:
+        raise ValueError("unexpected phase or missing software state")
+    if completed != _completed_bytes(prepared, deployment_id, started, digest):
+        raise ValueError("guarded phase completion differs")
+    return started, completed
 
 
 def begin_attempt(experiment, prepared, state, directory: Path) -> PhaseAttempt:
@@ -87,7 +127,7 @@ def begin_attempt(experiment, prepared, state, directory: Path) -> PhaseAttempt:
         raise ValueError("existing phase attempt requires separate recovery or reuse authority")
     lock = _private_bytes(root / "experiment_lock.json")
     state_raw = _private_bytes(root / "state.json")
-    if state_raw != _state_bytes(state):
+    if state_raw != state_bytes(state):
         raise ValueError("attempt predecessor state changed since retained admission")
     write_private_receipt(directory / "predecessor_lock.json", lock, "predecessor lock")
     write_private_receipt(directory / "predecessor_state.json", state_raw, "predecessor state")
@@ -95,14 +135,7 @@ def begin_attempt(experiment, prepared, state, directory: Path) -> PhaseAttempt:
         root / "state.json"
     ):
         raise ValueError("attempt predecessor changed while preserving evidence")
-    raw = canonical_json({
-        "kind": "ContinuumPhaseAttempt", "schema_version": 1, "status": "started",
-        "attempt_id": str(uuid4()), "deployment_id": state.deployment_id,
-        "phase": phase, "resume_fingerprint": prepared.resume_fingerprint,
-        "predecessor_lock_sha256": _sha(lock), "predecessor_state_sha256": _sha(state_raw),
-        "intended_lock_sha256": _sha(prepared.serialized),
-        "same_source_revision": "operator-precondition",
-    }) + b"\n"
+    raw = _started_bytes(prepared, state.deployment_id, str(uuid4()), lock, state_raw)
     write_private_receipt(path, raw, "started phase attempt")
     return PhaseAttempt(path, raw, state.deployment_id, phase,
                         prepared.resume_fingerprint, state, prepared)
@@ -129,17 +162,12 @@ def complete_attempt(attempt: PhaseAttempt, prepared, state) -> Path:
         raise ValueError("started phase attempt changed")
     lock = _private_bytes(root / "experiment_lock.json")
     state_raw = _private_bytes(root / "state.json")
-    if lock != prepared.serialized or state_raw != _state_bytes(state):
+    if lock != prepared.serialized or state_raw != state_bytes(state):
         raise ValueError("attempt completion lock or state changed")
     path = root / ("phase_attempt_completed.json" if attempt.phase == "software"
                    else "benchmark_attempt_completed.json")
     if os.path.lexists(path):
         raise ValueError("phase attempt already has a completion receipt")
-    write_private_receipt(path, canonical_json({
-        "kind": "ContinuumPhaseAttemptCompletion", "schema_version": 1,
-        "status": "completed", "started_sha256": _sha(attempt.serialized),
-        "deployment_id": attempt.deployment_id, "phase": attempt.phase,
-        "resume_fingerprint": attempt.resume_fingerprint,
-        "lock_sha256": _sha(lock), "state_sha256": _sha(state_raw),
-    }) + b"\n", "completed phase attempt")
+    raw = _completed_bytes(prepared, attempt.deployment_id, attempt.serialized, _sha(state_raw))
+    write_private_receipt(path, raw, "completed phase attempt")
     return path

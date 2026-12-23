@@ -423,6 +423,30 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                 SimpleNamespace(directory=path, prepared=prepare_lock(experiment), result=result)
             )
         check_results._check_canonical_retained_chain(entries)
+        # Re-read all three locks even when their plans were already checked.
+        path = final / "experiment_lock.json"
+        original = path.read_bytes()
+        path.write_bytes(software_lock)
+        with self.assertRaises(ValueError):
+            check_results._check_canonical_retained_chain(entries)
+        path.write_bytes(original)
+
+        for filename, key, wrong in (
+            ("software_attempt", "schema_version", True),
+            ("software_attempt_completed", "state_sha256", "sha256:" + "0" * 64),
+            ("benchmark_attempt", "attempt_id", "invalid"),
+            ("benchmark_attempt_completed", "schema_version", 1.0),
+            ("benchmark_attempt_completed", "state_sha256", "invalid"),
+        ):
+            with self.subTest(filename=filename, key=key):
+                path = final / "retained" / (filename + ".json")
+                original = path.read_bytes()
+                changed = {**json.loads(original), key: wrong}
+                path.write_bytes(canonical_json(changed) + b"\n")
+                with self.assertRaises(ValueError):
+                    check_results._check_canonical_retained_chain(entries)
+                path.write_bytes(original)
+        check_results._check_canonical_retained_chain(entries)
         predecessor = software / "predecessor_lock.json"
         predecessor.write_bytes(software_lock)
         with self.assertRaisesRegex(ValueError, "preceding immutable leg"):

@@ -65,6 +65,13 @@ class PhaseAttemptTests(unittest.TestCase):
             self.begin()
         self.assertEqual(attempt.path.stat().st_mode & 0o777, 0o600)
 
+    def test_reordered_guest_snapshot_cannot_arm_software(self):
+        """Do not reorder the supplied bindings when matching the admitted state."""
+        changed = replace(self.state, guests=tuple(reversed(self.state.guests)))
+        with self.assertRaisesRegex(ValueError, "predecessor state changed"):
+            phase_attempt.begin_attempt(self.experiment, self.prepared, changed, self.directory)
+        self.assertFalse((self.base / ".continuum/phase_attempt.json").exists())
+
     def test_rejects_foreign_prepared_and_symlink_receipt(self):
         with self.assertRaisesRegex(ValueError, "prepared"):
             phase_attempt.begin_attempt(
