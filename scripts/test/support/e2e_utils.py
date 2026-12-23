@@ -488,7 +488,8 @@ def resolve_canonical_case(selection, manifest, *, historical=False, for_launch=
     entry = entries.get(key)
     # Public selections describe the protocol. Launch only the operator's separate copy.
     operational = is_operational_case(selection)
-    case = Path(selection).resolve() if for_launch else None
+    # Apply the same case rules to launch and replay. Preserve the v2 read policy.
+    case = None if historical and not for_launch else Path(selection).resolve()
     if for_launch and (operational or case in (NETWORK_CASE, MONITORING_CASE)):
         if entry is None or Path(entry['experiment']).resolve() == case:
             raise ValueError('manifest requires a private experiment for '+key)

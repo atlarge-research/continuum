@@ -178,6 +178,7 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                 manifest = {'experiments': {selection: {'experiment': str(copy)}}}
                 test_utils.validate_canonical_admissions([selection], manifest,
                                                          base_path=str(fixture.base))
+                test_utils.resolve_canonical_case(selection, manifest)
                 if network:
                     config['netperf'] = False
                 else:
@@ -186,8 +187,12 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                 reason = 'netperf' if network else 'retained guests'
                 with self.assertRaisesRegex(ValueError, reason):
                     test_utils.validate_canonical_admissions([selection], manifest)
+                with self.subTest(replay=reason), self.assertRaisesRegex(ValueError, reason):
+                    test_utils.resolve_canonical_case(selection, manifest)
                 if network:
                     continue
+                # A v2 record retains its original teardown policy on readback.
+                test_utils.resolve_canonical_case(selection, manifest, historical=True)
                 config['delete_on_exit'] = False
                 private_env.write_text(yaml.safe_dump(environment))
                 public = profiles / 'software' / (document['use']['software']+'.yaml')
@@ -200,6 +205,8 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                 copy.write_text(yaml.safe_dump(document))
                 with self.assertRaisesRegex(ValueError, 'software protocol'):
                     test_utils.validate_canonical_admissions([selection], manifest)
+                with self.assertRaisesRegex(ValueError, 'software protocol'):
+                    test_utils.resolve_canonical_case(selection, manifest)
 
     def test_six_operator_copies_preserve_selected_protocol_and_load_actual_runtimes(self):
         from modules.runtime_dispatch import load_benchmark_runtime
