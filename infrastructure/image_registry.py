@@ -1,4 +1,4 @@
-"""Image prefetch and registry lifecycle helpers for infrastructure phase."""
+"""Legacy local registry and QEMU base prefetch helpers."""
 
 from __future__ import annotations
 
@@ -130,12 +130,6 @@ def resolve_prefetch_requirements(config):
     serialized = _serialize_prefetch_requirements(requirements)
     config["prefetch_image_requirements"] = serialized
     return serialized
-
-
-def prepare_runtime_images(config, machines):
-    """Resolve, populate, and verify the active registry identities for this execution."""
-    resolve_prefetch_requirements(config)
-    return docker_registry(config, machines)
 
 
 def _registry_catalog(config, machines):
@@ -271,7 +265,7 @@ def _registry_descriptor_is_valid(descriptor, allowed_media_types):
     return isinstance(size, int) and not isinstance(size, bool) and size >= 0
 
 
-def _registry_manifest_digest(config, machines, repo_name, tag_name, ssh=None):
+def _registry_manifest_digest(config, machines, repo_name, tag_name):
     """Resolve exactly one canonical registry manifest digest for a tag."""
     encoded_repo = quote(repo_name, safe="/")
     encoded_tag = quote(tag_name, safe="")
@@ -283,7 +277,7 @@ def _registry_manifest_digest(config, machines, repo_name, tag_name, ssh=None):
         _LOCAL_MANIFEST_ACCEPT,
         "%s/v2/%s/manifests/%s" % (config["registry"], encoded_repo, encoded_tag),
     ]
-    output, error = machines[0].process(config, command, ssh=ssh)[0]
+    output, error = machines[0].process(config, command)[0]
     if error or not output:
         return None
     digests = []
@@ -298,11 +292,9 @@ def _registry_manifest_digest(config, machines, repo_name, tag_name, ssh=None):
     return digests[0]
 
 
-def _registry_manifest_identity(config, machines, repo_name, tag_name, ssh=None):
+def _registry_manifest_identity(config, machines, repo_name, tag_name):
     """Return the immutable manifest/config identity for a strict runnable manifest."""
-    manifest_digest = _registry_manifest_digest(
-        config, machines, repo_name, tag_name, ssh=ssh
-    )
+    manifest_digest = _registry_manifest_digest(config, machines, repo_name, tag_name)
     if manifest_digest is None:
         return None
 
@@ -316,7 +308,7 @@ def _registry_manifest_identity(config, machines, repo_name, tag_name, ssh=None)
         "%s/v2/%s/manifests/%s"
         % (config["registry"], encoded_repo, encoded_digest),
     ]
-    output, error = machines[0].process(config, command, ssh=ssh)[0]
+    output, error = machines[0].process(config, command)[0]
     if error or not output:
         return None
     try:
@@ -358,11 +350,9 @@ def _record_verified_runtime_image_ref(config, local_name, repo_name, manifest_d
 
 
 def _registry_matches_expected_config_digest(
-    config, machines, repo_name, tag_name, expected_digest, local_name=None, ssh=None
+    config, machines, repo_name, tag_name, expected_digest, local_name=None
 ):
-    identity = _registry_manifest_identity(
-        config, machines, repo_name, tag_name, ssh=ssh
-    )
+    identity = _registry_manifest_identity(config, machines, repo_name, tag_name)
     if identity is None or identity[1] != expected_digest:
         return False
     if local_name is not None:
@@ -576,192 +566,9 @@ def docker_pull(config, machines, base_names):
             results = machines[0].process(config, commands, ssh=sshs)
 
             for ssh, (output, error) in zip(sshs, results):
-                logging.info("Execute docker pull command on address [%s]", ssh)
-
-                if error and any(
-                    "server gave HTTP response to HTTPS client" in line for line in error
-                ):
-                    logging.warning(
-                        """\
-        File /etc/docker/daemon.json does not exist, or is empty on machine %s. 
-        This will most likely prevent the machine from pulling endpoint docker images 
-        from the private Docker registry running on the main machine %s.
-        Please create this file on machine %s with content: { "insecure-registries":["%s"] }
-        Followed by a restart of Docker: systemctl restart docker""",
-                        ssh,
-                        machines[0].name,
-                        ssh,
-                        config["registry"],
-                    )
                 if error:
-                    logging.error("".join(error))
+                    logging.error("Docker pull failed on %s: %s", ssh, "".join(error))
                     sys.exit(1)
-                elif not output:
-                    logging.error("No output from command docker pull")
+                if not output:
+                    logging.error("No output from docker pull on %s", ssh)
                     sys.exit(1)
-
-
-def _first_ssh_target(config, key):
-    if key not in config:
-        logging.error("Missing remote SSH target for registry migration at config key '%s'", key)
-        sys.exit(1)
-    entries = config[key]
-    if isinstance(entries, list) and entries and isinstance(entries[0], str) and entries[0]:
-        return entries[0]
-    logging.error("Missing remote SSH target for registry migration at config key '%s'", key)
-    sys.exit(1)
-
-
-def _remote_registry_ssh(config):
-    infra = config["infrastructure"]
-    if int(infra["cloud_nodes"]) > 0:
-        return _first_ssh_target(config, "cloud_ssh")
-    if int(infra["edge_nodes"]) > 0:
-        return _first_ssh_target(config, "edge_ssh")
-    return _first_ssh_target(config, "endpoint_ssh")
-
-
-def _first_internal_ip(machines, attr_name, tier_label):
-    if not machines:
-        logging.error("No machines available for %s registry endpoint selection", tier_label)
-        sys.exit(1)
-    ips = getattr(machines[0], attr_name, [])
-    if isinstance(ips, list) and ips and isinstance(ips[0], str) and ips[0]:
-        return ips[0]
-    logging.error(
-        "Missing %s internal IP for registry endpoint selection (expected machines[0].%s[0])",
-        tier_label,
-        attr_name,
-    )
-    sys.exit(1)
-
-
-def set_remote_registry_endpoint(config, machines, control=False):
-    """Set the active registry endpoint to provider-side address for base image pulls."""
-    config["old_registry"] = config["registry"]
-
-    if control:
-        config["registry"] = "docker.io/redplanet00"
-        return
-
-    infra = config["infrastructure"]
-    if int(infra["cloud_nodes"]) > 0:
-        registry = _first_internal_ip(machines, "cloud_controller_ips_internal", "cloud-controller")
-    elif int(infra["edge_nodes"]) > 0:
-        registry = _first_internal_ip(machines, "edge_ips_internal", "edge")
-    else:
-        registry = _first_internal_ip(machines, "endpoint_ips_internal", "endpoint")
-
-    config["registry"] = registry + ":5000"
-
-
-def move_prefetched_images_to_remote_registry(config, machines):
-    """Move required prefetched images from local registry to provider-side registry."""
-    requirements = get_prefetch_requirements(config)
-    if not requirements:
-        logging.info("Skip registry migration: no required prefetched images")
-        return
-    if "old_registry" not in config:
-        logging.error(
-            "Missing old_registry in config before registry migration; call set_remote_registry_endpoint() first"
-        )
-        sys.exit(1)
-
-    ssh = _remote_registry_ssh(config)
-    logging.info("Create Docker registry on %s - %s", ssh, config["registry"])
-
-    port = config["old_registry"].split(":")[-1]
-    command = [
-        "docker",
-        "run",
-        "-d",
-        "-p",
-        "%s:%s" % (port, port),
-        "--restart=always",
-        "--name",
-        "registry",
-        "registry:2",
-    ]
-    _, error = machines[0].process(config, command, ssh=ssh)[0]
-
-    if error and not (
-        any("Unable to find image" in line for line in error)
-        and any("Pulling from" in line for line in error)
-    ):
-        logging.error("".join(error))
-        sys.exit(1)
-
-    logging.info("Copy all container images to new remote registry")
-    for requirement in requirements:
-        image_name = requirement["local_name"]
-        tar_name = image_name.replace("/", "_").replace(":", "__")
-        full_image = os.path.join(config["old_registry"], image_name)
-
-        # Pull the image from the local registry to the local machine.
-        command = ["docker", "pull", full_image]
-        _, error = machines[0].process(config, command)[0]
-        if error:
-            logging.error("ERROR: Docker pull on image %s failed with error: %s", full_image, error)
-            sys.exit(1)
-
-        # Save the image as tar.
-        source = os.path.join(
-            config["infrastructure"]["base_path"], ".continuum", "%s.tar" % (tar_name)
-        )
-        command = ["docker", "save", "-o", source, full_image]
-        _, error = machines[0].process(config, command)[0]
-        if error:
-            logging.error("ERROR: Docker save on image %s failed with error: %s", full_image, error)
-            sys.exit(1)
-
-        # Copy the image tar to the remote machine.
-        dest = "%s:/tmp/" % (ssh)
-        command = ["scp", "-i", config["ssh_key"], source, dest]
-        output, error = machines[0].process(config, command)[0]
-        if error:
-            logging.error("".join(error))
-            sys.exit(1)
-        elif output and not any("Your public key has been saved in" in line for line in output):
-            logging.error("".join(output))
-            sys.exit(1)
-
-        # Load image into remote docker storage.
-        command = ["docker", "load", "-i", os.path.join("/tmp", "%s.tar" % (tar_name))]
-        _, error = machines[0].process(config, command, ssh=ssh)[0]
-        if error:
-            logging.error("ERROR: Docker load on image %s failed with error: %s", full_image, error)
-            sys.exit(1)
-
-        # Tag and push into the remote registry.
-        tag = os.path.join(config["registry"], image_name)
-        for command in (["docker", "tag", full_image, tag], ["docker", "push", tag]):
-            _, error = machines[0].process(config, command, ssh=ssh)[0]
-            if error:
-                logging.error("".join(error))
-                sys.exit(1)
-
-        source_ref = requirement["source_ref"]
-        expected_config_digest = None
-        if image_requirements.source_ref_is_digest_pinned(source_ref):
-            expected_config_digest = image_requirements.expected_local_config_digest(source_ref)
-        if expected_config_digest is not None:
-            repo_name = _registry_repo_name(image_name)
-            tag_name = _registry_tag_name(image_name) or "latest"
-            if not _registry_matches_expected_config_digest(
-                config,
-                machines,
-                repo_name,
-                tag_name,
-                expected_config_digest,
-                local_name=image_name,
-                ssh=ssh,
-            ):
-                logging.error(
-                    "Migrated registry image %s/%s:%s does not match expected "
-                    "image-config digest %s",
-                    config["registry"],
-                    repo_name,
-                    tag_name,
-                    expected_config_digest,
-                )
-                sys.exit(1)
