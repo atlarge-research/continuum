@@ -270,8 +270,6 @@ def prepare(context):
             "rm_k8s_observability_prepared_source": str(tree),
             "rm_k8s_observability_evidence_root": str(context.evidence_root),
             "rm_k8s_observability_path": remote,
-            "rm_k8s_observability_cloud_ip": controller.ip,
-            "rm_k8s_observability_cloud_ip_external": controller.ip,
             "rm_k8s_observability_expected_nodes": names,
             "rm_k8s_observability_absent_objects": _guards(inventory),
             "rm_k8s_observability_crds": [

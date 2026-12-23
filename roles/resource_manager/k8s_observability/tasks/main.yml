@@ -161,8 +161,11 @@
   environment:
     KUBECONFIG: /etc/kubernetes/admin.conf
   vars:
-    rm_k8s_observability_addresses: >-
-      {{ [rm_k8s_observability_cloud_ip, rm_k8s_observability_cloud_ip_external] | unique | list }}
+    # Prepared deployments use SSH to reach the controller's loopback interface.
+    rm_k8s_observability_bind: >-
+      {{ '127.0.0.1' if rm_k8s_observability_prepared_source | length > 0
+         else rm_k8s_observability_cloud_ip ~ ',' ~ rm_k8s_observability_cloud_ip_external }}
+    rm_k8s_observability_addresses: "{{ rm_k8s_observability_bind.split(',') | unique | list }}"
     rm_k8s_observability_forward_services:
       - {name: grafana, service: grafana, port: 3000}
       - {name: prometheus, service: prometheus-k8s, port: 9090}
@@ -201,7 +204,7 @@
     - name: Select or start the exact owned observability forwards
       ansible.builtin.shell: |
         command=(kubectl port-forward --namespace=monitoring
-          "--address={{ rm_k8s_observability_cloud_ip }},{{ rm_k8s_observability_cloud_ip_external }}"
+          {{ ('--address=' ~ rm_k8s_observability_bind) | quote }}
           "svc/{{ item.service }}" "{{ item.port }}:{{ item.port }}")
         printf -v expected '%s ' "${command[@]}"
         expected=${expected% }
@@ -273,7 +276,7 @@
       vars:
         rm_k8s_observability_expected_command: >-
           {{ 'kubectl port-forward --namespace=monitoring --address='
-             ~ rm_k8s_observability_cloud_ip ~ ',' ~ rm_k8s_observability_cloud_ip_external
+             ~ rm_k8s_observability_bind
              ~ ' svc/' ~ item.item.service ~ ' ' ~ item.item.port ~ ':' ~ item.item.port }}
       ansible.builtin.shell: |
         pid={{ item.stdout | trim | quote }}

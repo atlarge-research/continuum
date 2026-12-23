@@ -369,8 +369,11 @@ class ObservabilityRuntimeTests(unittest.TestCase):
     def test_prepare_and_after_action_keep_controller_only_transport_and_durable_failure(self):
         prepared = self.prepared_fixture()
         self.runner.run_command.assert_not_called()
-        hosts = prepared.inventories[0]["all"]["children"]["cloudcontroller"]["hosts"]
+        inventory = prepared.inventories[0]["all"]
+        self.assertTrue(inventory["vars"]["rm_k8s_observability_prepared_source"])
+        hosts = inventory["children"]["cloudcontroller"]["hosts"]
         self.assertEqual(set(hosts), {"vm_1"})
+        self.assertEqual(hosts["vm_1"]["ansible_host"], "192.0.2.1")
         snapshot = observation_fixture(self.refs)
         snapshot["objects"]["items"][0]["status"]["readyReplicas"] = 0
 

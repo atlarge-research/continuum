@@ -1066,7 +1066,7 @@ def _observability_access_hints(experiment, plan, deployment):
                 command = shlex.join((
                     "ssh", *scoped_ssh_options(deployment.known_hosts),
                     "-i", str(deployment.ssh_key), "-N", "-o", "ExitOnForwardFailure=yes",
-                    "-L", f"127.0.0.1:{port}:{controller.ip}:{port}",
+                    "-L", f"127.0.0.1:{port}:127.0.0.1:{port}",
                     f"{guest_login_name(controller.name)}@{controller.ip}",
                 ))
                 logging.info("%s (%s): open http://127.0.0.1:%s after running:\n%s",

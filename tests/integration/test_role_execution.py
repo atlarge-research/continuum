@@ -404,7 +404,7 @@ class ActionModule(ActionBase):
 class KubernetesObservabilityExecutionTests(unittest.TestCase):
     """Exercise the role policy without a cluster, sockets or shared Ansible state."""
 
-    def _run_policy(self, root, scenario="success", external="192.0.2.2"):
+    def _run_policy(self, root, scenario="success", external=None):
         repo_root = Path(__file__).resolve().parents[2]
         source = repo_root / "roles/resource_manager/k8s_observability/tasks/main.yml"
         tasks = [task for task in yaml.safe_load(source.read_text(encoding="utf-8"))
@@ -427,7 +427,7 @@ scenario = os.environ["OBS_SCENARIO"]
 events = [json.loads(line) for line in trace.read_text().splitlines()] if trace.exists() else []
 with trace.open("a") as out:
     out.write(json.dumps([tool, args, os.getpid()]) + "\n")
-address = "192.0.2.2," + os.environ["OBS_EXTERNAL"]
+address = "192.0.2.2," + os.environ["OBS_EXTERNAL"] if os.environ["OBS_EXTERNAL"] else "127.0.0.1"
 commands = {
     "100": "kubectl port-forward --namespace=monitoring --address=" + address + " svc/grafana 3000:3000",
     "200": "kubectl port-forward --namespace=monitoring --address=" + address + " svc/prometheus-k8s 9090:9090",
@@ -522,13 +522,14 @@ class ActionModule(ActionBase):
             "become": False,
             "vars": {
                 "ansible_python_interpreter": sys.executable,
+                "rm_k8s_observability_prepared_source": "" if external else "/prepared",
                 "rm_k8s_observability_cloud_ip": "192.0.2.2",
-                "rm_k8s_observability_cloud_ip_external": external,
+                "rm_k8s_observability_cloud_ip_external": external or "192.0.2.3",
                 "obs_trace": str(trace), "obs_scenario": scenario,
             },
             "environment": {
                 "PATH": str(binaries) + os.pathsep + os.environ["PATH"],
-                "OBS_TRACE": str(trace), "OBS_SCENARIO": scenario, "OBS_EXTERNAL": external,
+                "OBS_TRACE": str(trace), "OBS_SCENARIO": scenario, "OBS_EXTERNAL": external or "",
             },
             "tasks": tasks,
         }]), encoding="utf-8")
@@ -567,7 +568,7 @@ class ActionModule(ActionBase):
 
     def test_readiness_checks_both_replicas_and_distinct_service_addresses(self):
         """Success requires each workload and each advertised health address."""
-        for external, expected_urls in (("192.0.2.2", 2), ("192.0.2.3", 4)):
+        for external, expected_urls in ((None, 2), ("192.0.2.2", 2), ("192.0.2.3", 4)):
             with self.subTest(external=external), tempfile.TemporaryDirectory() as temporary:
                 result, events = self._run_policy(Path(temporary), external=external)
                 self.assertEqual(result.returncode, 0, result.stdout)
@@ -581,6 +582,9 @@ class ActionModule(ActionBase):
                 probes = [event[1] for event in events if event[0] == "uri"]
                 self.assertEqual(len(probes), expected_urls)
                 self.assertEqual(len({probe["url"] for probe in probes}), expected_urls)
+                if external is None:
+                    self.assertEqual({probe["url"] for probe in probes}, {
+                        "http://127.0.0.1:3000/api/health", "http://127.0.0.1:9090/-/ready"})
                 for probe in probes:
                     self.assertFalse(probe["use_proxy"])
                     self.assertEqual(probe["follow_redirects"], "none")
@@ -629,7 +633,12 @@ class ActionModule(ActionBase):
                 result, events = self._run_policy(root, scenario)
                 if scenario == "spawn":
                     self.assertEqual(result.returncode, 0, result.stdout)
-                    self.assertEqual(sum(event[0] == "nohup" for event in events), 2)
+                    self.assertCountEqual([event[1] for event in events if event[0] == "nohup"], [
+                        ["kubectl", "port-forward", "--namespace=monitoring",
+                         "--address=127.0.0.1", "svc/grafana", "3000:3000"],
+                        ["kubectl", "port-forward", "--namespace=monitoring",
+                         "--address=127.0.0.1", "svc/prometheus-k8s", "9090:9090"],
+                    ])
                 else:
                     self.assertNotEqual(result.returncode, 0, result.stdout)
                     self.assertIn("bind: address already in use", result.stdout)
