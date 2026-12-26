@@ -1742,95 +1742,6 @@ def set_placement_ip_names(config, machines, placements) -> tuple[Guest, ...]:
     return tuple(guest for guest, _, _ in guests)
 
 
-def set_ip_names(config, machines, nodes_per_machine):
-    """Set amount of cloud / edge / endpoints nodes per machine, and their IPs / hostnames.
-
-    Args:
-        config (dict): Parsed configuration
-        machines (list(Machine object)): List of machine objects representing physical machines
-        nodes_per_machine (list(set)): List of 'cloud', 'edge', 'endpoint' sets containing
-            the number of those machines per physical node
-    """
-    logging.info("Set the IPs and names of all VMs for each physical machine")
-    middle_ip = config["infrastructure"]["middleIP"]
-    postfix_ip = config["postfixIP_lower"]
-
-    cloud_index = 0
-    edge_index = 0
-    endpoint_index = 0
-    for machine, nodes in zip(machines, nodes_per_machine):
-        # Set IP / name for controller (on first machine only)
-        if (
-            machine == machines[0]
-            and not config["mode"] == "endpoint"
-            and config_access.orchestrator_name(config) != "mist"
-            and nodes["cloud"] > 0
-        ):
-            machine.cloud_controller = int(nodes["cloud"] > 0)
-            machine.clouds = nodes["cloud"] - int(nodes["cloud"] > 0)
-
-            ip = "%s.%s.%s" % (config["infrastructure"]["prefixIP"], middle_ip, postfix_ip)
-            machine.cloud_controller_ips.append(ip)
-            machine.cloud_controller_ips_internal.append(ip)
-
-            name = "cloud_controller_%s" % (config["username"])
-            machine.cloud_controller_names.append(name)
-            middle_ip, postfix_ip = network.next_configured_ip(config, middle_ip, postfix_ip)
-        else:
-            machine.cloud_controller = 0
-            machine.clouds = nodes["cloud"]
-
-        machine.edges = nodes["edge"]
-        machine.endpoints = nodes["endpoint"]
-
-        # Set IP / name for cloud
-        for _ in range(machine.clouds):
-            ip = "%s.%s.%s" % (config["infrastructure"]["prefixIP"], middle_ip, postfix_ip)
-            machine.cloud_ips.append(ip)
-            machine.cloud_ips_internal.append(ip)
-            middle_ip, postfix_ip = network.next_configured_ip(config, middle_ip, postfix_ip)
-
-            name = "cloud%i_%s" % (cloud_index, config["username"])
-            machine.cloud_names.append(name)
-            cloud_index += 1
-
-        # Set IP / name for edge
-        for _ in range(machine.edges):
-            ip = "%s.%s.%s" % (config["infrastructure"]["prefixIP"], middle_ip, postfix_ip)
-            machine.edge_ips.append(ip)
-            machine.edge_ips_internal.append(ip)
-            middle_ip, postfix_ip = network.next_configured_ip(config, middle_ip, postfix_ip)
-
-            name = "edge%i_%s" % (edge_index, config["username"])
-            machine.edge_names.append(name)
-            edge_index += 1
-
-        # Set IP / name for endpoint
-        for _ in range(machine.endpoints):
-            ip = "%s.%s.%s" % (config["infrastructure"]["prefixIP"], middle_ip, postfix_ip)
-            machine.endpoint_ips.append(ip)
-            machine.endpoint_ips_internal.append(ip)
-            middle_ip, postfix_ip = network.next_configured_ip(config, middle_ip, postfix_ip)
-
-            name = "endpoint%i_%s" % (endpoint_index, config["username"])
-            machine.endpoint_names.append(name)
-            endpoint_index += 1
-
-    machine_tiers = (
-        (machine, {
-            tier for tier, count in (
-                ("cloud", machine.cloud_controller + machine.clouds),
-                ("edge", machine.edges),
-                ("endpoint", machine.endpoints),
-            ) if count
-        })
-        for machine, _ in zip(machines, nodes_per_machine)
-    )
-    for machine, name, ip in _base_ip_names(config, machine_tiers):
-        machine.base_names.append(name)
-        machine.base_ips.append(ip)
-
-
 def copy(config, machines):
     """Copy generated QEMU XML and cloud-init files to each owning host."""
     logging.info("Start copying infrastructure files to all nodes")
@@ -2439,104 +2350,38 @@ def launch_vms(config, machines):
             job.result()
 
 
-def start_vms(
-    config, machines, runner=None, *, placement_backed=False, fresh_workspace=False,
-    base_installer=None,
-):
-    """Create and launch QEMU cloud and edge VMs
-
-    Args:
-        config (dict): Parsed configuration
-        machines (list(Machine object)): List of machine objects representing physical machines
-        runner (AnsibleRunner, optional): Shared runner instance for playbook execution.
-        placement_backed: The owner buckets already contain canonical placements.
-        fresh_workspace: The caller has already verified a fresh exclusive workspace.
-    """
-    validate_canonical_base_install(config, machines, base_installer)
-    logging.info("Start VM creation using QEMU")
-
-    if runner is None:
-        runner = ansible.AnsibleRunner(config, machines)
-
-    # Delete older VM images
-    if not fresh_workspace:
-        runner.run_playbook(
-            "playbooks/infrastructure/qemu_cleanup.yml",
-            inventory="machine",
-        )
-
-    # Check if os and base image need to be created, and if so do create them
+def start_vms(config, machines, runner, *, base_installer=None):
+    """Build the admitted owners' overlays in their fresh workspaces and launch them."""
     os_image(config, machines, runner=runner)
-    if base_installer is None:
-        base_image(config, machines, runner=runner)
-    else:
-        base_image(config, machines, runner=runner, base_installer=base_installer)
-
-    # Create VM overlay images for all tiers in one playbook call
-    if placement_backed or any(
-        config["infrastructure"][f"{tier}_nodes"] for tier in ("cloud", "edge", "endpoint")
-    ):
-        cloud_vm_nodes_by_host = orchestration_schema.tier_vm_nodes_by_host(machines, "cloud")
-        cloud_base_image_by_host = orchestration_schema.tier_base_image_by_host(machines, "cloud")
-        edge_vm_nodes_by_host = orchestration_schema.tier_vm_nodes_by_host(machines, "edge")
-        edge_base_image_by_host = orchestration_schema.tier_base_image_by_host(machines, "edge")
-        endpoint_vm_nodes_by_host = orchestration_schema.tier_vm_nodes_by_host(machines, "endpoint")
-        endpoint_base_image_by_host = orchestration_schema.tier_base_image_by_host(
-            machines, "endpoint"
+    base_image(config, machines, runner=runner, base_installer=base_installer)
+    mapping = {}
+    for tier in ("cloud", "edge", "endpoint"):
+        mapping[f"{tier}_vm_nodes_by_host"] = orchestration_schema.tier_vm_nodes_by_host(
+            machines, tier
         )
-        logging.info(
-            "QEMU VM image mapping: cloud_nodes=%s cloud_base=%s edge_nodes=%s edge_base=%s endpoint_nodes=%s endpoint_base=%s",
-            cloud_vm_nodes_by_host,
-            cloud_base_image_by_host,
-            edge_vm_nodes_by_host,
-            edge_base_image_by_host,
-            endpoint_vm_nodes_by_host,
-            endpoint_base_image_by_host,
+        mapping[f"{tier}_base_image_by_host"] = orchestration_schema.tier_base_image_by_host(
+            machines, tier
         )
-        output, _ = runner.run_playbook(
-            "playbooks/infrastructure/qemu_create_vms.yml",
-            inventory="machine",
-            extra_vars={
-                "cloud_vm_nodes_by_host": cloud_vm_nodes_by_host,
-                "cloud_base_image_by_host": cloud_base_image_by_host,
-                "edge_vm_nodes_by_host": edge_vm_nodes_by_host,
-                "edge_base_image_by_host": edge_base_image_by_host,
-                "endpoint_vm_nodes_by_host": endpoint_vm_nodes_by_host,
-                "endpoint_base_image_by_host": endpoint_base_image_by_host,
-            },
-        )
-        logging.info("qemu_create_vms playbook output:\n%s", "".join(output))
-
-    if config.get("ssh_pinned_host_keys"):
-        for owner in machines:
-            _remove_seed_yaml(config, owner.cloud_controller_names + owner.cloud_names
-                              + owner.edge_names + owner.endpoint_names, owner)
+    runner.run_playbook(
+        "playbooks/infrastructure/qemu_create_vms.yml", inventory="machine", extra_vars=mapping,
+    )
+    for owner in machines:
+        names = owner.cloud_controller_names + owner.cloud_names + owner.edge_names
+        _remove_seed_yaml(config, names + owner.endpoint_names, owner)
     launch_vms(config, machines)
 
 
-def start(
-    config, machines, *, guests=None, bridge_gateway=None, fresh_workspace=False,
-    base_installer=None,
-):
-    """Manage infrastructure provider QEMU
-
-    Args:
-        config (dict): Parsed configuration
-        machines (list(Machine object)): List of machine objects representing physical machines
-        guests: Optional canonical identities with their individual VM placements.
-        bridge_gateway: The checked bridge name and IPv4 gateway, if already known.
-        fresh_workspace: The caller has already verified a fresh exclusive workspace.
-        base_installer: Scoped callback receiving owner, name, IP and the exact BaseRecipe.
-    """
+def start(config, machines, *, guests, bridge_gateway, fresh_workspace, base_installer=None):
+    """Stage an admitted deployment with per-guest placements and pinned SSH identities."""
     validate_canonical_base_install(config, machines, base_installer)
-    if guests is not None:
-        guests = tuple(guests)
-        generate.validate_placements(
-            (guest.placement for guest in guests),
-            cpu_pin=config["infrastructure"].get("cpu_pin"),
-        )
-        if not fresh_workspace or not config.get("ssh_pinned_host_keys"):
-            raise ValueError("Canonical QEMU launch requires fresh, pinned SSH identities")
+    guests = tuple(guests)
+    generate.validate_placements(
+        (guest.placement for guest in guests), cpu_pin=config["infrastructure"].get("cpu_pin"),
+    )
+    if not guests or not fresh_workspace or not config.get("ssh_pinned_host_keys"):
+        raise ValueError("QEMU launch requires a fresh workspace and pinned guests")
+    if not bridge_gateway or len(bridge_gateway) != 2 or not all(bridge_gateway):
+        raise ValueError("QEMU launch requires the admitted bridge and gateway")
     config["physical_python_proofs"] = ansible.admit_physical_python(
         config, machines, proofs=config.get("physical_python_proofs"),
     )
@@ -2549,42 +2394,17 @@ def start(
 
     logging.info("Generate configuration files for Infrastructure and Ansible")
     generate.create_keypair(config)
-    host_keys = (
-        generate.prepare_host_keys(config, machines, guests) if guests is not None else None
-    )
+    host_keys = generate.prepare_host_keys(config, machines, guests)
     runner = ansible.AnsibleRunner(config, machines)
-
-    inventory_options = {"placement_backed": True} if guests is not None else {}
-    ansible.create_inventory_machine(config, machines, **inventory_options)
-    ansible.create_inventory_vm(config, machines, **inventory_options)
+    ansible.create_inventory_machine(config, machines, placement_backed=True)
+    ansible.create_inventory_vm(config, machines, placement_backed=True)
     ansible.generate_group_vars(
-        config,
-        machines,
-        os.path.join(
-            config.get("tmp_dir", os.path.join(config["base"], ".tmp")),
-            "inventory_group_vars",
-        ),
+        config, machines, os.path.join(config["tmp_dir"], "inventory_group_vars"),
     )
     ansible.copy(config, machines)
 
-    if guests is None:
-        generate.start(config, machines)
-    else:
-        generate.start(config, machines, guests=guests, bridge_gateway=bridge_gateway,
-                       host_keys=host_keys)
-        del host_keys
+    generate.start(config, machines, guests=guests, bridge_gateway=bridge_gateway,
+                   host_keys=host_keys)
+    del host_keys
     copy(config, machines)
-
-    logging.info("Setting up the infrastructure")
-    if fresh_workspace:
-        inventory_options["fresh_workspace"] = True
-    if base_installer is not None:
-        inventory_options["base_installer"] = base_installer
-    start_vms(config, machines, runner=runner, **inventory_options)
-    if guests is None:
-        from infrastructure import infrastructure  # pylint: disable=import-outside-toplevel
-        infrastructure.add_ssh(config, machines)
-        deadline = time.monotonic() + 600
-        for target in config["cloud_ssh"] + config["edge_ssh"] + config["endpoint_ssh"]:
-            name, ip = target.split("@")
-            _wait_for_cloud_init(config, machines[0], name, ip, deadline)
+    start_vms(config, machines, runner, base_installer=base_installer)

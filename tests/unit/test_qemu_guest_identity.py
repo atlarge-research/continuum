@@ -52,8 +52,32 @@ class QemuGuestIdentityTests(unittest.TestCase):
         with patch.object(qemu.m, "gather_ips") as gather_ips:
             guest = qemu.Guest(bad, "cloud2_operator", "192.168.100.2")
             with self.assertRaisesRegex(ValueError, "VM 2.*quota"):
-                qemu.start(_config(), [host], guests=(guest,))
+                qemu.start(_config(), [host], guests=(guest,), fresh_workspace=True,
+                           bridge_gateway=("br0", "192.168.0.1"))
         gather_ips.assert_not_called()
+
+    def test_incomplete_launch_rejects_before_host_effects(self):
+        """Neither unpinned access nor legacy bridge discovery can start a guest."""
+        host = Machine("local", True)
+        guest = qemu.Guest(_placement(1, host.name), "cloud1_test", "192.168.100.2")
+        network = ("br0", "192.168.0.1")
+        for guests, bridge, fresh, pinned in (
+            ((), network, True, True),
+            ((guest,), None, True, True),
+            ((guest,), ("br0", ""), True, True),
+            ((guest,), network, False, True),
+            ((guest,), network, True, False),
+        ):
+            with (
+                self.subTest(guests=guests, bridge=bridge, fresh=fresh, pinned=pinned),
+                patch.object(qemu.ansible, "admit_physical_python") as admit,
+                self.assertRaises(ValueError),
+            ):
+                qemu.start(
+                    dict(_config(), ssh_pinned_host_keys=pinned), [host], guests=guests,
+                    bridge_gateway=bridge, fresh_workspace=fresh,
+                )
+            admit.assert_not_called()
 
     def test_ansible_groups_follow_canonical_buckets_without_tier_count_config(self):
         """The explicit controller and its peers reach the existing Ansible inventory."""
@@ -200,11 +224,12 @@ class QemuTierTests(unittest.TestCase):
         with (
             patch.object(qemu, "os_image"),
             patch.object(qemu, "base_image"),
-            patch.object(qemu, "launch_vms"),
+            patch.object(qemu, "_remove_seed_yaml") as retire,
+            patch.object(qemu, "launch_vms") as launch,
         ):
-            qemu.start_vms(
-                self.config, self.owners, runner, placement_backed=True, fresh_workspace=True,
-            )
+            qemu.start_vms(self.config, self.owners, runner)
+        self.assertEqual(retire.call_count, len(self.owners))
+        launch.assert_called_once_with(self.config, self.owners)
         login, alias = self.login, self.alias
         runner.run_playbook.assert_called_once_with(
             "playbooks/infrastructure/qemu_create_vms.yml", inventory="machine",

@@ -49,8 +49,12 @@ class QemuGeneratorTests(unittest.TestCase):
                     machine = Machine("local", True)
                     machine.base_names = ["base0_operator"]
                     machine.base_ips = ["192.0.2.3"]
+                    keys = {
+                        name: generate.HostKey(f"private-{name}", f"ssh-ed25519 key-{name}")
+                        for name in (guest.name, "base0_operator")
+                    }
                     generate.start(
-                        config, [machine], guests=(guest,),
+                        config, [machine], guests=(guest,), host_keys=keys,
                         bridge_gateway=("virbr0", "192.0.2.1"),
                     )
                     for name in (guest.name, "base0_operator"):
@@ -177,15 +181,21 @@ class QemuGeneratorTests(unittest.TestCase):
                 name: generate.HostKey(f"private-{name}", f"ssh-ed25519 key-{name}")
                 for name in (*guest_names, "base0_operator")
             }
-            with mock.patch.object(machine, "process", return_value=[(["1\n"], [])]):
-                with mock.patch.object(generate, "_bridge_runtime_overrides",
-                                       return_value=("virbr0", "192.168.1.1")):
-                    generate.start(config, [machine], guests=guests, host_keys=keys)
+            network = ("virbr0", "192.168.1.1")
+            with self.assertRaisesRegex(ValueError, "exact QEMU domains"):
+                generate.start(
+                    config, [machine], guests=guests, bridge_gateway=network,
+                    host_keys={name: keys[name] for name in guest_names},
+                )
+            self.assertEqual(list(root.iterdir()), [ssh_key.with_suffix(".pub")])
+            generate.start(config, [machine], guests=guests, bridge_gateway=network, host_keys=keys)
 
             first, second, base = (
                 ElementTree.parse(root / f"domain_{name}.xml")
                 for name in (*guest_names, "base0_operator")
             )
+            for domain in (first, second, base):
+                self.assertEqual(domain.find(".//interface/source").get("bridge"), "virbr0")
             self.assertEqual(first.findtext("vcpu"), "2")
             self.assertEqual(first.findtext("memory"), "104858")
             self.assertEqual(first.findtext("cputune/quota"), "25000")
@@ -229,6 +239,8 @@ class QemuGeneratorTests(unittest.TestCase):
             (1.5, 1572864),
             (2.0, 2097152),
             (0.1, 104858),
+            (0.2, 209716),
+            (0.3, 314573),
             (1 / 1048576, 1),
             (104857 / 1048576, 104857),
         )
@@ -236,180 +248,6 @@ class QemuGeneratorTests(unittest.TestCase):
         for memory_gib, expected_kib in cases:
             with self.subTest(memory_gib=memory_gib):
                 self.assertEqual(generate._memory_gib_to_kib(memory_gib), expected_kib)
-
-    def test_generated_domain_xml_uses_integer_kib_memory(self):
-        with tempfile.TemporaryDirectory() as tempdir:
-            root = Path(tempdir)
-            ssh_key = root / "id_rsa"
-            ssh_key.with_suffix(".pub").write_text("ssh-rsa test-key\n", encoding="utf-8")
-            config = {
-                "tmp_dir": str(root),
-                "ssh_key": str(ssh_key),
-                "domains": {
-                    "software": {
-                        "modules": [
-                            {"id": "none-main", "type": "none", "config": {}}
-                        ]
-                    }
-                },
-                "infrastructure": {
-                    "base_path": str(root),
-                    "cloud_cores": 1,
-                    "edge_cores": 1,
-                    "endpoint_cores": 1,
-                    "cloud_memory": 0.1,
-                    "edge_memory": 0.2,
-                    "endpoint_memory": 0.3,
-                    "cloud_quota": 1.0,
-                    "edge_quota": 1.0,
-                    "endpoint_quota": 1.0,
-                    "cloud_read_speed": 0,
-                    "cloud_write_speed": 0,
-                    "edge_read_speed": 0,
-                    "edge_write_speed": 0,
-                    "endpoint_read_speed": 0,
-                    "endpoint_write_speed": 0,
-                    "cpu_pin": False,
-                },
-            }
-            machine = SimpleNamespace(
-                process=mock.Mock(return_value=[(["1\n"], [])]),
-                cloud_controller_ips=["192.168.1.2"],
-                cloud_ips=[],
-                cloud_controller_names=["cloud0"],
-                cloud_names=[],
-                edge_ips=["192.168.1.3"],
-                edge_names=["edge0"],
-                endpoint_ips=["192.168.1.4"],
-                endpoint_names=["endpoint0"],
-                base_ips=[],
-                base_names=[],
-            )
-
-            with mock.patch.object(
-                generate,
-                "_bridge_runtime_overrides",
-                return_value=("virbr0", "192.168.1.1"),
-            ):
-                generate.start(config, [machine])
-
-            expected = {
-                "cloud0": 104858,
-                "edge0": 209716,
-                "endpoint0": 314573,
-            }
-            for name, memory_kib in expected.items():
-                with self.subTest(name=name):
-                    xml = (root / ("domain_%s.xml" % name)).read_text(encoding="utf-8")
-                    self.assertIn("<memory>%s</memory>" % memory_kib, xml)
-
-
-class QemuGatewayDetectionTests(unittest.TestCase):
-    def test_extract_gateway_from_proc_net_route_decodes_default_gateway(self):
-        lines = [
-            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n",
-            "br0\t00000000\t6301A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n",
-        ]
-
-        gateway = qemu.generate._extract_gateway_from_proc_net_route(lines, "br0")
-
-        self.assertEqual(gateway, "192.168.1.99")
-
-    def test_find_bridge_gateway_falls_back_to_proc_net_route_for_br0(self):
-        machine = mock.Mock()
-        machine.process.side_effect = [
-            [([], ["Cannot open netlink socket: Operation not permitted\n"])],
-            [([], ["Cannot open netlink socket: Operation not permitted\n"])],
-            [([], ["Cannot open netlink socket: Operation not permitted\n"])],
-            [(
-                [
-                    "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n",
-                    "br0\t00000000\t6301A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n",
-                ],
-                [],
-            )],
-        ]
-
-        gateway = qemu.generate._find_bridge_gateway({}, machine, "br0")
-
-        self.assertEqual(gateway, "192.168.1.99")
-
-    def test_bridge_runtime_overrides_reads_environment(self):
-        with mock.patch.dict(
-            "os.environ",
-            {
-                "CONTINUUM_QEMU_BRIDGE_NAME": "br0",
-                "CONTINUUM_QEMU_BRIDGE_GATEWAY": "192.168.1.99",
-            },
-            clear=False,
-        ):
-            bridge_name, gateway = qemu.generate._bridge_runtime_overrides()
-
-        self.assertEqual(bridge_name, "br0")
-        self.assertEqual(gateway, "192.168.1.99")
-
-
-class QemuGatewayRenderingTests(unittest.TestCase):
-    """Check gateway discovery when a caller has not supplied a bridge and gateway pair."""
-
-    def render(self, root, bridge, probes):
-        """Generate one explicit guest using only the supplied bridge and route outputs."""
-        (root / "id.pub").write_text("ssh-rsa test-key\n", encoding="utf-8")
-        config = {
-            "tmp_dir": str(root),
-            "ssh_key": str(root / "id"),
-            "domains": {
-                "software": {"modules": [{"id": "none", "type": "none", "config": {}}]}
-            },
-            "infrastructure": {"base_path": str(root)},
-        }
-        resource = Resource(1, "cloud", "cloud", 0, VmSpec(1, 1.0, 1.0, 0.0, 0.0), freeze({}))
-        guest = qemu.Guest(Placement(resource, "local", ()), "cloud1_test", "192.0.2.2")
-        machine = Machine("local", True)
-        with (
-            mock.patch.dict("os.environ", {"CONTINUUM_QEMU_BRIDGE_NAME": bridge}, clear=True),
-            mock.patch.object(machine, "process", side_effect=[[(["1\n"], [])], *probes]),
-        ):
-            generate.start(config, [machine], guests=(guest,))
-
-    def test_default_and_connected_routes_select_the_gateway_in_guest_data(self):
-        """Select the default gateway or connected source, never the network address."""
-        for bridge, route in (
-            ("br0", "default via 192.0.2.1 dev br0 src 192.0.2.99"),
-            ("virbr0", "192.0.2.0/24 dev virbr0 proto kernel scope link src 192.0.2.1"),
-        ):
-            with self.subTest(bridge=bridge), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                self.render(root, bridge, [[([route], [])]])
-                data = (root / "network_config_cloud1_test.yml").read_text(encoding="utf-8")
-                self.assertIn("via: 192.0.2.1\n", data)
-
-    def test_missing_gateway_stops_before_rendering_any_guest_files(self):
-        """A usable bridge alone cannot justify writing domain or cloud-init files."""
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            with self.assertLogs(level="ERROR") as logs, self.assertRaises(SystemExit) as stopped:
-                self.render(root, "br0", [[([], [])] for _ in range(4)])
-            self.assertEqual(stopped.exception.code, 1)
-            self.assertIn("Could not find gateway address", "\n".join(logs.output))
-            self.assertEqual(list(root.iterdir()), [root / "id.pub"])
-
-    def test_legacy_user_data_leaves_networking_to_nocloud(self):
-        """Unpinned guests get the login key with no fixed password or late Netplan edits."""
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            self.render(root, "br0", [[(["default via 192.0.2.1 dev br0"], [])]])
-            rendered = yaml.safe_load((root / "user_data_cloud1_test.yml").read_bytes())
-        self.assertNotIn("runcmd", rendered)
-        self.assertNotIn("write_files", rendered)
-        user, = rendered["users"]
-        self.assertEqual(user["name"], "cloud1_test")
-        self.assertTrue(user["lock_passwd"])
-        self.assertFalse(rendered["ssh_pwauth"])
-        self.assertTrue(rendered["disable_root"])
-        self.assertEqual(user["ssh_authorized_keys"], ["ssh-rsa test-key"])
-        self.assertNotIn("ssh_keys", rendered)
-        self.assertNotIn("chpasswd", rendered)
 
 
 if __name__ == "__main__":

@@ -1460,16 +1460,23 @@ class QemuRuntimeTests(unittest.TestCase):
         inspect.assert_not_called()
 
     def test_canonical_base_rejects_malformed_or_nonempty_prefetch_before_admission(self):
-        """Bypassing legacy registry logic still requires an empty preload list."""
-        owner = Mock(base_names=[])
+        """A fresh launch must reject any base preload before host effects."""
+        launch = runtime.plan(
+            _experiment(Path("/allocation")), (HostCapacity("local", (3, 11)),),
+            repo_root=Path(__file__).resolve().parents[2], username="operator",
+        )
         for prefetch in (None, {}, ["image"]):
-            config = {"qemu_base_recipes": {}, "prefetch_image_requirements": prefetch}
+            config = dict(launch.config, prefetch_image_requirements=prefetch,
+                          ssh_pinned_host_keys=True)
             with (
                 self.subTest(prefetch=prefetch),
                 patch.object(runtime.qemu.ansible, "admit_physical_python") as admit,
                 self.assertRaisesRegex(ValueError, "preloads"),
             ):
-                runtime.qemu.start(config, (owner,))
+                runtime.qemu.start(
+                    config, launch.owners, guests=launch.guests, fresh_workspace=True,
+                    bridge_gateway=("br0", "192.168.0.1"),
+                )
             admit.assert_not_called()
 
     def test_python_recipe_identity_accepts_only_all_exact_core_pins(self):

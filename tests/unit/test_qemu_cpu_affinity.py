@@ -65,7 +65,11 @@ class QemuCpuAffinityTests(unittest.TestCase):
             Path(launch.config['tmp_dir']).mkdir(parents=True)
             Path(launch.config['ssh_key']).parent.mkdir(parents=True)
             Path(launch.config['ssh_key'] + '.pub').write_text('ssh-rsa fixture')
-            generate.start(launch.config, launch.owners, guests=launch.guests,
+            names = [guest.name for guest in launch.guests]
+            names.extend(name for owner in launch.owners for name in owner.base_names)
+            keys = {name: generate.HostKey(f'private-{name}', f'ssh-ed25519 key-{name}')
+                    for name in names}
+            generate.start(launch.config, launch.owners, guests=launch.guests, host_keys=keys,
                            bridge_gateway=('br0', '192.168.100.1'))
             for guest in launch.guests:
                 xml = ElementTree.parse(Path(launch.config['tmp_dir']) /

@@ -18,6 +18,7 @@ from infrastructure import infrastructure as infrastructure_module
 from infrastructure import machine as machine_module
 from infrastructure.machine import Machine
 from tests.unit.pilot_fixtures import successful_play
+from tests.unit.test_qemu_guest_identity import _placement
 
 
 class PhysicalPythonAdmissionTests(unittest.TestCase):
@@ -472,6 +473,9 @@ class PhysicalPythonAdmissionTests(unittest.TestCase):
         observe.assert_not_called()
 
     def test_direct_start_physical_failure_precedes_keys_and_staging(self):
+        """A host that fails admission receives no keys or staged files."""
+        self.config.update(infrastructure={}, ssh_pinned_host_keys=True)
+        guest = qemu_module.Guest(_placement(1, self.machine.name), "cloud1_test", "192.0.2.2")
         with (
             mock.patch.object(qemu_module, "validate_canonical_base_install"),
             mock.patch.object(infrastructure_ansible, "admit_physical_python",
@@ -480,7 +484,10 @@ class PhysicalPythonAdmissionTests(unittest.TestCase):
             mock.patch.object(infrastructure_ansible, "AnsibleRunner") as runner,
             self.assertRaisesRegex(ValueError, "physical TLS failed"),
         ):
-            qemu_module.start(self.config, (self.machine,))
+            qemu_module.start(
+                self.config, (self.machine,), guests=(guest,), fresh_workspace=True,
+                bridge_gateway=("br0", "192.0.2.1"),
+            )
         keys.assert_not_called()
         runner.assert_not_called()
 
@@ -624,55 +631,10 @@ class QemuMachinePlaybookEnvTests(unittest.TestCase):
             inventory="machine",
         )
 
-    def test_start_vms_uses_physical_inventory(self):
-        """Cleanup and VM creation use the same physical host policy."""
-        runner = mock.Mock()
-        runner.run_playbook.return_value = ([], [])
-        config = {
-            "infrastructure": {
-                "cloud_nodes": 1,
-                "edge_nodes": 0,
-                "endpoint_nodes": 0,
-                "base_path": "/tmp/continuum",
-            }
-        }
-        machine = mock.Mock()
-        machine.cloud_controller_names = []
-        machine.cloud_names = ["cloud0"]
-        machine.edge_names = []
-        machine.endpoint_names = []
-        machine.base_names = ["base_cloud_kubernetes0"]
-        machine.cloud_controller = 0
-        machine.clouds = 1
-        machine.edges = 0
-        machine.endpoints = 0
-        machines = [machine]
-
-        with mock.patch.object(qemu_module, "os_image"), mock.patch.object(
-            qemu_module, "base_image"
-        ), mock.patch.object(qemu_module, "launch_vms", return_value=[]):
-            qemu_module.start_vms(config, machines, runner=runner)
-
-        self.assertEqual(
-            runner.run_playbook.call_args_list[0],
-            mock.call(
-                "playbooks/infrastructure/qemu_cleanup.yml",
-                inventory="machine",
-            ),
-        )
-        self.assertEqual(
-            runner.run_playbook.call_args_list[1],
-            mock.call(
-                "playbooks/infrastructure/qemu_create_vms.yml",
-                inventory="machine",
-                extra_vars=mock.ANY,
-            ),
-        )
-
 
 class InfrastructureWorkspacePermissionTests(unittest.TestCase):
     def test_guest_client_key_is_private_even_under_group_umask(self):
-        """Fresh launches use a private pair. Only a legacy restart can reuse it."""
+        """Fresh launches require a new private pair under an exclusive directory."""
         with tempfile.TemporaryDirectory() as directory:
             key = pathlib.Path(directory) / "ssh" / "id_rsa_continuum"
             public = key.with_suffix(".pub")
@@ -689,9 +651,8 @@ class InfrastructureWorkspacePermissionTests(unittest.TestCase):
             self.assertEqual(derived.split()[:2], public.read_text(encoding="utf-8").split()[:2])
             with self.assertRaises(FileExistsError):
                 generate.create_keypair(config)
-            with mock.patch.object(subprocess, "run") as create:
+            with self.assertRaises(FileExistsError):
                 generate.create_keypair({"ssh_key": str(key)})
-                create.assert_not_called()
 
     def test_guest_client_key_never_replaces_or_follows_existing_files(self):
         """A public key link cannot redirect generation or permission changes."""

@@ -11,11 +11,6 @@ from decimal import Decimal, ROUND_CEILING
 import logging
 import os
 from pathlib import Path
-import re
-import sys
-import socket
-import stat
-import struct
 import subprocess
 import tempfile
 from xml.sax.saxutils import escape
@@ -25,7 +20,6 @@ import yaml
 from infrastructure import orchestration_schema
 from input.configuration import config_access
 
-_IPV4_PATTERN = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3})")
 _KIB_PER_GIB = 1048576
 _CPU_PERIOD = 100000
 _MIN_QUOTA_US = 1000
@@ -125,7 +119,7 @@ class HostKey:
     public: str
 
 
-def _render_user_data(hostname, guest_user, ssh_key, *, host_key=None):
+def _render_user_data(hostname, guest_user, ssh_key, *, host_key):
     """Render cloud-init user-data for one generated QEMU guest."""
     data = {
         "hostname": hostname,
@@ -143,13 +137,10 @@ def _render_user_data(hostname, guest_user, ssh_key, *, host_key=None):
         "ssh_pwauth": False,
         "disable_root": True,
         "final_message": "The system is finally up, after $UPTIME seconds",
+        "ssh_deletekeys": True,
+        "ssh_quiet_keygen": True,
+        "ssh_keys": {"ed25519_private": host_key.private, "ed25519_public": host_key.public},
     }
-    if host_key is not None:
-        data.update({
-            "ssh_deletekeys": True,
-            "ssh_quiet_keygen": True,
-            "ssh_keys": {"ed25519_private": host_key.private, "ed25519_public": host_key.public},
-        })
     return "#cloud-config\n" + yaml.safe_dump(data, sort_keys=False)
 
 
@@ -157,16 +148,6 @@ def create_keypair(config):
     """Keep the guest SSH client key on the coordinator that opens every connection."""
     key = Path(config["ssh_key"])
     public = key.with_name(key.name + ".pub")
-    if not config.get("ssh_pinned_host_keys") and os.path.lexists(key.parent):
-        # Only the legacy unpinned launcher reuses a workspace on a new start.
-        for path, mode in ((key.parent, stat.S_IFDIR | 0o700),
-                           (key, stat.S_IFREG | 0o600), (public, stat.S_IFREG | 0o600)):
-            info = path.lstat()
-            if (info.st_uid != os.geteuid() or info.st_mode != mode
-                    or (path != key.parent and info.st_nlink != 1)):
-                raise PermissionError(f"Unsafe guest SSH key path: {path}")
-        return
-
     key.parent.mkdir(mode=0o700, parents=True)
     subprocess.run(
         ["ssh-keygen", "-q", "-t", "rsa", "-b", "4096", "-N", "", "-f", str(key)],
@@ -211,95 +192,6 @@ def prepare_host_keys(config, machines, guests):
         for name, ip in targets:
             stream.write(f"{ip} {keys[name].public}\n")
     return keys
-
-
-def find_bridge(config, machine, bridge):
-    """Check if bridge <bridge> is available on the system.
-
-    Args:
-        config (dict): Parsed configuration
-        machine (Machine object): Object representing the physical machine we currently use
-        bridge (str): Bridge name to check
-
-    Returns:
-        int: Bool representing if we found the bridge on this machine
-    """
-    output, error = machine.process(
-        config, "brctl show | grep '^%s' | wc -l" % (bridge), shell=True
-    )[0]
-    if error != [] or output == []:
-        logging.error("ERROR: Could not find a network bridge")
-        sys.exit(1)
-
-    return int(output[0].rstrip())
-
-
-def _extract_gateway_from_lines(lines, prefer_second=False):
-    """Extract one IPv4 address from route or addr output lines."""
-    fallback = None
-    for line in lines:
-        matches = _IPV4_PATTERN.findall(line)
-        if prefer_second and len(matches) > 1:
-            return matches[1]
-        if matches and fallback is None:
-            fallback = matches[0]
-    return fallback
-
-
-def _extract_gateway_from_proc_net_route(lines, bridge_name):
-    """Extract a default-route gateway for one interface from `/proc/net/route`."""
-    for line in lines[1:]:
-        columns = line.split()
-        if len(columns) < 3:
-            continue
-        iface, destination, gateway = columns[:3]
-        if iface != bridge_name or destination != "00000000":
-            continue
-        try:
-            packed = struct.pack("<L", int(gateway, 16))
-        except ValueError:
-            continue
-        return socket.inet_ntoa(packed)
-    return None
-
-
-def _find_bridge_gateway(config, machine, bridge_name):
-    """Resolve the gateway address for a selected bridge with fallbacks."""
-    commands = []
-    if bridge_name == "br0":
-        commands = [
-            ("ip route show default dev %s" % (bridge_name), False),
-            ("ip route show default", False),
-            ("ip route | grep ' dev %s '" % (bridge_name), False),
-        ]
-    else:
-        commands = [
-            ("ip route | grep ' dev %s '" % (bridge_name), True),
-            ("ip -4 addr show dev %s" % (bridge_name), False),
-        ]
-
-    for command, prefer_second in commands:
-        output, error = machine.process(config, command, shell=True)[0]
-        if error or not output:
-            continue
-        gateway = _extract_gateway_from_lines(output, prefer_second=prefer_second)
-        if gateway:
-            return gateway
-
-    if bridge_name == "br0":
-        output, error = machine.process(config, "cat /proc/net/route", shell=True)[0]
-        if not error and output:
-            gateway = _extract_gateway_from_proc_net_route(output, bridge_name)
-            if gateway:
-                return gateway
-    return None
-
-
-def _bridge_runtime_overrides():
-    """Return optional host-runtime bridge overrides from the environment."""
-    bridge_name = os.getenv("CONTINUUM_QEMU_BRIDGE_NAME")
-    gateway = os.getenv("CONTINUUM_QEMU_BRIDGE_GATEWAY")
-    return bridge_name, gateway
 
 
 @dataclass(frozen=True)
@@ -393,35 +285,6 @@ def validate_placements(placements, *, cpu_pin=None):
         pass
 
 
-def _legacy_guest_domains(config, machines):
-    """Read the legacy tier limits only for existing callers."""
-    infra = config["infrastructure"]
-    for machine in machines:
-        next_core = 0
-        for tier, ips, names in (
-            ("cloud", machine.cloud_controller_ips + machine.cloud_ips,
-             machine.cloud_controller_names + machine.cloud_names),
-            ("edge", machine.edge_ips, machine.edge_names),
-            ("endpoint", machine.endpoint_ips, machine.endpoint_names),
-        ):
-            for ip, name in zip(ips, names):
-                cores = infra[f"{tier}_cores"]
-                pins = ()
-                if infra["cpu_pin"]:
-                    pins = tuple(range(next_core, next_core + cores))
-                    next_core += cores
-                limits = _DomainLimits(
-                    _memory_gib_to_kib(infra[f"{tier}_memory"]),
-                    cores,
-                    _CPU_PERIOD,
-                    int(_CPU_PERIOD * infra[f"{tier}_quota"]),
-                    pins,
-                    infra[f"{tier}_read_speed"],
-                    infra[f"{tier}_write_speed"],
-                )
-                yield name, ip, limits
-
-
 def _write_guest(config, name, ip, limits, bridge, gateway, ssh_key, using_kata, host_key):
     pins = "\n".join(
         f'        <vcpupin vcpu="{vcpu}" cpuset="{cpu}"/>'
@@ -447,44 +310,22 @@ def _write_guest(config, name, ip, limits, bridge, gateway, ssh_key, using_kata,
     network_config = NETWORK_CONFIG % (ip, gateway)
     for kind, content in (("user_data", user_data), ("network_config", network_config)):
         path = _tmp_path(config, f"{kind}_{name}.yml")
-        if host_key is None:
-            with open(path, "w", encoding="utf-8") as stream:
-                stream.write(content)
-        else:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                stream.write(content)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(content)
 
 
-def start(config, machines, *, guests=None, bridge_gateway=None, host_keys=None):
-    """Create QEMU config files for each machine
-
-    Args:
-        config (dict): Parsed configuration
-        machines (list(Machine object)): List of machine objects representing physical machines
-        guests: Canonical QEMU guests whose placement defines each domain's limits.
-        bridge_gateway: The checked bridge and gateway for a canonical launch.
-        host_keys: The exact generated host key for each pinned guest and base.
-    """
-    logging.info("Start writing QEMU config files for cloud / edge")
-    if config.get("ssh_pinned_host_keys") and host_keys is None:
-        raise ValueError("Pinned QEMU domain generation requires per-domain SSH host keys")
-    keys = host_keys if host_keys is not None else {}
-
-    if guests is None:
-        domains = _legacy_guest_domains(config, machines)
-    else:
-        guests = tuple(guests)
-        limits = _validated_limits(
-            (guest.placement for guest in guests),
-            cpu_pin=config["infrastructure"].get("cpu_pin"),
-        )
-        domains = [(guest.name, guest.ip, limit) for guest, limit in zip(guests, limits)]
-    if host_keys is not None:
-        expected = {guest.name for guest in guests or ()}
-        expected.update(name for owner in machines for name in owner.base_names)
-        if guests is None or set(keys) != expected:
-            raise ValueError("Pinned SSH keys must match the exact QEMU domains")
+def start(config, machines, *, guests, bridge_gateway, host_keys):
+    """Render the checked network, placements and distinct SSH identities for this launch."""
+    bridge_name, gateway = bridge_gateway
+    expected = {guest.name for guest in guests}
+    expected.update(name for owner in machines for name in owner.base_names)
+    if set(host_keys) != expected:
+        raise ValueError("Pinned SSH keys must match the exact QEMU domains")
+    limits = _validated_limits(
+        (guest.placement for guest in guests), cpu_pin=config["infrastructure"].get("cpu_pin"),
+    )
+    domains = [(guest.name, guest.ip, limit) for guest, limit in zip(guests, limits)]
 
     using_kata = False
     if config_access.orchestrator_name(config) == "kube_kata" and "kata" in str(
@@ -492,41 +333,13 @@ def start(config, machines, *, guests=None, bridge_gateway=None, host_keys=None)
     ):
         using_kata = True
 
-    # Get the SSH public key
-    with open("%s.pub" % (config["ssh_key"]), "r", encoding="utf-8") as f:
-        ssh_key = f.read().rstrip()
-        f.close()
-
-    if bridge_gateway is not None:
-        bridge_name, gateway = bridge_gateway
-    else:
-        bridge_name_override, gateway_override = _bridge_runtime_overrides()
-        if bridge_name_override:
-            bridge_name = bridge_name_override
-            if find_bridge(config, machines[0], bridge_name) == 0:
-                logging.error("ERROR: Could not find configured network bridge %s", bridge_name)
-                sys.exit(1)
-        else:
-            bridge = find_bridge(config, machines[0], "br0")
-            bridge_name = "br0"
-            if bridge == 0:
-                bridge = find_bridge(config, machines[0], "virbr0")
-                bridge_name = "virbr0"
-                if bridge == 0:
-                    logging.error("ERROR: Could not find a network bridge")
-                    sys.exit(1)
-
-        gateway = gateway_override or _find_bridge_gateway(config, machines[0], bridge_name)
-        if not gateway:
-            logging.error("ERROR: Could not find gateway address")
-            sys.exit(1)
-
-    for name, ip, limits in domains:
-        _write_guest(config, name, ip, limits, bridge_name, gateway, ssh_key, using_kata,
-                     keys[name] if host_keys is not None else None)
+    ssh_key = Path(f"{config['ssh_key']}.pub").read_text(encoding="utf-8").rstrip()
+    for name, ip, domain_limits in domains:
+        _write_guest(config, name, ip, domain_limits, bridge_name, gateway, ssh_key, using_kata,
+                     host_keys[name])
 
     base_limits = _DomainLimits(_KIB_PER_GIB, 1, 0, 0, (), 0, 0)
     for machine in machines:
         for ip, name in zip(machine.base_ips, machine.base_names):
             _write_guest(config, name, ip, base_limits, bridge_name, gateway, ssh_key, using_kata,
-                         keys[name] if host_keys is not None else None)
+                         host_keys[name])
