@@ -396,7 +396,7 @@ def _physical_native(config, machine, interpreter, origin):
         evidence = b"".join(streams)
         output, error = (raw.decode(errors="replace").splitlines() for raw in streams)
         if (len(evidence) > 262144 or process.returncode or (root / "no-image").exists()
-                or has_failed_hosts(output) or has_failed_hosts(error)
+                or has_failed_hosts(error)
                 or not _scoped_recap(output, ("physical",), row_pattern=_PROBE_HOST)):
             raise ValueError("physical Core module proof failed: "
                              + evidence.decode(errors="replace"))
@@ -766,25 +766,27 @@ _RECAP_FAILURE = re.compile(
 )
 
 
-def has_failed_hosts(lines, *, expected_hosts=()):
-    """Only scoped, reconciled task failures can be rescued. Host failures are final."""
-    failed = False
+def _final_host_failure(line):
+    return "UNREACHABLE!" in line or _RECAP_FAILURE.search(line) is not None
+
+
+def has_failed_hosts(lines):
+    """Reject any task or host failure outside a scoped play's rescue policy."""
     for line in lines:
         plain = re.sub(r"\x1b\[[0-9;]*m", "", line)
-        if "UNREACHABLE!" in plain or _RECAP_FAILURE.search(plain):
+        if "FAILED!" in plain or _final_host_failure(plain):
             return True
-        if "FAILED!" in plain:
-            failed = True
-    return failed and not (expected_hosts and _scoped_recap(lines, expected_hosts))
+    return False
 
 
-def _scoped_recap(output, expected_hosts, *, row_pattern=_RECAP_HOST):
+def _scoped_recap(output, expected_hosts, *, row_pattern=_RECAP_HOST, allow_rescued=False):
     """Return only the native recap after reconciling all admitted hosts and failures."""
     seen_failures = dict.fromkeys(expected_hosts, 0)
     recap = {}
     header = None
     for line in output:
-        if "\x1b" in line or "UNREACHABLE!" in line or line.lstrip().startswith("...ignoring"):
+        if ("\x1b" in line or _final_host_failure(line)
+                or line.lstrip().startswith("...ignoring")):
             return ()
         line = line.rstrip()
         if not line:
@@ -803,7 +805,8 @@ def _scoped_recap(output, expected_hosts, *, row_pattern=_RECAP_HOST):
             recap[host] = line
         elif "FAILED!" in line:
             failure = _FAILED_HOST.match(line)
-            if failure is None or line.count("FAILED!") != 1 or failure[1] not in seen_failures:
+            if (not allow_rescued or failure is None or line.count("FAILED!") != 1
+                    or failure[1] not in seen_failures):
                 return ()
             seen_failures[failure[1]] += 1
     return (header, *recap.values()) if header and recap.keys() == seen_failures.keys() else ()
@@ -870,7 +873,12 @@ def check_output(out, *, expected_hosts=(), allow_rescued=False):
             failure_lines.extend(_tail(error))
         logging.error("\n".join(failure_lines))
         sys.exit(1)
-    if has_failed_hosts(output, expected_hosts=expected_hosts if allow_rescued else ()):
+    if expected_hosts:
+        recap = _scoped_recap(output, expected_hosts, allow_rescued=allow_rescued)
+        if recap:
+            logging.info("%s", "\n".join(recap))
+            return
+    if has_failed_hosts(output):
         failure_lines = ["Ansible playbook reported FAILED!"]
         failure_lines.extend(_failed_stdout(output))
         if error:
@@ -879,11 +887,8 @@ def check_output(out, *, expected_hosts=(), allow_rescued=False):
         logging.error("\n".join(failure_lines))
         sys.exit(1)
     if expected_hosts:
-        recap = _scoped_recap(output, expected_hosts)
-        if not recap:
-            logging.error("Invalid or missing Ansible recap for %s", ", ".join(expected_hosts))
-            sys.exit(1)
-        logging.info("%s", "\n".join(recap))
+        logging.error("Invalid or missing Ansible recap for %s", ", ".join(expected_hosts))
+        sys.exit(1)
 
 
 def create_inventory_machine(config, machines, *, placement_backed=False):

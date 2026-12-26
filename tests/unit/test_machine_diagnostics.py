@@ -541,6 +541,12 @@ class AnsibleCheckOutputDiagnosticsTests(unittest.TestCase):
         with self.assertLogs(level="DEBUG") as logged:
             infrastructure_ansible.check_output((stdout, stderr), expected_hosts=("vm_1", "vm_2"))
         self.assertEqual(logged.output, [f"INFO:root:{header}\n{second}\n{first}"])
+        with self.assertLogs(level="ERROR") as logged, self.assertRaises(SystemExit):
+            infrastructure_ansible.check_output(
+                (stdout[:-2], stderr), expected_hosts=("vm_1", "vm_2")
+            )
+        self.assertIn("Invalid or missing Ansible recap", logged.output[0])
+        self.assertNotIn("secret value", "\n".join(logged.output))
 
     def test_scoped_zero_status_still_requires_exact_host_outcomes(self):
         """A missing, ambiguous or incomplete final recap cannot prove success."""
@@ -583,9 +589,10 @@ class AnsibleCheckOutputDiagnosticsTests(unittest.TestCase):
             (output, []), expected_hosts=("vm_1",), allow_rescued=True,
         )
         for hosts in ((), ("vm_1",)):
-            with (self.subTest(hosts=hosts), self.assertLogs(level="ERROR"),
+            with (self.subTest(hosts=hosts), self.assertLogs(level="ERROR") as logged,
                   self.assertRaises(SystemExit)):
                 infrastructure_ansible.check_output((output, []), expected_hosts=hosts)
+            self.assertIn("msg: fixture unavailable", "\n".join(logged.output))
 
     def test_failed_or_unreachable_hosts_are_never_warning_continuations(self):
         """A warning or successful rescue must not mask another host's failure."""
