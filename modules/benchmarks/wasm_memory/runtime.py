@@ -28,7 +28,7 @@ from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.image_classification import runtime as shared
 
 from modules.benchmarks.wasm_memory import (
-    dense_capacity, memory_clock, memory_membership, startup_clock,
+    dense_capacity, memory_clock, memory_membership, memory_operands, startup_clock,
 )
 from modules.benchmarks.wasm_memory.descriptor import (
     DENSE_ARMS, DENSE_STARTUP_100_ARMS, MAPPED_CRUN_ARMS, OPTIONS, SHIM_ARMS,
@@ -1339,11 +1339,8 @@ def resource_observation(node, pods, free, worker, names):
         usage(container)
         selected[name] = row
     require(set(selected) == names, 'current Pod metrics coverage missing')
-    memory, = (line.split()[1:] for line in free.decode('ascii').splitlines()
-               if line.startswith('Mem:'))
-    require(len(memory) == 6 and all(value.isdecimal() for value in memory),
-            'invalid free byte output')
-    return {'node_metrics': node, 'pod_metrics': selected, 'free_memory_bytes': int(memory[2]),
+    memory = memory_operands.free_bytes(free.decode('ascii'))
+    return {'node_metrics': node, 'pod_metrics': selected, 'free_memory_bytes': memory['free'],
             'continuous_coverage': False, 'clock_qualified': False,
             'scope': ('discrete queries; scrape windows may precede collection; '
                       'no per-Pod memory claim')}
@@ -2946,16 +2943,14 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         pods = analysis.decode(measure(
             'pods', self.kube, 'get', '--raw', memory_clock.METRICS_PODS))
         free = measure('free', self.command, self.worker, memory_clock.FREE)
-        meminfo = measure('meminfo', self.command, self.worker, memory_clock.MEMINFO)
-        for key in ('MemTotal', 'MemFree', 'MemAvailable'):
-            require(len(re.findall(rb'^'+key.encode()+rb':\s+[0-9]+ kB$',
-                                   meminfo, re.MULTILINE)) == 1,
-                    'incomplete or duplicate meminfo read')
+        raw = measure('meminfo', self.command, self.worker, memory_clock.MEMINFO)
+        meminfo = raw.decode('ascii')
+        memory_operands.meminfo_fields(meminfo)
         require(isinstance(pods['items'], list), 'invalid Pod metrics list')
         if not names <= {row['metadata']['name'] for row in pods['items']}:
             return None
         observation = resource_observation(node, pods, free, worker, names)
-        observation.update(free_raw=free.decode('ascii'), meminfo_raw=meminfo.decode('ascii'))
+        observation.update(free_raw=free.decode('ascii'), meminfo_raw=meminfo)
         return observation
 
     def check_samples(self, observations, names, stop):

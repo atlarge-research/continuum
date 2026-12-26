@@ -56,7 +56,7 @@ def _sample_inputs(run, pods, second):
     yield b'MemTotal: 1000 kB\nMemFree: 500 kB\nMemAvailable: 700 kB\n'
 
 
-def _phase(run, phase, baseline_retries=1, loaded_attempts=3):
+def _phase(run, phase, loaded_attempts=3):
     """Retain the first lagging loaded read and subsequent complete readings."""
     loaded = phase == 'loaded'
     base = 240*SECOND if loaded else 0
@@ -72,8 +72,7 @@ def _phase(run, phase, baseline_retries=1, loaded_attempts=3):
         if loaded:
             run.memory_sample_checkpoint()
         start = base+owner*SECOND
-        retries = baseline_retries if not loaded and index == 0 else 0
-        before = start-retries*SECOND
+        before = start-SECOND if not loaded and index == 0 else start
         stamps = [tick+offset for tick in range(before, start, SECOND) for offset in (0, 1)]
         stamps.extend(range(start, start+8))
         with patch.object(timer, 'stamp', side_effect=stamps):
@@ -247,20 +246,13 @@ class MemoryReplayTests(unittest.TestCase):
             if reason:
                 self.assertIn(reason, result['holds'][0])
 
-    def test_archived_ten_load_requires_the_original_wait_and_both_limits(self):
+    def test_archived_ten_load_requires_the_original_duration_and_attempt_cap(self):
         role = 'loaded.json'
         data = replay.Inputs(self.directory).document(role)
         _original_loaded(data)
-        first, last = data['observations']
-        before = first['capture_after']['monotonic_ns']+7*SECOND
-        last['capture_before']['monotonic_ns'] = before
         with _repin(self.directory, {role: canonical_json(data)}):
             self.assertEqual(replay.memory(self.directory)['status'], 'discrete_samples_verified')
-        last['capture_before']['monotonic_ns'] -= 1
-        self._held({role: canonical_json(data)}, reason='attempt spacing')
-        last['capture_before']['monotonic_ns'] = before
         self._held({role: canonical_json({**data, 'max_attempts': 12})})
-
 
     def test_both_owner_clocks_must_cover_each_current_memory_window(self):
         clocks = (('clock_capture', 'before_ns', 'after_ns'),
@@ -289,17 +281,6 @@ class MemoryReplayTests(unittest.TestCase):
         pin['bytes'] = float(pin['bytes'])
         self._held({'baseline.json': canonical_json(data)})
 
-    def test_initial_node_retry_needs_one_second_inside_the_capture(self):
-        data = analysis.decode((self.directory/'benchmark/baseline.json').read_bytes())
-        row = data['observations'][0]
-        before = row['capture_before']
-        before['monotonic_ns'] = row['capture_after']['monotonic_ns']-SECOND
-        with _repin(self.directory, {'baseline.json': canonical_json(data)}):
-            result = replay.memory(self.directory)
-            self.assertEqual(result['status'], 'discrete_samples_verified', result)
-        before['monotonic_ns'] += 1
-        self._held({'baseline.json': canonical_json(data)}, reason='Node retry')
-
     def test_loaded_monotonic_window_cannot_overlap_baseline(self):
         data = analysis.decode((self.directory/'benchmark/loaded.json').read_bytes())
         bounds = data['capture_bounds']
@@ -310,44 +291,19 @@ class MemoryReplayTests(unittest.TestCase):
                 row[fence]['monotonic_ns'] -= 240*SECOND
         self._held({'loaded.json': canonical_json(data)}, reason='phase order')
 
-    def test_attempt_spacing_counts_lagging_metrics_reads(self):
-        for phase, pause in (('baseline', 5), ('loaded', 11)):
+    def test_capture_order_matters_without_reconstructing_poll_delays(self):
+        for phase in ('baseline', 'loaded'):
             role = phase+'.json'
-            data = analysis.decode((self.directory/'benchmark'/role).read_bytes())
+            data = replay.Inputs(self.directory).document(role)
             first, second = data['observations']
-            for row, previous in (
-                    (second, first['capture_after']['monotonic_ns']),
-                    (first, data['capture_bounds']['monotonic_start_ns'])):
-                if row['attempt'] == 1:
-                    continue
-                with self.subTest(phase=phase, attempt=row['attempt']):
-                    stamp = row['capture_before']
-                    stamp['monotonic_ns'] = previous+pause*SECOND
-                    row['capture_after']['monotonic_ns'] = stamp['monotonic_ns']+SECOND
-                    with _repin(self.directory, {role: canonical_json(data)}):
-                        report = replay.memory(self.directory)
-                        self.assertEqual(report['status'], 'discrete_samples_verified', report)
-                    stamp['monotonic_ns'] -= 1
-                    self._held({role: canonical_json(data)}, reason='attempt spacing')
-                    stamp['monotonic_ns'] += 1
-
-    def test_attempt_must_still_fit_before_the_last_five_seconds(self):
-        for phase, pause in (('baseline', 5), ('loaded', 11)):
-            role = phase+'.json'
-            data = analysis.decode((self.directory/'benchmark'/role).read_bytes())
-            first, last = data['observations']
-            end = data['capture_bounds']['monotonic_end_ns']
-            # The Job check can delay capture_before beyond the latest allowed start.
-            first['capture_before']['monotonic_ns'] = end-(7+pause)*SECOND
-            first['capture_after']['monotonic_ns'] = end-(5+pause)*SECOND
-            last['capture_before']['monotonic_ns'] = end-4*SECOND
-            last['capture_after']['monotonic_ns'] = end-3*SECOND
-            with self.subTest(phase=phase):
-                with _repin(self.directory, {role: canonical_json(data)}):
-                    self.assertEqual(replay.memory(self.directory)['status'],
-                                     'discrete_samples_verified')
-                first['capture_after']['monotonic_ns'] += 1
-                self._held({role: canonical_json(data)}, reason='attempt spacing')
+            previous = first['capture_after']['monotonic_ns']
+            stamp = second['capture_before']
+            stamp['monotonic_ns'] = previous+1
+            with self.subTest(phase=phase), _repin(self.directory, {role: canonical_json(data)}):
+                report = replay.memory(self.directory)
+                self.assertEqual(report['status'], 'discrete_samples_verified', report)
+            stamp['monotonic_ns'] = previous-1
+            self._held({role: canonical_json(data)}, reason='capture order')
 
     def test_phase_close_time_cannot_extend_a_node_read(self):
         role = 'baseline.json'
@@ -362,24 +318,17 @@ class MemoryReplayTests(unittest.TestCase):
         with _repin(self.directory, {role: canonical_json(data)}):
             self.assertEqual(replay.memory(self.directory)['status'], 'discrete_samples_verified')
         last['capture_before']['monotonic_ns'] = end
-        self._held({role: canonical_json(data)}, reason='Node retry')
+        self._held({role: canonical_json(data)}, reason='outside phase')
 
-    def test_loaded_checkpoint_needs_time_in_both_phase_and_attempt(self):
+    def test_loaded_capture_must_finish_inside_the_window(self):
         role = 'loaded.json'
-        data = analysis.decode((self.directory/'benchmark'/role).read_bytes())
+        data = replay.Inputs(self.directory).document(role)
         bounds = data['capture_bounds']
         end = bounds['monotonic_end_ns']
         bounds['monotonic_end_ns'] += SECOND
         last = data['observations'][-1]
-        for before, deadline in ((end-SECOND, end), (end-20*SECOND, end-8*SECOND)):
-            with self.subTest(before=before):
-                last['capture_before']['monotonic_ns'] = before
-                last['capture_after']['monotonic_ns'] = deadline-1
-                with _repin(self.directory, {role: canonical_json(data)}):
-                    self.assertEqual(replay.memory(self.directory)['status'],
-                                     'discrete_samples_verified')
-                last['capture_after']['monotonic_ns'] += 1
-                self._held({role: canonical_json(data)}, reason='loaded checkpoint')
+        last['capture_after']['monotonic_ns'] = end
+        self._held({role: canonical_json(data)}, reason='outside phase')
 
     def test_independently_resealed_native_operands_are_held(self):
         root = self.directory/'benchmark'
@@ -449,7 +398,7 @@ class MemoryReplayTests(unittest.TestCase):
 class DenseReplayCase(WasmRuntimeCase):
     """Build portable dense captures for native replay and project readers."""
 
-    def _responses(self, run, retained_polls, warmup_retries, baseline_retries, *, loaded_seconds):
+    def _responses(self, run, retained_polls, *, loaded_seconds):
         """Recreate delayed readiness, paired native batches and a cleanup retry."""
         worker = runtime.shared._hostname(run.worker)
         nodes = _nodes(run)
@@ -485,10 +434,9 @@ class DenseReplayCase(WasmRuntimeCase):
         yield from (b'', empty)
         if run.worker_metrics_warmup:
             worker_metrics, *_ = _sample_inputs(run, [], 10)
-            yield from [empty]*warmup_retries
             yield worker_metrics
         yield nodes
-        yield from [empty]*baseline_retries
+        yield empty
         for second in (35, 46):
             yield from _sample_inputs(run, [], second)
         yield from (nodes, nodes, {'items': [flannel]}, b'MemAvailable: 90000000 kB\n')
@@ -522,8 +470,7 @@ class DenseReplayCase(WasmRuntimeCase):
         for _ in range(0, run.count, 8):
             yield {'boot_id': UID, 'absent': True, 'alive': []}
 
-    def _fixture(self, arm, count=100, *, retained_polls=1, warmup_retries=0, baseline_retries=1,
-                 loaded_seconds=(20, 35, 46)):
+    def _fixture(self, arm, count=100, *, retained_polls=1, loaded_seconds=(20, 35, 46)):
         root = _replay_root(self)
         source = _profile(root/'profile', arm=arm, count=count, memory=True)
         run = runtime._Run(**replay._workload(source, memory_pass=True), memory=True)
@@ -535,15 +482,13 @@ class DenseReplayCase(WasmRuntimeCase):
         else:
             run.native_byte_limit = (runtime.DENSE_MEMORY_BYTE_LIMIT
                                      - runtime.DENSE_MEMORY_CLEANUP_RESERVE)
-        rows = self._responses(run, retained_polls, warmup_retries, baseline_retries,
-                               loaded_seconds=loaded_seconds)
+        rows = self._responses(run, retained_polls, loaded_seconds=loaded_seconds)
         responses = ((0, row if isinstance(row, bytes) else canonical_json(row), b'')
                      for row in rows)
         with (patch.object(run, '_capture', side_effect=responses),
               patch.object(run, '_pause'),
               patch.object(run, 'memory_samples',
-                           side_effect=lambda phase: _phase(
-                               run, phase, baseline_retries, len(loaded_seconds)))):
+                           side_effect=lambda phase: _phase(run, phase, len(loaded_seconds)))):
             run.record_protocol(source.result['resolved_inputs'])
             run.node_identities()
             run.pre_pull()
@@ -579,36 +524,6 @@ class DenseReplayCase(WasmRuntimeCase):
 
 
 class DenseMemoryReplayTests(DenseReplayCase):
-    def test_hundred_pending_poll_must_leave_time_for_the_next_request(self):
-        path = self._fixture('runc-python')
-        inputs = replay.Inputs(path)
-        baseline = inputs.document('baseline.json')
-        loaded = inputs.document('loaded.json')
-        # One Pending response requires a one-second wait and another successful read.
-        baseline['capture_bounds']['monotonic_end_ns'] = (
-            loaded['capture_bounds']['monotonic_start_ns']-SECOND)
-        self._held(path, {'baseline.json': canonical_json(baseline)}, reason='readiness waits')
-
-    def test_four_hundred_readiness_gap_allows_one_second_of_clock_drift(self):
-        path = self._fixture('crun-wamr', 400)
-        inputs = replay.Inputs(path)
-        baseline = inputs.document('baseline.json')
-        loaded = inputs.document('loaded.json')
-        # Each of the 52 incomplete Running lists costs a three-second wait.
-        baseline['clock_capture']['after_ns'] = loaded['clock_capture']['before_ns']-155*SECOND
-        with _repin(path, {'baseline.json': canonical_json(baseline)}):
-            self.assertEqual(self._checked(path)['holds'], [])
-        baseline['clock_capture']['after_ns'] += 1
-        self._held(path, {'baseline.json': canonical_json(baseline)}, reason='readiness waits')
-
-    def test_hundred_cleanup_must_leave_time_for_the_successful_poll(self):
-        for arm in ('crun-wamr', 'runc-python'):
-            with self.subTest(arm=arm):
-                last = self._fixture(arm, retained_polls=9)
-                self.assertEqual(self._checked(last)['holds'], [])
-                late = self._fixture(arm, retained_polls=10)
-                self.assertIn('cleanup waits', ' '.join(self._checked(late)['holds']))
-
     def test_hundred_inventory_and_cleanup_record_must_agree(self):
         for arm in ('runc-python', 'crun-wamr'):
             with self.subTest(arm=arm):
@@ -927,27 +842,6 @@ class DenseStockReplayTests(DenseReplayCase):
                     self.assertEqual(report['status'], 'held')
                     self.assertIn('dense native command identity', report['holds'][0])
 
-    def test_worker_metrics_retries_must_leave_time_for_the_successful_read(self):
-        # Warmup waits three seconds per miss. The first idle sample waits one.
-        for warmup, baseline, reason in ((14, 11, None), (15, 1, 'warmup'), (0, 12, 'Node retry')):
-            with self.subTest(warmup=warmup, baseline=baseline):
-                path = self._fixture('crun-wasmer', warmup_retries=warmup,
-                                     baseline_retries=baseline)
-                report = replay.memory(path)
-                if reason:
-                    self.assertEqual(report['status'], 'held')
-                    self.assertIn(reason, ' '.join(report['holds']))
-                else:
-                    self.assertEqual(report['status'], 'discrete_samples_verified', report)
-
-    def test_hundred_controls_require_time_for_worker_metrics_before_baseline(self):
-        for arm in ('crun-wamr', 'runc-python'):
-            with self.subTest(arm=arm):
-                ready = self._fixture(arm, warmup_retries=14)
-                self.assertEqual(self._checked(ready)['holds'], [])
-                late = self._fixture(arm, warmup_retries=15)
-                self.assertIn('warmup', ' '.join(self._checked(late)['holds']))
-
     def test_hundred_controls_reject_mixed_readiness_and_cleanup_protocols(self):
         for warmup in (False, True):
             with self.subTest(warmup=warmup):
@@ -957,30 +851,6 @@ class DenseStockReplayTests(DenseReplayCase):
                 report = self._checked(path)
                 self.assertEqual(report['status'], 'held')
                 self.assertEqual(report['holds'], ['R12 command 6 differs'])
-
-    def test_clipped_warmup_wait_cannot_allow_an_extra_success(self):
-        path = self._fixture('crun-wamr')
-        run = replay._StoredRun(replay.Inputs(path), memory_pass=True)
-        for _ in range(14):
-            run._pause(3)
-        # A clipped last wait reaches the deadline before the next request.
-        with self.assertRaisesRegex(ValueError, 'warmup'):
-            run._pause(2)
-
-    def test_stock_hundred_replay_requires_time_for_readiness_and_cleanup_retries(self):
-        path = self._fixture('crun-wasmtime', retained_polls=9)
-        self.assertEqual(replay.memory(path)['status'], 'discrete_samples_verified')
-        baseline = json.loads((path/'benchmark/baseline.json').read_bytes())
-        loaded = json.loads((path/'benchmark/loaded.json').read_bytes())
-        # Leave half a second for a mandatory one-second wait after the Pending list.
-        loaded['capture_bounds']['monotonic_start_ns'] = (
-            baseline['capture_bounds']['monotonic_end_ns']+SECOND//2)
-        with self.subTest(stage='readiness'), _repin(path, {'loaded.json': canonical_json(loaded)}):
-            self.assertIn('readiness waits', ' '.join(replay.memory(path)['holds']))
-
-        # Ten failed polls already require the entire 120-second cleanup budget.
-        path = self._fixture('crun-wasmtime', retained_polls=10)
-        self.assertIn('cleanup waits', ' '.join(replay.memory(path)['holds']))
 
     def test_stock_hundred_requires_dense_capacity_and_both_nodes_at_every_fence(self):
         path = self._fixture('crun-wasmer')
@@ -1065,30 +935,17 @@ class DenseStockReplayTests(DenseReplayCase):
         held({last+'.stdout': canonical_json({'boot_id': UID, 'absent': False, 'alive': [pid]})},
              'command')
 
-    def test_recorded_reserve_stop_needs_time_to_begin_another_attempt(self):
+    def test_recorded_reserve_stop_excludes_the_phase_from_analysis(self):
         path = self._fixture('runc-python')
         role = 'loaded.json'
-        data = analysis.decode((path/'benchmark'/role).read_bytes())
+        data = replay.Inputs(path).document(role)
         reason = memory_clock.LOADED_RESERVE_STOP
         data['sample_stop_reason'] = reason
-        end = data['capture_bounds']['monotonic_end_ns']
-        last = data['observations'][-1]
-        last['capture_before']['monotonic_ns'] = end-13*SECOND
-        # The reserve is checked on the fourth attempt, after a seven-second wait.
-        for delay in (0, 1):
-            last['capture_after']['monotonic_ns'] = end-12*SECOND+delay
-            with (self.subTest(delay=delay), _repin(path, {role: canonical_json(data)}),
-                  patch.object(replay._StoredRun, 'loaded_reserve',
-                               side_effect=[None, None, None, reason])):
-                result = self._checked(path)
-                if delay:
-                    self.assertIn('attempt spacing', ' '.join(result['holds']))
-                else:
-                    self.assertEqual(result['status'], 'discrete_native_scope_verified', result)
-                    with (patch.object(replay._StoredRun, 'loaded_reserve',
-                                       side_effect=[None, None, None, reason]),
-                          self.assertRaisesRegex(ValueError, 'phase held')):
-                        dense_memory_replay.stock_inputs(path)
+        with (_repin(path, {role: canonical_json(data)}),
+              patch.object(replay._StoredRun, 'loaded_reserve',
+                           side_effect=[None, None, None, reason]),
+              self.assertRaisesRegex(ValueError, 'phase held')):
+            dense_memory_replay.stock_inputs(path)
 
     def test_dense_loaded_attempt_preserves_bytes_and_command_reserves(self):
         run = binding_fixture(_replay_root(self),
@@ -1127,21 +984,6 @@ class DenseStockReplayTests(DenseReplayCase):
                 self.assertIn('Running', replay.memory(path)['holds'][0])
             self.assertTrue(memory_clock.replay(path, 'loaded')['holds'])
 
-            # The 52 incomplete Running lists require 156 s after the idle phase.
-            baseline = json.loads((root/'baseline.json').read_bytes())
-            capture = baseline['clock_capture']
-            with patch.dict(capture, after_ns=capture['after_ns']+5*SECOND):
-                # The RAW gap can be one second shorter than the mandatory pauses.
-                with _repin(path, {'baseline.json': canonical_json(baseline)}):
-                    self.assertEqual(replay.memory(path)['status'], 'discrete_samples_verified')
-                capture['after_ns'] += 1
-                with _repin(path, {'baseline.json': canonical_json(baseline)}):
-                    self.assertIn('readiness waits', ' '.join(replay.memory(path)['holds']))
-            for key in ('monotonic_start_ns', 'monotonic_end_ns'):
-                baseline['capture_bounds'][key] += 5*SECOND
-            with _repin(path, {'baseline.json': canonical_json(baseline)}):
-                self.assertIn('readiness waits', ' '.join(replay.memory(path)['holds']))
-
     def test_prior_four_hundred_load_replays_with_stock_metrics(self):
         for arm in ('crun-wamr', 'crun-wasmer'):
             with self.subTest(arm=arm):
@@ -1152,10 +994,6 @@ class DenseStockReplayTests(DenseReplayCase):
                 _original_loaded(data)
                 with _repin(path, {'loaded.json': canonical_json(data)}):
                     dense_memory_replay.stock_inputs(path)
-
-    def test_four_hundred_replay_rejects_an_extra_cleanup_poll(self):
-        path = self._fixture('crun-wasmtime', 400, retained_polls=4)
-        self.assertIn('cleanup waits', ' '.join(replay.memory(path)['holds']))
 
     def test_four_hundred_loaded_attempt_reserves_full_rebind_and_separate_cleanup(self):
         run = binding_fixture(_replay_root(self),

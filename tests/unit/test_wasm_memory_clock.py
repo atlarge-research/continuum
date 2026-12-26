@@ -108,11 +108,18 @@ def sealed_memory_bundle(root, phase, fault, contract=None, *, arm='runc-python'
             pod_rows['pod-0']['timestamp'] = '2026-11-26T00:00:34Z'
         free = 'Mem: 1000 200 500 0 300 700\n'
         meminfo = 'MemTotal: 1000 kB\nMemFree: 500 kB\nMemAvailable: 700 kB\n'
+        native_pods = list(pod_rows.values())
+        if fault == 'duplicate':
+            native_pods.append(native_pods[0])
+        if fault == 'missing':
+            native_pods.pop()
+        if fault == 'unrelated':
+            native_pods.append({'metadata': {'name': 'other'}})
         raw_commands = {}
         native = (
             ('node', 1, mc.KUBE+['get', '--raw', mc.METRICS_NODE], {'items': [node]}),
             ('pods', 1, mc.KUBE+['get', '--raw', mc.METRICS_PODS],
-             {'items': list(pod_rows.values())}),
+             {'items': native_pods}),
             ('free', 2, list(mc.FREE), free.encode()),
             ('meminfo', 2, list(mc.MEMINFO), meminfo.encode()),
         )
@@ -239,6 +246,15 @@ class WasmMemoryClockTests(unittest.TestCase):
                 report = mc.replay(root, 'loaded')
                 self.assertEqual(report['status'], 'held')
                 self.assertTrue(report['holds'])
+
+    def test_metrics_require_each_selected_pod_once(self):
+        """Other workloads may share the namespace but cannot replace our Pods."""
+        for fault in ('duplicate', 'missing', 'unrelated'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                sealed_memory_bundle(root, 'loaded', fault)
+                report = mc.replay(root, 'loaded')
+                self.assertEqual(bool(report['holds']), fault != 'unrelated', report)
 
     def test_loaded_population_must_match_running_and_runtime_proof(self):
         """Hold when other role bytes disagree with UID-less Metrics responses."""

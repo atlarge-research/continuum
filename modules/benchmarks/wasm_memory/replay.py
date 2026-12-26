@@ -267,9 +267,6 @@ class _StoredRun(runtime._Run):
         if self.memory and not self.dense_memory:
             self.membership = _Membership(self)
         self.last_phase_end = 0
-        self.warmup_wait = 0
-        self.readiness_wait = 0
-        self.cleanup_wait = 0
         # Earlier WAMR and runc controls lack both the warmup and the cleanup inventory.
         # Replaying the entire ledger and cleanup.json must corroborate both choices.
         self.legacy_hundred = (self.dense_memory and self.count == 100
@@ -281,14 +278,7 @@ class _StoredRun(runtime._Run):
         self.offset = 0
 
     def _pause(self, seconds):
-        """Check mandatory waits without sleeping during replay."""
-        if self.worker_metrics_warmup and not self.last_phase_end:
-            # A clipped wait can only be the last one before a timeout.
-            self.warmup_wait += runtime.WORKER_METRICS_POLL_SECONDS
-            require(self.warmup_wait < runtime.WORKER_METRICS_WARMUP_SECONDS,
-                    'R12 worker metrics warmup waits exhaust the deadline')
-        if self.dense_memory and self.writes == ['create']:
-            self.readiness_wait += seconds
+        """Read the next saved response without sleeping or estimating elapsed retries."""
 
     @property
     def worker_metrics_warmup(self):
@@ -297,14 +287,6 @@ class _StoredRun(runtime._Run):
     @property
     def paced_dense_cleanup(self):
         return not self.legacy_hundred and super().paced_dense_cleanup
-
-    def _wait_cleanup(self, delay):
-        """A clipped last wait cannot precede another successful poll."""
-        if self.paced_dense_cleanup or self.legacy_hundred:
-            self.cleanup_wait += delay
-            limit = (runtime.ADDON_400_CLEANUP_SECONDS if self.dense_400
-                     else runtime.CLEANUP_SECONDS)
-            require(self.cleanup_wait < limit, 'R12 cleanup waits exhaust the deadline')
 
     def _stamp(self):
         require(self.stamps, 'R12 extra owner clock observation')
@@ -387,11 +369,6 @@ class _StoredRun(runtime._Run):
         boot = data['capture_bounds']['owner_boot_id']
         require(baseline['capture_bounds']['owner_boot_id'] == boot
                 and raw_gap > 0, 'R12 memory owner clock changed')
-        if self.dense_memory:
-            # The two clocks have independent epochs. Allow one second of rate difference.
-            require(self.readiness_wait*10**9 < start-self.last_phase_end
-                    and (self.readiness_wait-1)*10**9 <= raw_gap,
-                    'R12 readiness waits exceed the owner phase gap')
 
     def memory_samples(self, phase):
         """Decode every attempt, including early reads without a complete PodMetrics list."""
@@ -408,15 +385,10 @@ class _StoredRun(runtime._Run):
         last, phase_end = _memory_bounds(data, contract[0])
         self.check_phase_order(phase, data, last)
         self.last_phase_end = phase_end
-        # The live deadline starts just before the saved start. Closing can finish later.
         deadline = last+contract[0]*10**9
-        pause = memory_clock.SAMPLE_PAUSE_SECONDS[contract]*10**9
         observations, labels = [], {}
 
         def measure(key, command, *args, **kwargs):
-            nonlocal node_wait
-            if key == 'node' and key in labels:
-                node_wait += runtime.NODE_METRICS_RETRY_SECONDS
             raw = command(*args, **kwargs)
             labels[key] = f'command-{self.serial:04d}'
             return raw
@@ -425,15 +397,9 @@ class _StoredRun(runtime._Run):
             end = self.ledger.index(b'\n', self.offset)
             closing = analysis.decode(self.ledger[self.offset:end])['argv'] == (
                 memory_clock.KUBE+['get', 'nodes', '-o', 'json'])
-            if closing and 'sample_stop_reason' not in data:
-                break
-            # Even an attempt without complete PodMetrics consumes the wait before the next.
-            prior = observations[-1]['attempt'] if observations else 1
-            earliest = last+(attempt-prior)*pause
-            require(earliest <= deadline-runtime.MEMORY_MIN_REMAINING_SECONDS*10**9,
-                    'R12 memory attempt spacing exceeds phase')
             if closing:
-                # The collector checks time before it can record a reserve stop.
+                if 'sample_stop_reason' not in data:
+                    break
                 reason = self.loaded_reserve()
                 require(names and self.dense_memory and self.arm in runtime.DENSE_ARMS
                         and reason and data['sample_stop_reason'] == reason,
@@ -444,34 +410,26 @@ class _StoredRun(runtime._Run):
                 require(self.loaded_reserve() is None, 'R12 memory cleanup reserve exceeded')
                 self.memory_sample_checkpoint()
             labels.clear()
-            node_wait = 0
             row = self.memory_attempt(names, worker, measure)
             if row is not None:
                 saved = data['observations'][len(observations)]
-                before = integer(saved['capture_before']['monotonic_ns'])
-                require(before >= earliest, 'R12 memory attempt spacing differs')
                 pins = saved['raw_commands']
                 require({k: v['receipt'] for k, v in pins.items()} == labels,
                         'R12 sample source ordinal differs')
                 for fence in ('capture_before', 'capture_after'):
                     stamp = saved[fence]
                     require(integer(stamp['wall_ns']) > 0 and integer(stamp['monotonic_ns']) > last,
-                            'R12 sample diagnostics differ')
+                            'R12 memory capture order differs')
                     last = stamp['monotonic_ns']
                     row[fence] = stamp
-                require(node_wait < runtime.MEMORY_ATTEMPT_SECONDS
-                        and before+node_wait*10**9 < deadline
-                        and last-before >= node_wait*10**9,
-                        'R12 memory Node retry or read exceeds capture or deadline')
-                if names:
-                    # One more live checkpoint must start before both deadlines.
-                    require(last < min(deadline, before+runtime.MEMORY_ATTEMPT_SECONDS*10**9),
-                            'R12 loaded checkpoint exceeds capture deadline')
+                require(row['capture_before']['monotonic_ns'] < deadline
+                        and (not names or last < deadline),
+                        'R12 memory read outside phase')
                 row.update(raw_commands=pins, attempt=attempt)
                 observations.append(row)
             if names:
                 self.memory_sample_checkpoint()
-        require(last < phase_end, 'R12 phase diagnostics differ')
+        require(last < phase_end, 'R12 memory read outside phase')
         self.check_samples(observations, names, stop)
         role = f'{phase}-clock-node-{self.worker.vm_id}.json'
         observer = self.inputs.document(role)

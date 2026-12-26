@@ -6,6 +6,7 @@ import time
 
 from modules.benchmarks import result_bundle
 from modules.benchmarks.empty import clock
+from modules.benchmarks.wasm_memory import memory_operands
 from modules.benchmarks.wasm_memory.descriptor import WARMUP_MEMORY_ARMS, memory_densities
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from modules.benchmarks import analysis
@@ -128,12 +129,15 @@ def _native_observation(read, log, observation, routes, previous):
 
 def _exact_metrics(raw, rows, *, namespace):
     """Rebind each projected Metrics row to the unique matching native source."""
-    records = analysis.decode(raw)['items']
-    for name, row in rows.items():
-        selected, = [item for item in records if item['metadata']['name'] == name]
-        analysis.require(selected == row and (not namespace
-                         or row['metadata']['namespace'] == namespace),
-                         'R12 copied Metrics row differs from native')
+    selected = {}
+    for record in analysis.decode(raw)['items']:
+        name = record['metadata']['name']
+        if name in rows:
+            analysis.require(name not in selected and (namespace is None
+                             or record['metadata']['namespace'] == namespace),
+                             'R12 duplicate or misplaced Metrics row')
+            selected[name] = record
+    analysis.require(selected == rows, 'R12 copied Metrics row differs from native')
 
 
 def _enclosed_metric(row, observer, phase_start, read_end):
@@ -348,14 +352,10 @@ def _replay_observations(read, log, observations, routes, context, *, report, su
                          and raw['free'].decode('ascii') == row['free_raw']
                          and raw['meminfo'].decode('ascii') == row['meminfo_raw'],
                          'R12 paired Linux read or memory phase fence differs')
-        fields, = (line.split()[1:] for line in row['free_raw'].splitlines()
-                   if line.startswith('Mem:'))
-        analysis.require(len(fields) == 6 and all(value.isdecimal() for value in fields)
-                         and analysis.integer(row['free_memory_bytes']) == int(fields[2]),
+        analysis.require(memory_operands.free_bytes(row['free_raw'])['free']
+                         == analysis.integer(row['free_memory_bytes']),
                          'R12 native Linux free memory differs')
-        for key in ('MemTotal', 'MemFree', 'MemAvailable'):
-            analysis.require(len(re.findall(r'^'+key+r':\s+[0-9]+ kB$', row['meminfo_raw'],
-                                            re.MULTILINE)) == 1, 'R12 native meminfo differs')
+        memory_operands.meminfo_fields(row['meminfo_raw'])
         node = row['node_metrics']
         _exact_metrics(raw['node'], {worker: node}, namespace=None)
         _exact_metrics(raw['pods'], row['pod_metrics'], namespace='default')

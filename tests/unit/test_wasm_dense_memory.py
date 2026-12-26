@@ -328,8 +328,9 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
             names = ''.join(f'pod/{run.name}-{number:05}\n' for number in range(400)).encode()
             with (patch.object(run, 'memory_job') as liveness,
                   patch.object(run, 'kube', side_effect=[names[:0], names]) as query,
-                  patch.object(runtime.time, 'sleep')):
+                  patch.object(runtime.time, 'sleep') as pause):
                 run.wait_dense_400(created, 100)
+            pause.assert_called_once_with(3)
             self.assertEqual(liveness.call_count, 2)
             self.assertEqual(query.call_args.args[4:], ('--field-selector=status.phase=Running',
                                                         '-o', 'name'))
