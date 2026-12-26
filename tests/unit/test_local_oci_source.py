@@ -14,7 +14,7 @@ from unittest import mock
 from input.configuration.image_requirements import ImageDeclaration, external_tls_authority
 from input.configuration.descriptor_discovery import resolve_image_pins
 from infrastructure import pinned_image_registry as registry
-from infrastructure import local_oci_source
+from infrastructure import local_oci_source, oci_image_archive
 from tests.unit.test_classification_image_inputs import oci_archive
 
 
@@ -36,15 +36,38 @@ class LocalOciSourceTests(unittest.TestCase):
             ImageDeclaration("benchmark.stage:test", "publisher", source, source,
                              (1,), "linux/amd64", config)
 
-    def test_local_archive_manifest_reads_verified_private_layout(self):
+    def test_local_archive_preserves_only_the_verified_layout(self):
         with tempfile.TemporaryDirectory() as directory:
             archive = Path(directory) / "image.oci.tar"
-            leaf, config, _ = oci_archive(archive)
-            source = f"oci-archive:{archive}@{leaf}"
+            leaf, config, _ = oci_archive(archive, nested=True, attestation=True)
+            scratch = Path(directory) / "snapshot"
+            layout, verified = local_oci_source.freeze_archive(archive, scratch)
+            self.assertEqual(verified, oci_image_archive.verify_oci_archive(archive))
+            self.assertEqual(verified["manifest_digest"], leaf)
+            self.assertEqual(verified["config_digest"], config)
+            with tarfile.open(archive, "r:") as source:
+                files = [item for item in source if item.isfile()]
+                self.assertCountEqual(
+                    [path for path in scratch.rglob("*") if path.is_file()],
+                    [layout / item.name for item in files],
+                )
+                for item in files:
+                    with source.extractfile(item) as stream:
+                        self.assertEqual((layout / item.name).read_bytes(), stream.read())
+
+    def test_failed_freeze_removes_partial_layout_before_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "image.oci.tar"
+            leaf, _, _ = oci_archive(archive, wrong_diff=True)
             transport = registry.RegctlTransport(Path("/unused"))
             transport._directory = tempfile.TemporaryDirectory()
             try:
-                manifest = transport.source_manifest(source)
+                with self.assertRaisesRegex(ValueError, "diff_id"):
+                    transport.source_manifest(f"oci-archive:{archive}@{leaf}")
+                self.assertFalse(transport._local_archives)
+                self.assertFalse(list(Path(transport._directory.name).iterdir()))
+                leaf, config, _ = oci_archive(archive)
+                manifest = transport.source_manifest(f"oci-archive:{archive}@{leaf}")
                 self.assertEqual(registry.oci.verify_leaf_manifest(manifest, leaf).config.digest,
                                  config)
             finally:

@@ -2,10 +2,7 @@
 
 import os
 from pathlib import Path
-import re
-import shutil
 import stat
-import tarfile
 
 from .oci_image_archive import MAX_ARCHIVE, verify_oci_archive
 
@@ -49,18 +46,7 @@ def freeze_archive(source: Path, destination: Path):
     finally:
         os.close(parent_fd)
 
-    verified = verify_oci_archive(snapshot)
     layout = destination / "layout"
-    (layout / "blobs" / "sha256").mkdir(mode=0o700, parents=True)
-    with tarfile.open(snapshot, "r:") as archive:
-        for member in archive:
-            # Directory records never choose filesystem paths or permissions.
-            if member.isdir():
-                continue
-            if not member.isfile() or (member.name not in {"index.json", "oci-layout"}
-                                      and not re.fullmatch(r"blobs/sha256/[0-9a-f]{64}",
-                                                           member.name)):
-                raise ValueError("Unexpected OCI materialization member")
-            with archive.extractfile(member) as stream, (layout / member.name).open("xb") as out:
-                shutil.copyfileobj(stream, out, 1024**2)
+    verified = verify_oci_archive(snapshot, layout=layout)
+    snapshot.unlink()
     return layout, verified

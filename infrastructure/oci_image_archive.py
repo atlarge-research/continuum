@@ -2,16 +2,16 @@
 # Exact bounds deliberately reject bool values.
 # pylint: disable=unidiomatic-typecheck
 
+from contextlib import nullcontext
 import gzip
 import hashlib
 import json
 import re
 import tarfile
 
-from .oci_image_identity import verify_leaf, verify_leaf_manifest
+from .oci_image_identity import verify_leaf_config, verify_leaf_manifest
 
 MAX_ARCHIVE = 512 * 1024**2
-_MAX_ARCHIVE = MAX_ARCHIVE
 _MAX_UNCOMPRESSED = 3 * 1024**3
 _INDEX = "application/vnd.oci.image.index.v1+json"
 _MANIFEST = "application/vnd.oci.image.manifest.v1+json"
@@ -30,39 +30,57 @@ def _unique(pairs):
     return result
 
 
-def verify_oci_archive(path, *, max_expanded_bytes=_MAX_UNCOMPRESSED):
-    """Authenticate OCI bytes and streamed ordered layer diff IDs without extracting files."""
+def _verify_blob(archive, member, layout):
+    hashed = hashlib.sha256()
+    target = (layout / member.name).open("xb") if layout is not None else nullcontext()
+    with target as output, archive.extractfile(member) as stream:
+        while chunk := stream.read(1024**2):
+            hashed.update(chunk)
+            if output is not None:
+                output.write(chunk)
+    if hashed.hexdigest() != member.name.rsplit("/", 1)[1]:
+        raise ValueError("OCI compressed/blob SHA-256 differs")
+
+
+def _verified_members(archive, layout):
+    if layout is not None:
+        layout.mkdir(mode=0o700)
+        (layout / "blobs" / "sha256").mkdir(mode=0o700, parents=True)
+    members = {}
+    seen_names = set()
+    declared_bytes = 0
+    for member in archive:
+        if len(seen_names) >= 4096 or member.name in seen_names:
+            raise ValueError("Too many or duplicate OCI members")
+        seen_names.add(member.name)
+        if member.isdir():
+            continue
+        declared_bytes += member.size
+        if (not member.isfile() or member.issparse() or member.size < 0
+            or declared_bytes > MAX_ARCHIVE):
+            raise ValueError("Invalid OCI member")
+        if member.name not in {"index.json", "oci-layout"} and not re.fullmatch(
+            r"blobs/sha256/[0-9a-f]{64}", member.name,
+        ):
+            raise ValueError("Unexpected OCI member path")
+        members[member.name] = member
+        if member.name.startswith("blobs/"):
+            _verify_blob(archive, member, layout)
+    return members
+
+
+def verify_oci_archive(path, *, max_expanded_bytes=_MAX_UNCOMPRESSED, layout=None):
+    """Verify an export and optionally stream its exact bytes to a new private layout.
+
+    The caller owns scratch cleanup and must only use the layout after successful return.
+    """
     if (type(max_expanded_bytes) is not int
         or not 1 <= max_expanded_bytes <= _MAX_UNCOMPRESSED):
         raise ValueError("Expanded OCI limit must be a positive integer at most 3 GiB")
-    if path.stat().st_size > _MAX_ARCHIVE:
+    if path.stat().st_size > MAX_ARCHIVE:
         raise ValueError("OCI archive exceeds its fixed budget")
     with tarfile.open(path, "r:") as archive:
-        members = {}
-        seen_names = set()
-        declared_bytes = 0
-        for member in archive:
-            if len(seen_names) >= 4096 or member.name in seen_names:
-                raise ValueError("Too many or duplicate OCI members")
-            seen_names.add(member.name)
-            if member.isdir():
-                continue
-            declared_bytes += member.size
-            if (not member.isfile() or member.issparse() or member.size < 0
-                or declared_bytes > _MAX_ARCHIVE):
-                raise ValueError("Invalid OCI member")
-            if member.name not in {"index.json", "oci-layout"} and not re.fullmatch(
-                r"blobs/sha256/[0-9a-f]{64}", member.name,
-            ):
-                raise ValueError("Unexpected OCI member path")
-            members[member.name] = member
-            if member.name.startswith("blobs/"):
-                hashed = hashlib.sha256()
-                with archive.extractfile(member) as stream:
-                    while chunk := stream.read(1024**2):
-                        hashed.update(chunk)
-                if hashed.hexdigest() != member.name.rsplit("/", 1)[1]:
-                    raise ValueError("OCI compressed/blob SHA-256 differs")
+        members = _verified_members(archive, layout)
 
         def read(name, limit=2 * 1024**2):
             member = members[name]
@@ -82,7 +100,8 @@ def verify_oci_archive(path, *, max_expanded_bytes=_MAX_UNCOMPRESSED):
             return json.loads(raw, object_pairs_hook=_unique)
 
         index_raw = read("index.json")
-        if obj(read("oci-layout")) != {"imageLayoutVersion": "1.0.0"}:
+        layout_raw = read("oci-layout")
+        if obj(layout_raw) != {"imageLayoutVersion": "1.0.0"}:
             raise ValueError("Unsupported OCI layout")
         runnable, attestations, seen = [], [], set()
 
@@ -123,7 +142,7 @@ def verify_oci_archive(path, *, max_expanded_bytes=_MAX_UNCOMPRESSED):
                         manifest = verify_leaf_manifest(raw, digest)
                         config_raw = blob({"digest": manifest.config.digest,
                                            "size": manifest.config.size})
-                        identity = verify_leaf(raw, config_raw, digest, "linux/amd64")
+                        identity = verify_leaf_config(manifest, config_raw, "linux/amd64")
                         runnable.append((identity, obj(config_raw)))
                 else:
                     raise ValueError("Unexpected OCI descriptor type")
@@ -158,6 +177,10 @@ def verify_oci_archive(path, *, max_expanded_bytes=_MAX_UNCOMPRESSED):
             if actual != diff_id:
                 raise ValueError("Uncompressed ordered layer diff_id differs")
             layers.append({"digest": layer.digest, "size": layer.size, "verified_diff_id": actual})
+    if layout is not None:
+        for name, data in (("oci-layout", layout_raw), ("index.json", index_raw)):
+            with (layout / name).open("xb") as output:
+                output.write(data)
     return {"index_digest": "sha256:" + _sha(index_raw),
             "manifest_digest": identity.manifest_digest, "config_digest": identity.config_digest,
             "layers": layers, "attestations": attestations}
