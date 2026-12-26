@@ -1858,10 +1858,8 @@ def _pinned_os_image(config, machines, image, runner):
 
 def validate_canonical_base_install(config, machines, base_installer):
     """Reject incomplete recipes or a missing scoped installer before host effects."""
-    if "qemu_base_recipes" not in config:
-        return
     names = [name for machine in machines for name in machine.base_names]
-    recipes = config["qemu_base_recipes"]
+    recipes = config.get("qemu_base_recipes")
     if not isinstance(recipes, Mapping) or len(set(names)) != len(names) or set(recipes) != set(names):
         raise ValueError("Canonical QEMU base recipes must cover the exact base slots")
     if config.get("prefetch_image_requirements") != []:
@@ -2079,19 +2077,13 @@ def _verify_base_bindings(config, owner, before, expected):
 
 
 def base_image(config, machines, runner=None, *, base_installer=None):
-    """Check if a base image already exists, and if not create the image
-
-    Args:
-        config (dict): Parsed configuration
-        machines (list(Machine object)): List of machine objects representing physical machines
-        runner (AnsibleRunner, optional): Shared runner instance for playbook execution.
-        base_installer: Scoped callback receiving owner, name, IP and the exact BaseRecipe.
-    """
+    """Refresh each owner's bases under the same pinned SSH policy as workload guests."""
     validate_canonical_base_install(config, machines, base_installer)
-    pinned = config.get("ssh_pinned_host_keys", False)
+    if not config.get("ssh_pinned_host_keys"):
+        raise ValueError("QEMU base preparation requires pinned SSH trust")
     if runner is None:
         runner = ansible.AnsibleRunner(config, machines)
-    replay_slots = [recipe for recipe in config.get('qemu_base_recipes', {}).values()
+    replay_slots = [recipe for recipe in config["qemu_base_recipes"].values()
                     if recipe.variables.get('continuum_enable_mahimahi', False)]
     if replay_slots:
         cache = str(Path(config['infrastructure']['base_path'])/'.continuum/mahimahi')
@@ -2102,46 +2094,31 @@ def base_image(config, machines, runner=None, *, base_installer=None):
             raise ValueError('Canonical replay source preparation requires core-bound cache paths')
         runner.run_playbook('playbooks/infrastructure/qemu_prepare_replay_source.yml',
                             inventory='machine', extra_vars=inputs)
-    if pinned and len(machines) > 1:
-        for owner in machines:
-            _prepare_base_images(config, (owner,), runner, base_installer=base_installer)
-        return
-    _prepare_base_images(config, machines, runner, base_installer=base_installer)
+    for owner in machines:
+        _prepare_base_images(config, owner, runner, base_installer=base_installer)
 
 
-def _prepare_base_images(config, machines, runner, *, base_installer):
-    """Prepare an admitted owner subset with the original coordinator's runner."""
-    pinned = config.get('ssh_pinned_host_keys', False)
-
-    logging.info("Check if new base image(s) needs to be created")
-
+def _prepare_base_images(config, owner, runner, *, base_installer):
+    """Check and publish only this owner's slots using the coordinator's runner."""
+    machines = (owner,)
+    addresses = dict(zip(owner.base_names, owner.base_ips, strict=True))
     timezone = _controller_timezone()
-    expected_by_slot = None
-    if "qemu_base_recipes" in config:
-        expected_by_slot = {
-            name: _expected_base_image_metadata(config, machines, name, timezone=timezone)
-            for machine in machines for name in machine.base_names
-        }
-        rebuild_names, selected_entries = _select_base_image_rebuilds(
-            config, machines, timezone=timezone, expected_by_slot=expected_by_slot,
-        )
-    else:
-        rebuild_names, selected_entries = _select_base_image_rebuilds(
-            config, machines, timezone=timezone,
-        )
-    if pinned:
-        owner = machines[0]
-        selected_names = {name for _, name, _, _ in selected_entries}
-        cached = set(owner.base_names) - selected_names
-        _remove_seed_yaml(config, cached, owner)
-        _retire_seed_trust(config, {
-            ip for name, ip in zip(owner.base_names, owner.base_ips) if name in cached
-        })
+    expected_by_slot = {
+        name: _expected_base_image_metadata(config, machines, name, timezone=timezone)
+        for name in owner.base_names
+    }
+    rebuild_names, selected_entries = _select_base_image_rebuilds(
+        config, machines, timezone=timezone, expected_by_slot=expected_by_slot,
+    )
+    selected = [name for _, name, _, _ in selected_entries]
+    cached = set(owner.base_names) - set(selected)
+    _remove_seed_yaml(config, cached, owner)
+    _retire_seed_trust(config, {addresses[name] for name in cached})
     if not rebuild_names:
         logging.info("Base image(s) are all already present")
         return
 
-    before = set(_domain_uuids(config, machines[0])) if pinned else None
+    before = set(_domain_uuids(config, owner))
     logging.info("Create base image set via qemu_prepare_base.yml")
     runner.run_playbook(
         "playbooks/infrastructure/qemu_prepare_base.yml",
@@ -2155,23 +2132,18 @@ def _prepare_base_images(config, machines, runner, *, base_installer):
                if config["infrastructure"].get("guest_release", "20.04") != "20.04" else {}),
         },
     )
-    if pinned:
-        for owner in machines:
-            _remove_seed_yaml(config, [name for selected, name, _, _ in selected_entries
-                                      if selected is owner], owner)
+    _remove_seed_yaml(config, selected, owner)
 
-    base_ips = []
-    for machine, raw_base_name, _normalized_name, _invalid_reason in selected_entries:
-        base_ip = machine.base_ips[machine.base_names.index(raw_base_name)]
+    for name in selected:
         path = os.path.join(
             config["infrastructure"]["base_path"],
             ".continuum",
-            "domain_%s.xml" % (raw_base_name,),
+            f"domain_{name}.xml",
         )
         command = ["virsh", "--connect", "qemu:///system", "create", path]
         output = _single_process_result(
-            _owner_process(machine, config, command),
-            "base VM launch on %s" % (machine.name,),
+            _owner_process(owner, config, command),
+            "base VM launch on %s" % owner.name,
         )
         # virsh adds presentation blank lines; cache-helper responses remain strict.
         launch_output = (
@@ -2185,51 +2157,28 @@ def _prepare_base_images(config, machines, runner, *, base_installer):
             or " created from " not in launch_output[0]
         ):
             raise RuntimeError(
-                "Base VM launch on %s returned an invalid response: %r" % (machine.name, output)
+                "Base VM launch on %s returned an invalid response: %r" % (owner.name, output)
             )
-        base_ips.append(base_ip)
 
-    if pinned:
-        bound, problems = bind_new_domains(config, machines[0], before)
-        base_bindings = {domain.name: domain for domain in bound}
-        if problems or set(base_bindings) != {name for _, name, _, _ in selected_entries}:
-            raise RuntimeError("Cannot bind the exact QEMU base domains before SSH")
-        deadline = time.monotonic() + 600
-        for owner, name, _, _ in selected_entries:
-            verify_pinned_guest(
-                config, owner, name, owner.base_ips[owner.base_names.index(name)],
-                deadline=deadline, wait_for_boot=True,
-            )
-    else:
-        from infrastructure import infrastructure  # pylint: disable=import-outside-toplevel
-        infrastructure.add_ssh(config, machines, base=base_ips)
-        deadline = time.monotonic() + 600
-        for (_, name, _, _), ip in zip(selected_entries, base_ips):
-            _wait_for_cloud_init(config, machines[0], name, ip, deadline)
+    bound, problems = bind_new_domains(config, owner, before)
+    base_bindings = {domain.name: domain for domain in bound}
+    if problems or set(base_bindings) != set(selected):
+        raise RuntimeError("Cannot bind the exact QEMU base domains before SSH")
+    deadline = time.monotonic() + 600
+    for name in selected:
+        verify_pinned_guest(config, owner, name, addresses[name], deadline=deadline,
+                            wait_for_boot=True)
 
-    # Install software concurrently (infra_only won't get anything installed)
-    if expected_by_slot is not None:
-        _verify_canonical_base_snapshot(config, machines, selected_entries, timezone,
-                                        expected_by_slot)
-        _install_canonical_base_recipes(
-            config, selected_entries, base_installer,
-            before=before, bound=bound if pinned else (),
-        )
-    else:
-        playbooks = _base_install_playbooks_for_base_names(config, machines, rebuild_names)
-        if playbooks:
-            logging.info("Install software in the base VMs")
-            runner.run_playbooks(playbooks, inventory="vms")
-
-    # Install common infrastructure software (netperf + optional Mahimahi)
-    if pinned:
-        _verify_base_bindings(config, machines[0], before, bound)
+    _verify_canonical_base_snapshot(config, machines, selected_entries, timezone, expected_by_slot)
+    _install_canonical_base_recipes(
+        config, selected_entries, base_installer, before=before, bound=bound,
+    )
+    _verify_base_bindings(config, owner, before, bound)
     common_playbook = "playbooks/infrastructure/common_base_install.yml"
-    common_names = []
-    for _, name, _, _ in selected_entries:
-        recipe = _canonical_base_recipe(config, name)
-        if recipe is None or common_playbook not in recipe.playbooks:
-            common_names.append(name)
+    common_names = [
+        name for name in selected
+        if common_playbook not in _canonical_base_recipe(config, name).playbooks
+    ]
     if common_names:
         runner.run_playbook(
             common_playbook,
@@ -2240,24 +2189,10 @@ def _prepare_base_images(config, machines, runner, *, base_installer):
             },
         )
 
-    if expected_by_slot is None:
-        from infrastructure import image_registry  # pylint: disable=import-outside-toplevel
-        if image_registry.has_prefetch_requirements(config):
-            docker_base_names = image_registry.qemu_preload_base_names(config, rebuild_names)
-            image_registry.docker_pull(config, machines, docker_base_names)
-
     # Reuse the exact timezone resolved before cache invalidation.
     command = ["sudo", "ln", "-sf", timezone, "/etc/localtime"]
-    sshs = []
-    for machine in machines:
-        for ip, name in zip(machine.base_ips, machine.base_names):
-            name_r = orchestration_schema.normalized_base_name(name)
-            if name_r in rebuild_names:
-                ssh = "%s@%s" % (orchestration_schema.guest_login_name(name), ip)
-                sshs.append(ssh)
-
-    results = machines[0].process(config, command, ssh=sshs)
-
+    sshs = [f"{orchestration_schema.guest_login_name(name)}@{addresses[name]}" for name in selected]
+    results = owner.process(config, command, ssh=sshs)
     results = _validated_process_results(results, len(sshs), "base VM timezone update")
     for output, error in results:
         if output:
@@ -2267,55 +2202,34 @@ def _prepare_base_images(config, machines, runner, *, base_installer):
             logging.error("Could not set VM timezone: %s", "".join(error))
             sys.exit(1)
 
-    # Clean the VM
-    if pinned:
-        transient = set(_domain_uuids(config, machines[0], "--transient"))
-        for owner, name, _, _ in selected_entries:
-            binding = base_bindings[name]
-            if _inspect_local_domain(config, owner, binding.uuid, transient) != binding:
-                raise RuntimeError(f"QEMU base identity changed before sealing {name}")
-            _seal_pinned_base(config, owner, name, owner.base_ips[owner.base_names.index(name)])
-    else:
-        for command in (["sudo", "cloud-init", "clean"],
-                        ["sudo", "rm", "-f", "--", "/etc/netplan/50-cloud-init.yaml"]):
-            results = machines[0].process(config, command, ssh=sshs)
-            results = _validated_process_results(results, len(sshs), "base VM cloud-init cleanup")
-            for output, error in results:
-                ansible.check_output((output, error))
+    transient = set(_domain_uuids(config, owner, "--transient"))
+    for name in selected:
+        binding = base_bindings[name]
+        if _inspect_local_domain(config, owner, binding.uuid, transient) != binding:
+            raise RuntimeError(f"QEMU base identity changed before sealing {name}")
+        _seal_pinned_base(config, owner, name, addresses[name])
 
-    for machine, raw_base_name, _normalized_name, _invalid_reason in selected_entries:
-        target = base_bindings[raw_base_name].uuid if pinned else raw_base_name
-        command = ["virsh", "--connect", "qemu:///system", "shutdown", target]
+    for name in selected:
+        command = ["virsh", "--connect", "qemu:///system", "shutdown", base_bindings[name].uuid]
         output = _single_process_result(
-            _owner_process(machine, config, command),
-            "base VM shutdown on %s" % (machine.name,),
+            _owner_process(owner, config, command),
+            "base VM shutdown on %s" % owner.name,
         )
         # Success prose varies by virsh version/locale; confirm actual state below.
         if not all(isinstance(line, str) for line in output):
             raise RuntimeError(
-                "Base VM shutdown on %s returned an invalid response: %r" % (machine.name, output)
+                "Base VM shutdown on %s returned an invalid response: %r" % (owner.name, output)
             )
 
     _confirm_base_vms_stopped(config, selected_entries)
-    if pinned:
-        if {domain.uuid for domain in bound}.intersection(_domain_uuids(config, machines[0])):
-            raise RuntimeError("A pinned QEMU base domain survived shutdown")
-        _retire_base_seeds(config, selected_entries)
-
-    if expected_by_slot is not None:
-        _verify_canonical_base_snapshot(config, machines, selected_entries, timezone,
-                                        expected_by_slot)
-    for machine, raw_base_name, _normalized_name, _invalid_reason in selected_entries:
-        marker_options = (
-            {"expected": expected_by_slot[raw_base_name]} if expected_by_slot is not None else {}
-        )
+    if {domain.uuid for domain in bound}.intersection(_domain_uuids(config, owner)):
+        raise RuntimeError("A pinned QEMU base domain survived shutdown")
+    _retire_base_seeds(config, selected_entries)
+    _verify_canonical_base_snapshot(config, machines, selected_entries, timezone, expected_by_slot)
+    for name in selected:
         _write_base_image_metadata(
-            config,
-            machines,
-            raw_base_name,
-            machine=machine,
-            timezone=timezone,
-            **marker_options,
+            config, machines, name, machine=owner, timezone=timezone,
+            expected=expected_by_slot[name],
         )
 
 

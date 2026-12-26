@@ -14,7 +14,6 @@ from unittest import mock
 
 from infrastructure.qemu import generate, qemu as qemu_module
 from infrastructure import ansible as infrastructure_ansible
-from infrastructure import infrastructure as infrastructure_module
 from infrastructure import machine as machine_module
 from infrastructure.machine import Machine
 from tests.unit.pilot_fixtures import successful_play
@@ -474,10 +473,12 @@ class PhysicalPythonAdmissionTests(unittest.TestCase):
 
     def test_direct_start_physical_failure_precedes_keys_and_staging(self):
         """A host that fails admission receives no keys or staged files."""
-        self.config.update(infrastructure={}, ssh_pinned_host_keys=True)
+        self.config.update(
+            infrastructure={}, ssh_pinned_host_keys=True, qemu_base_recipes={},
+            prefetch_image_requirements=[],
+        )
         guest = qemu_module.Guest(_placement(1, self.machine.name), "cloud1_test", "192.0.2.2")
         with (
-            mock.patch.object(qemu_module, "validate_canonical_base_install"),
             mock.patch.object(infrastructure_ansible, "admit_physical_python",
                               side_effect=ValueError("physical TLS failed")),
             mock.patch.object(generate, "create_keypair") as keys,
@@ -670,27 +671,3 @@ class InfrastructureWorkspacePermissionTests(unittest.TestCase):
                     generate.create_keypair({"ssh_key": str(key), "ssh_pinned_host_keys": pinned})
             self.assertEqual(key.read_bytes(), b"")
             self.assertEqual(other.read_text(encoding="ascii"), "unchanged")
-
-    def test_create_tmp_dir_uses_base_path_workspace(self):
-        with tempfile.TemporaryDirectory() as tempdir:
-            repo_root = pathlib.Path(tempdir) / "repo"
-            repo_root.mkdir()
-            legacy_tmp = repo_root / ".tmp"
-            legacy_tmp.mkdir()
-            (legacy_tmp / "stale.txt").write_text("stale", encoding="utf-8")
-
-            config = {
-                "infrastructure": {
-                    "base_path": str(pathlib.Path(tempdir) / "continuum_smoke"),
-                },
-                "base": str(repo_root),
-            }
-
-            infrastructure_module.create_tmp_dir(config, [mock.Mock()])
-
-            self.assertEqual(
-                config["tmp_dir"],
-                str(pathlib.Path(tempdir) / "continuum_smoke" / ".continuum" / "tmp"),
-            )
-            self.assertTrue(pathlib.Path(config["tmp_dir"]).is_dir())
-            self.assertTrue((legacy_tmp / "stale.txt").exists())

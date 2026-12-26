@@ -1551,6 +1551,7 @@ class QemuRuntimeTests(unittest.TestCase):
         self.assertNotEqual(before["base_recipe_inputs"], after["base_recipe_inputs"])
         self.assertIn({"path": playbooks[0], "sha256": qemu._file_digest(root / playbooks[0])},
                       before["base_install_fingerprints"])
+        launch.config["ssh_pinned_host_keys"] = True
         with patch.object(qemu, "_select_base_image_rebuilds") as select:
             with self.assertRaisesRegex(ValueError, "scoped base installer"):
                 qemu.base_image(launch.config, (owner,))
@@ -1731,6 +1732,23 @@ class QemuRuntimeTests(unittest.TestCase):
             self.assertEqual(netplan, [["rm", "-f", "--", "/etc/netplan/50-cloud-init.yaml"]])
             self.assertNotIn("/etc/cloud/cloud.cfg.d", seal)
 
+    def test_base_preparation_requires_pins_and_complete_recipes_before_cache_access(self):
+        """A missing launch contract cannot select or invalidate any owner slot."""
+        launch = runtime.plan(
+            _experiment(Path("/allocation")), (HostCapacity("local", (3, 11)),),
+            repo_root=Path(__file__).resolve().parents[2], username="operator",
+        )
+        no_recipes = dict(launch.config, ssh_pinned_host_keys=True)
+        del no_recipes["qemu_base_recipes"]
+        for config, reason in ((launch.config, "pinned"), (no_recipes, "base slots")):
+            with (
+                self.subTest(reason=reason),
+                patch.object(runtime.qemu, "_select_base_image_rebuilds") as select,
+                self.assertRaisesRegex(ValueError, reason),
+            ):
+                runtime.qemu.base_image(config, launch.owners, runner=Mock(), base_installer=Mock())
+            select.assert_not_called()
+
     def test_changed_installer_inputs_prevent_canonical_ready_publication(self):
         """An installer change cannot produce a ready marker for different bytes."""
         qemu = runtime.qemu
@@ -1742,6 +1760,8 @@ class QemuRuntimeTests(unittest.TestCase):
         )
         owner = launch.owner
         name = owner.base_names[0]
+        launch.config["ssh_pinned_host_keys"] = True
+        binding = qemu.BoundDomain("local", "base-uuid", name, ("disk", "seed"))
         normalized = "base_cloud_kubernetes_np1_mm0"
         current = {"base_install_fingerprints": [{"sha256": "before"}]}
 
@@ -1756,8 +1776,12 @@ class QemuRuntimeTests(unittest.TestCase):
             patch.object(qemu, "_owner_process",
                          side_effect=[[(["Domain base created from /domain.xml"], [])],
                                       [([], [])]]),
-            patch("infrastructure.infrastructure.add_ssh"),
-            patch.object(qemu, "_wait_for_cloud_init"),
+            patch.object(qemu, "_domain_uuids", return_value=[]),
+            patch.object(qemu, "bind_new_domains", return_value=([binding], [])),
+            patch.object(qemu, "verify_pinned_guest"),
+            patch.object(qemu, "_remove_seed_yaml"),
+            patch.object(qemu, "_inspect_local_domain", return_value=binding),
+            patch.object(qemu, "_retire_base_seeds"),
             patch.object(owner, "process", return_value=[([], [])]),
             patch.object(qemu, "_confirm_base_vms_stopped"),
             patch.object(qemu, "_write_base_image_metadata") as write,
@@ -1791,20 +1815,18 @@ class QemuRuntimeTests(unittest.TestCase):
         entries = [(owner, name, name, "missing") for name in (modern, empty, legacy)]
         for recipes, expected in (
             ({modern: qemu.BaseRecipe(("stock.yml", _COMMON), {}),
-              empty: qemu.BaseRecipe((), {}), legacy: qemu.BaseRecipe(("stock.yml",), {})},
+              empty: qemu.BaseRecipe((), {}), legacy: qemu.BaseRecipe(("stock.yml",), {}),
+              cached: qemu.BaseRecipe((), {})},
              [empty, legacy]),
             ({name: qemu.BaseRecipe(("stock.yml", _COMMON), {})
               for name in owner.base_names}, []),
-            (None, [modern, empty, legacy]),
         ):
             config = {"infrastructure": {"base_path": "/allocation"},
                       "ssh_pinned_host_keys": True, "prefetch_image_requirements": []}
-            if recipes is not None:
-                config["qemu_base_recipes"] = recipes
+            config["qemu_base_recipes"] = recipes
             runner = Mock()
             with (
                 self.subTest(recipes=recipes),
-                patch.object(qemu, "validate_canonical_base_install"),
                 patch.object(qemu, "_controller_timezone", return_value="Etc/UTC"),
                 patch.object(qemu, "_expected_base_image_metadata", return_value={}),
                 patch.object(qemu, "_select_base_image_rebuilds", return_value=(
@@ -1821,11 +1843,8 @@ class QemuRuntimeTests(unittest.TestCase):
                 patch.object(qemu, "verify_pinned_guest"),
                 patch.object(qemu, "_verify_canonical_base_snapshot"),
                 patch.object(qemu, "_install_canonical_base_recipes"),
-                patch.object(qemu, "_base_install_playbooks_for_base_names", return_value=[]),
                 patch.object(qemu, "_verify_base_bindings") as verify,
                 patch.object(qemu, "_mahimahi_enabled", return_value=False),
-                patch("infrastructure.image_registry.has_prefetch_requirements",
-                      return_value=False) as prefetch,
                 patch.object(owner, "process", side_effect=RuntimeError("stop after common")),
             ):
                 domains = tuple(qemu.BoundDomain("local", f"uuid-{index}", name, ())
@@ -1834,7 +1853,6 @@ class QemuRuntimeTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "stop after common"):
                     qemu.base_image(config, (owner,), runner=runner, base_installer=Mock())
                 verify.assert_called_once_with(config, owner, set(), domains)
-                self.assertEqual(prefetch.call_count, int(recipes is None))
             calls = [item for item in runner.run_playbook.call_args_list
                      if item.args[0] == _COMMON]
             self.assertEqual(len(calls), bool(expected))
@@ -1923,6 +1941,8 @@ class QemuRuntimeTests(unittest.TestCase):
             workspace = base / ".continuum"
             self.assertEqual(workspace.stat().st_mode & 0o777, 0o700)
             self.assertTrue((workspace / "images").is_dir())
+            self.assertEqual(Path(launch.config["tmp_dir"]), workspace / "tmp")
+            self.assertEqual((workspace / "tmp").stat().st_mode & 0o777, 0o700)
             self.assertEqual(command.call_args_list, [
                 call(["setfacl", "-k", "--", str(workspace)], check=True, timeout=10),
                 call(["setfacl", "--set",

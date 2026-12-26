@@ -42,6 +42,10 @@ class PhysicalWorkerTests(unittest.TestCase):
             workers = [Machine("operator@" + host, False) for host in ("one", "two")]
             placements = [_placement(i, owner.name) for i, owner in enumerate(workers, 1)]
             guests = qemu.set_placement_ip_names(config, workers, placements)
+            config["prefetch_image_requirements"] = []
+            config["qemu_base_recipes"] = {
+                name: qemu.BaseRecipe((), {}) for worker in workers for name in worker.base_names
+            }
             workers[0].copy_to_worker = mock.Mock(return_value=([], []))
             workers[1].copy_to_worker = mock.Mock(return_value=([], ["connection closed"]))
             with (

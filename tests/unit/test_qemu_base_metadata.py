@@ -1,26 +1,48 @@
 """Owner-local QEMU base metadata, build and publication."""
 
 import base64
-import copy
 import json
-import os
 import pathlib
 import shlex
-import sys
 import tempfile
 import unittest
 from unittest import mock
 
 from infrastructure.qemu import host_cache_helper
 from infrastructure.qemu import qemu as qemu_module
-from infrastructure import infrastructure as infrastructure_module
-from infrastructure import image_registry as image_registry_module
 from infrastructure import orchestration_schema
-from infrastructure.machine import Machine
 from tests.unit.image_fixtures import RAW_BASE_NAME, base_config, base_machine, cache_protocol
 
 
 class QemuBaseImageMetadataTests(unittest.TestCase):
+    _last_rebuild_events: list[tuple[str, str]]
+
+    @staticmethod
+    def _pinned_config(base_path, machines, playbooks=()):
+        config = base_config(base_path)
+        config.update(
+            tmp_dir=base_path,
+            ssh_pinned_host_keys=True,
+            ssh_known_hosts_file=str(pathlib.Path(base_path) / "known_hosts"),
+            qemu_owner_roots={owner.name: base_path for owner in machines if not owner.is_local},
+            qemu_base_recipes={name: qemu_module.BaseRecipe(playbooks, {})
+                               for owner in machines for name in owner.base_names},
+        )
+        return config
+
+    def _local_cache_process(self, _config, command):
+        self.assertEqual(command[:3], ["python3", "-c", qemu_module._HOST_CACHE_HELPER_SOURCE])
+        operation, *paths = command[3:]
+        if operation == "check":
+            return cache_protocol(host_cache_helper.check(*paths))
+        if operation == "publish":
+            host_cache_helper.publish(*paths)
+        elif operation == "cleanup":
+            host_cache_helper.remove_paths(paths)
+        else:
+            self.fail(f"Unexpected local cache operation {operation}")
+        return cache_protocol({"status": "ok"})
+
     @staticmethod
     def _metadata_response(config, machines, raw_base_name=None):
         raw_base_name = raw_base_name or RAW_BASE_NAME
@@ -32,10 +54,9 @@ class QemuBaseImageMetadataTests(unittest.TestCase):
 
     def test_valid_local_reuse(self):
         with tempfile.TemporaryDirectory() as tempdir:
-            config = base_config(tempdir)
-            machine = Machine("local", True)
-            machine.base_names = [RAW_BASE_NAME]
-            machine.base_ips = ["192.0.2.20"]
+            machine = base_machine()
+            machine.process.side_effect = self._local_cache_process
+            config = self._pinned_config(tempdir, [machine])
             images_dir = pathlib.Path(tempdir) / ".continuum" / "images"
             images_dir.mkdir(parents=True)
             (images_dir / (RAW_BASE_NAME + ".qcow2")).write_bytes(b"qcow2")
@@ -45,7 +66,7 @@ class QemuBaseImageMetadataTests(unittest.TestCase):
                 RAW_BASE_NAME,
                 machine=machine,
             )
-            original_config = copy.deepcopy(config)
+            original_config = self._pinned_config(tempdir, [machine])
             runner = mock.Mock()
 
             qemu_module.base_image(config, [machine], runner=runner)
@@ -55,9 +76,10 @@ class QemuBaseImageMetadataTests(unittest.TestCase):
 
     def test_valid_external_owner_reuse_uses_managed_ssh(self):
         with tempfile.TemporaryDirectory() as tempdir:
-            config = base_config(tempdir)
             machine = base_machine(is_local=False)
+            config = self._pinned_config(tempdir, [machine])
             machine.process.return_value = self._metadata_response(config, [machine])
+            machine.process_on_owner.return_value = [([], [])]
             runner = mock.Mock()
 
             qemu_module.base_image(config, [machine], runner=runner)
@@ -72,6 +94,14 @@ class QemuBaseImageMetadataTests(unittest.TestCase):
                 machine.process.call_args.kwargs,
                 {"ssh": machine.name, "ssh_key": False},
             )
+            self.assertEqual(machine.process.call_count, 1)
+            workspace = pathlib.Path(tempdir) / ".continuum"
+            self.assertEqual(machine.process_on_owner.call_args_list, [
+                mock.call(config, ["rm", "-f", "--", str(workspace / filename)],
+                          timeout_seconds=30)
+                for filename in (f"user_data_{RAW_BASE_NAME}.yml",
+                                 f"network_config_{RAW_BASE_NAME}.yml")
+            ])
 
     def test_missing_owner_artifacts_are_invalid(self):
         reasons = (
@@ -249,7 +279,8 @@ class QemuBaseImageMetadataTests(unittest.TestCase):
     def test_exact_cleanup_order_and_already_absent_paths(self):
         with tempfile.TemporaryDirectory() as tempdir:
             config = base_config(tempdir)
-            machine = Machine("local", True)
+            machine = base_machine()
+            machine.process.side_effect = self._local_cache_process
             paths = qemu_module._base_image_paths(config, RAW_BASE_NAME)
             for path in paths.values():
                 pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -258,6 +289,9 @@ class QemuBaseImageMetadataTests(unittest.TestCase):
             qemu_module._cleanup_base_image_cache(machine, config, RAW_BASE_NAME)
             qemu_module._cleanup_base_image_cache(machine, config, RAW_BASE_NAME)
 
+            eligible = [paths[key] for key in ("metadata", "image", "cloud_init")]
+            self.assertEqual([call.args[1][4:] for call in machine.process.call_args_list],
+                             [eligible, eligible])
             self.assertTrue(pathlib.Path(paths["user_data"]).exists())
             self.assertTrue(all(not pathlib.Path(paths[key]).exists()
                                 for key in ("metadata", "image", "cloud_init")))
@@ -344,171 +378,118 @@ class QemuBaseImageMetadataTests(unittest.TestCase):
             )
             self.assertNotIn("shell", machine.process.call_args.kwargs)
 
-    def test_all_participating_markers_are_invalidated_before_prepare_failure(self):
+    def test_failed_prepare_preserves_valid_peer_cache(self):
+        """A rebuild failure cannot invalidate a hit on a different physical owner."""
         with tempfile.TemporaryDirectory() as tempdir:
-            config = base_config(tempdir)
-            first_name = "base_cloud_none_np1_mm0_0_user"
-            second_name = "base_cloud_none_np1_mm0_1_user"
-            valid_owner = base_machine(is_local=False, raw_base_name=first_name)
-            valid_owner.name = "valid-owner"
-            valid_owner.name_sanitized = "valid_owner"
-            invalid_owner = base_machine(is_local=False, raw_base_name=second_name)
-            invalid_owner.name = "invalid-owner"
-            invalid_owner.name_sanitized = "invalid_owner"
-            machines = [valid_owner, invalid_owner]
+            valid = base_machine(raw_base_name="base_cloud_none_np1_mm0_0_user")
+            rebuild = base_machine(is_local=False, raw_base_name="base_cloud_none_np1_mm0_1_user")
+            machines = [valid, rebuild]
+            config = self._pinned_config(tempdir, machines)
+            valid_paths = qemu_module._base_image_paths(config, valid.base_names[0])
+            invalid_paths = qemu_module._base_image_paths(config, rebuild.base_names[0])
+            for paths in (valid_paths, invalid_paths):
+                for key in ("metadata", "image", "cloud_init"):
+                    path = pathlib.Path(paths[key])
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"cache artifact")
+            valid.process.return_value = self._metadata_response(
+                config, [valid], valid.base_names[0],
+            )
+            rebuild.process_on_owner.return_value = [([], [])]
             events = []
-            valid_paths = qemu_module._base_image_paths(config, first_name)
-            invalid_paths = qemu_module._base_image_paths(config, second_name)
-            for path in tuple(valid_paths.values()) + tuple(invalid_paths.values()):
-                pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
-                pathlib.Path(path).write_bytes(b"cache artifact")
 
-            def valid_process(_config, command, **_kwargs):
+            def rebuild_process(_config, command, **_kwargs):
                 operation = command[3]
-                events.append("valid:%s" % (operation,))
-                if operation == "check":
-                    return self._metadata_response(config, machines, first_name)
-                if operation == "invalidate":
-                    host_cache_helper.remove_paths([valid_paths["metadata"]])
-                    return cache_protocol({"status": "ok"})
-                self.fail("valid peer cache files must not be deleted")
-
-            def invalid_process(_config, command, **_kwargs):
-                operation = command[3]
-                events.append("invalid:%s" % (operation,))
+                events.append(operation)
                 if operation == "check":
                     return cache_protocol({"status": "invalid", "reason": "image missing"})
                 if operation == "invalidate":
-                    host_cache_helper.remove_paths([invalid_paths["metadata"]])
-                    return cache_protocol({"status": "ok"})
-                if operation == "cleanup":
-                    for path in (invalid_paths[key] for key in ("metadata", "image", "cloud_init")):
-                        if os.path.exists(path):
-                            os.remove(path)
-                    return cache_protocol({"status": "ok"})
-                self.fail("unexpected invalid-owner operation %s" % (operation,))
-
-            valid_owner.process.side_effect = valid_process
-            invalid_owner.process.side_effect = invalid_process
-            runner = mock.Mock()
+                    self.assertEqual(command[4:], [invalid_paths["metadata"]])
+                elif operation == "cleanup":
+                    self.assertEqual(
+                        command[4:],
+                        [invalid_paths[key] for key in ("metadata", "image", "cloud_init")],
+                    )
+                else:
+                    self.fail(f"Unexpected invalid-owner operation {operation}")
+                host_cache_helper.remove_paths(command[4:])
+                return cache_protocol({"status": "ok"})
 
             def prepare_failure(*_args, **_kwargs):
                 events.append("prepare")
                 raise RuntimeError("stop at preparation boundary")
 
-            runner.run_playbook.side_effect = prepare_failure
-            real_fsync_parent = host_cache_helper._fsync_parent
-
-            def durable_parent(path):
-                real_fsync_parent(path)
-                owner = "valid" if path == valid_paths["metadata"] else "invalid"
-                events.append("%s:invalidate-durable" % (owner,))
-
-            with mock.patch.object(
-                host_cache_helper, "_fsync_parent", side_effect=durable_parent
-            ):
-                with self.assertRaisesRegex(RuntimeError, "preparation boundary"):
-                    qemu_module.base_image(config, machines, runner=runner)
-
-            valid_operations = [call.args[1][3] for call in valid_owner.process.call_args_list]
-            invalid_operations = [call.args[1][3] for call in invalid_owner.process.call_args_list]
-            self.assertEqual(valid_operations, ["check", "invalidate"])
-            self.assertEqual(invalid_operations, ["check", "invalidate", "cleanup"])
-            self.assertEqual(
-                events,
-                [
-                    "valid:check",
-                    "invalid:check",
-                    "valid:invalidate",
-                    "valid:invalidate-durable",
-                    "invalid:invalidate",
-                    "invalid:invalidate-durable",
-                    "invalid:cleanup",
-                    "prepare",
-                ],
-            )
-            prepare_mapping = runner.run_playbook.call_args.kwargs["extra_vars"][
-                "continuum_base_images_by_host"
-            ]
-            self.assertEqual(prepare_mapping[valid_owner.name_sanitized], [first_name])
-            self.assertEqual(prepare_mapping[invalid_owner.name_sanitized], [second_name])
-            self.assertFalse(pathlib.Path(valid_paths["metadata"]).exists())
-            self.assertFalse(pathlib.Path(invalid_paths["metadata"]).exists())
-            self.assertTrue(pathlib.Path(valid_paths["image"]).exists())
-            self.assertTrue(pathlib.Path(valid_paths["cloud_init"]).exists())
-            self.assertTrue(pathlib.Path(valid_paths["user_data"]).exists())
-            self.assertFalse(pathlib.Path(invalid_paths["image"]).exists())
-            self.assertTrue(pathlib.Path(invalid_paths["user_data"]).exists())
-
-    def test_partial_multi_owner_invalidation_failure_prevents_prepare_and_restore(self):
-        with tempfile.TemporaryDirectory() as tempdir:
-            config = base_config(tempdir)
-            first_name = "base_cloud_none_np1_mm0_0_user"
-            second_name = "base_cloud_none_np1_mm0_1_user"
-            first_owner = base_machine(is_local=False, raw_base_name=first_name)
-            second_owner = base_machine(is_local=False, raw_base_name=second_name)
-            first_owner.name = "first-owner"
-            second_owner.name = "second-owner"
-            machines = [first_owner, second_owner]
-            events = []
-            first_marker = qemu_module._base_image_metadata_path(config, first_name)
-            second_marker = qemu_module._base_image_metadata_path(config, second_name)
-            pathlib.Path(first_marker).parent.mkdir(parents=True, exist_ok=True)
-            pathlib.Path(first_marker).write_bytes(b"ready")
-            pathlib.Path(second_marker).write_bytes(b"ready")
-
-            def owner_process(owner_name, fail_invalidation):
-                def process(_config, command, **_kwargs):
-                    operation = command[3]
-                    events.append("%s:%s" % (owner_name, operation))
-                    if operation == "check":
-                        return cache_protocol(
-                            {"status": "invalid", "reason": "image missing"}
-                        )
-                    if operation == "invalidate" and fail_invalidation:
-                        with mock.patch.object(
-                            host_cache_helper,
-                            "_fsync_parent",
-                            side_effect=OSError("injected directory fsync failure"),
-                        ):
-                            try:
-                                host_cache_helper.remove_paths([second_marker])
-                            except OSError:
-                                synthetic = (
-                                    "Command exited with non-zero return code 7: invalidate"
-                                )
-                                return [([], [synthetic])]
-                    if operation == "invalidate":
-                        host_cache_helper.remove_paths([first_marker])
-                        return cache_protocol({"status": "ok"})
-                    self.fail("cleanup or publication must not run after invalidation failure")
-
-                return process
-
-            first_owner.process.side_effect = owner_process("first", False)
-            second_owner.process.side_effect = owner_process("second", True)
+            rebuild.process.side_effect = rebuild_process
             runner = mock.Mock()
-
-            with self.assertRaisesRegex(RuntimeError, "returned nonzero"):
+            runner.run_playbook.side_effect = prepare_failure
+            with self.assertRaisesRegex(RuntimeError, "preparation boundary"):
                 qemu_module.base_image(config, machines, runner=runner)
 
+            self.assertEqual([call.args[1][3] for call in valid.process.call_args_list], ["check"])
+            valid.process_on_owner.assert_not_called()
+            self.assertEqual(events, ["check", "invalidate", "cleanup", "prepare"])
+            runner.run_playbook.assert_called_once_with(
+                "playbooks/infrastructure/qemu_prepare_base.yml",
+                inventory="machine",
+                extra_vars={"continuum_base_images_by_host": {
+                    rebuild.name_sanitized: rebuild.base_names,
+                }},
+            )
+            for key in ("metadata", "image", "cloud_init"):
+                self.assertEqual(pathlib.Path(valid_paths[key]).read_bytes(), b"cache artifact")
+                self.assertFalse(pathlib.Path(invalid_paths[key]).exists())
+
+    def test_invalidation_failure_prevents_owner_prepare_and_preserves_unvisited_peer(self):
+        """Stop on failed marker removal before preparing this owner or visiting the next."""
+        with tempfile.TemporaryDirectory() as tempdir:
+            first = base_machine(raw_base_name="base_cloud_none_np1_mm0_0_user")
+            peer = base_machine(is_local=False, raw_base_name="base_cloud_none_np1_mm0_1_user")
+            machines = [first, peer]
+            config = self._pinned_config(tempdir, machines)
+            first_marker, peer_marker = (
+                pathlib.Path(qemu_module._base_image_metadata_path(config, owner.base_names[0]))
+                for owner in machines
+            )
+            first_marker.parent.mkdir(parents=True)
+            for marker in (first_marker, peer_marker):
+                marker.write_bytes(b"ready")
+            runner = mock.Mock()
+
+            def fail_invalidation(_config, command):
+                operation = command[3]
+                if operation == "check":
+                    return cache_protocol({"status": "invalid", "reason": "image missing"})
+                self.assertEqual(operation, "invalidate")
+                self.assertEqual(command[4:], [str(first_marker)])
+                try:
+                    host_cache_helper.remove_paths(command[4:])
+                except OSError:
+                    return [([], ["Command exited with non-zero return code 7: invalidate"])]
+                raise AssertionError("Injected invalidation failure did not occur")
+
+            first.process.side_effect = fail_invalidation
+            failure = OSError("injected fsync failure")
+            with (
+                mock.patch.object(host_cache_helper, "_fsync_parent", side_effect=failure),
+                mock.patch.object(host_cache_helper, "_report_failure") as report,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "returned nonzero"):
+                    qemu_module.base_image(config, machines, runner=runner)
+
+            report.assert_called_once_with("fsync parent after unlink", str(first_marker), failure)
             self.assertEqual(
-                events,
-                [
-                    "first:check",
-                    "second:check",
-                    "first:invalidate",
-                    "second:invalidate",
-                ],
+                [call.args[1][3] for call in first.process.call_args_list], ["check", "invalidate"],
             )
             runner.run_playbook.assert_not_called()
-            self.assertFalse(pathlib.Path(first_marker).exists())
-            self.assertFalse(pathlib.Path(second_marker).exists())
+            peer.process.assert_not_called()
+            peer.process_on_owner.assert_not_called()
+            self.assertFalse(first_marker.exists())
+            self.assertEqual(peer_marker.read_bytes(), b"ready")
 
     def test_cleanup_failure_prevents_prepare_role(self):
         with tempfile.TemporaryDirectory() as tempdir:
-            config = base_config(tempdir)
             machine = base_machine(is_local=False)
+            config = self._pinned_config(tempdir, [machine])
             synthetic = "Command exited with non-zero return code 1: cleanup"
             machine.process.side_effect = [
                 cache_protocol({"status": "invalid", "reason": "image missing"}),
@@ -522,150 +503,178 @@ class QemuBaseImageMetadataTests(unittest.TestCase):
 
             runner.run_playbook.assert_not_called()
 
-    def _successful_rebuild_process(self, machine, published_operations, fail_operation=None,
-                                    create_response=None, shutdown_response=None,
-                                    running_names=None, events=None):
+    @staticmethod
+    def _write_base_trust(config, owners):
+        pathlib.Path(config["ssh_known_hosts_file"]).write_text(
+            "".join(f"{owner.base_ips[0]} ssh-ed25519 test-key\n" for owner in owners)
+            + "192.0.2.99 ssh-ed25519 unrelated-key\n",
+            encoding="ascii",
+        )
+
+    def _stub_rebuild(self, config, owner, events, *, fail_operation=None, create_response=None,
+                      shutdown_response=None, running_names=None, keep_uuid=False):
+        name, = owner.base_names
+        ip, = owner.base_ips
+        login = orchestration_schema.guest_login_name(name)
+        uuid = "00000000-0000-0000-0000-%012x" % int(ip.rsplit(".", 1)[1])
+        paths = qemu_module._base_image_paths(config, name)
+        known_hosts = pathlib.Path(config["ssh_known_hosts_file"])
+        seed = pathlib.Path(paths["cloud_init"])
+        domain_xml = (
+            f"<domain><name>{name}</name><uuid>{uuid}</uuid><devices>"
+            f"<disk type='file'><source file='{paths['image']}'/><target dev='vda'/></disk>"
+            f"<disk type='file'><source file='{seed}'/><target dev='vdb'/></disk>"
+            "</devices></domain>"
+        )
+
+        if owner.is_local:
+            seed.parent.mkdir(parents=True, exist_ok=True)
+            seed.write_bytes(b"seed")
+        owner.cloud_controller_names = []
+        owner.cloud_names = []
+        owner.edge_names = []
+        owner.endpoint_names = []
+        live = False
+        stopped = False
         synthetic = "Command exited with non-zero return code 9: injected"
 
-        def process(_config, command, **kwargs):
-            decoded_command = (
-                shlex.split(" ".join(command)) if kwargs.get("ssh") else command
-            )
-            operation = (
-                decoded_command[3]
-                if decoded_command[:3]
-                == ["python3", "-c", qemu_module._HOST_CACHE_HELPER_SOURCE]
-                else None
-            )
-            if events is not None and operation:
-                events.append((machine.name, operation))
-            if operation:
-                if operation == "check":
-                    return cache_protocol({"status": "invalid", "reason": "metadata missing"})
-                if operation == "publish":
-                    published_operations.append(operation)
-                if fail_operation == operation:
-                    return [(["partial"], [synthetic])]
-                return cache_protocol({"status": "ok"})
+        def process_owner(_config, command, *, timeout_seconds):
+            self.assertEqual(timeout_seconds, 30)
+            if command[:3] == ["rm", "-f", "--"]:
+                if command[3] == str(seed):
+                    events.append((owner.name, "retire seed"))
+                else:
+                    workspace = pathlib.Path(config["infrastructure"]["base_path"]) / ".continuum"
+                    self.assertIn(command[3], [
+                        str(workspace / f"user_data_{name}.yml"),
+                        str(workspace / f"network_config_{name}.yml"),
+                    ])
+                return [([], [])]
+            if command[:3] == ["/usr/bin/realpath", "-m", "--"]:
+                self.assertEqual(command[3:], [paths["image"], str(seed)])
+                return [(command[3:], [])]
+            self.assertEqual(command[:3], ["virsh", "--connect", "qemu:///system"])
+            if command[3:] in (["list", "--all", "--uuid"],
+                               ["list", "--all", "--transient", "--uuid"]):
+                if stopped:
+                    events.append((owner.name, "confirm UUID"))
+                return [([uuid] if live else [], [])]
+            self.assertEqual(command[3:], ["dumpxml", uuid])
+            return [([domain_xml], [])]
 
-            if decoded_command[0] == "virsh":
-                operation = decoded_command[3]
-                if events is not None:
-                    events.append((machine.name, operation))
-                if fail_operation == operation:
-                    return [(["partial"], [synthetic])]
-                display_name = (machine.base_names[0] if machine.is_local
-                                else "'%s'" % machine.base_names[0])
-                if operation == "create":
-                    if create_response is not None:
-                        return create_response
-                    message = "Domain %s created from %s" % (
-                        display_name,
-                        decoded_command[4],
-                    )
-                    return [([message, ""], [])]
-                if operation == "shutdown":
-                    if shutdown_response is not None:
-                        return shutdown_response
-                    return [(["Domain %s is being shutdown" % display_name, ""], [])]
-                if operation == "list":
-                    return [(running_names if running_names is not None else [], [])]
+        def virsh(command):
+            nonlocal live, stopped
+            operation = command[3]
+            events.append((owner.name, operation))
+            if fail_operation == operation:
+                return [(["partial"], [synthetic])]
+            if operation == "create":
+                live = True
+                display_name = name if owner.is_local else f"'{name}'"
+                return create_response or [
+                    ([f"Domain {display_name} created from {command[4]}", ""], []),
+                ]
+            if operation == "shutdown":
+                self.assertEqual(command[4:], [uuid])
+                stopped = True
+                live = keep_uuid
+                return shutdown_response or [([], [])]
+            if operation == "list":
+                self.assertEqual(command[4:], ["--all", "--name"])
+                return [(running_names or [], [])]
+            raise AssertionError(f"Unexpected virsh operation {operation}")
 
-            if decoded_command[:2] == ["sudo", "ln"]:
-                if fail_operation == "timezone":
-                    return [([], [synthetic])]
-                return [([], []) for _ in kwargs.get("ssh", [])]
-            if decoded_command == ["cloud-init", "status", "--wait", "--format", "json"]:
+        def guest(active_config, command, target):
+            if command[:2] == ["sudo", "ln"]:
+                self.assertEqual(target, [f"{login}@{ip}"])
+                return [([], [synthetic] if fail_operation == "timezone" else [])]
+            self.assertEqual(target, f"{login}@{ip}")
+            self.assertTrue(active_config["ssh_pinned_host_keys"])
+            self.assertIn(f"{ip} ", known_hosts.read_text(encoding="ascii"))
+            if command == ["hostname"]:
+                events.append((owner.name, "verify hostname"))
+                hostname = "wrong-peer" if fail_operation == "readiness" else name.replace("_", "")
+                return [([hostname], [])]
+            if command == ["cloud-init", "status", "--wait", "--format", "json"]:
                 if fail_operation == "boot":
                     return [([], [synthetic])]
                 return [(['{"status":"done","extended_status":"done"}'], [])]
-            if decoded_command == ["sudo", "rm", "-f", "--", "/etc/netplan/50-cloud-init.yaml"]:
-                if fail_operation == "netplan":
-                    return [([], [synthetic])]
-                return [([], []) for _ in kwargs["ssh"]]
-            if decoded_command[:2] == ["sudo", "cloud-init"]:
-                if fail_operation == "cloud-init":
-                    return [([], [synthetic])]
-                return [([], []) for _ in kwargs.get("ssh", [])]
-            self.fail("unexpected rebuild command %r" % (command,))
+            if command[:4] == ["sudo", "-n", "sh", "-c"]:
+                events.append((owner.name, "seal"))
+                return [([], [synthetic] if fail_operation == "seal" else [])]
+            raise AssertionError(f"Unexpected guest command {command!r}")
 
-        return process
+        def process(active_config, command, **kwargs):
+            if kwargs.get("ssh") == owner.name:
+                self.assertEqual(kwargs, {"ssh": owner.name, "ssh_key": False})
+                command = shlex.split(" ".join(command))
+            if command[:3] == ["python3", "-c", qemu_module._HOST_CACHE_HELPER_SOURCE]:
+                operation = command[3]
+                events.append((owner.name, operation))
+                if operation == "check":
+                    return cache_protocol({"status": "invalid", "reason": "metadata missing"})
+                if operation == "publish":
+                    self.assertEqual(command[4], paths["metadata"])
+                    self.assertFalse(live)
+                    self.assertTrue(stopped)
+                    self.assertNotIn(f"{ip} ", known_hosts.read_text(encoding="ascii"))
+                    if owner.is_local:
+                        self.assertFalse(seed.exists())
+                    else:
+                        self.assertIn((owner.name, "retire seed"), events)
+                return cache_protocol({"status": "ok"})
 
-    def _run_rebuild(
-        self,
-        fail_operation=None,
-        runner_failure=None,
-        prefetch_failure=False,
-        readiness_failure=False,
-        create_response=None,
-        shutdown_response=None,
-        running_names=None,
-    ):
+            if command[:3] == ["virsh", "--connect", "qemu:///system"]:
+                return virsh(command)
+            return guest(active_config, command, kwargs["ssh"])
+
+        owner.process.side_effect = process
+        owner.process_on_owner.side_effect = process_owner
+
+    def _run_rebuild(self, *, fail_operation=None, runner_failure=None, create_response=None,
+                     shutdown_response=None, running_names=None, keep_uuid=False):
         tempdir = tempfile.TemporaryDirectory()
         self.addCleanup(tempdir.cleanup)
-        config = base_config(tempdir.name)
-        install_playbook = pathlib.Path(tempdir.name) / "install.yml"
-        install_playbook.write_text("---\n- hosts: base\n  tasks: []\n", encoding="utf-8")
         machine = base_machine(is_local=False)
-        published = []
-        machine.process.side_effect = self._successful_rebuild_process(
-            machine, published, fail_operation=fail_operation, create_response=create_response,
-            shutdown_response=shutdown_response,
-            running_names=running_names,
+        playbooks = (("playbooks/infrastructure/common_base_install.yml",)
+                     if runner_failure == "install" else ())
+        config = self._pinned_config(tempdir.name, [machine], playbooks)
+        self._write_base_trust(config, [machine])
+        events = []
+        self._stub_rebuild(
+            config, machine, events, fail_operation=fail_operation, create_response=create_response,
+            shutdown_response=shutdown_response, running_names=running_names, keep_uuid=keep_uuid,
         )
         runner = mock.Mock()
-        self._last_rebuild = (machine, runner, published)
+        installer = None
+        self._last_rebuild_events = events
         if runner_failure == "prepare":
             runner.run_playbook.side_effect = RuntimeError("prepare failed")
         elif runner_failure == "common":
             runner.run_playbook.side_effect = [mock.DEFAULT, RuntimeError("common failed")]
         elif runner_failure == "install":
-            runner.run_playbooks.side_effect = RuntimeError("install failed")
+            installer = mock.Mock(side_effect=RuntimeError("install failed"))
 
-        prefetch_enabled = prefetch_failure
-        patches = (
-            mock.patch.object(
-                infrastructure_module,
-                "add_ssh",
-                side_effect=RuntimeError("SSH readiness failed") if readiness_failure else None,
-            ),
-            mock.patch.object(
-                image_registry_module,
-                "has_prefetch_requirements",
-                return_value=prefetch_enabled,
-            ),
-            mock.patch.object(
-                image_registry_module,
-                "docker_pull",
-                side_effect=RuntimeError("prefetch failed") if prefetch_failure else None,
-            ),
-            mock.patch.object(qemu_module.time, "sleep"),
-            mock.patch.object(qemu_module.config_access, "orchestrator_name", return_value=None),
-        )
-        install_patch = mock.patch.object(
-            qemu_module,
-            "_base_install_playbooks_for_base_names",
-            return_value=[str(install_playbook)] if runner_failure == "install" else [],
-        )
-        with patches[0], patches[1], patches[2], patches[3], patches[4], install_patch:
-            qemu_module.base_image(config, [machine], runner=runner)
-        return machine, runner, published
+        with mock.patch.object(qemu_module.time, "sleep"):
+            qemu_module.base_image(config, [machine], runner=runner, base_installer=installer)
+        return machine, [event for _, event in events]
+
+    def _assert_not_published(self):
+        operations = [event for _, event in self._last_rebuild_events]
+        self.assertNotIn("publish", operations)
+        self.assertNotIn("retire seed", operations)
 
     def test_base_launch_accepts_virsh_presentation_blank_lines(self):
         message = "Domain base_test created from /exact/domain.xml"
-        response = Machine("local", True).process(
-            {}, [sys.executable, "-c", "print(%r)" % (message + "\n",)]
-        )
-        self.assertEqual(response, [[[message, ""], []]])
-        for output in ([message], response[0][0], ["", " \t", message, "", "\t"]):
+        for output in ([message], [message, ""], ["", " \t", message, "", "\t"]):
             with self.subTest(output=output):
-                _machine, _runner, published = self._run_rebuild(create_response=[[output, []]])
-                self.assertEqual(published, ["publish"])
+                _machine, operations = self._run_rebuild(create_response=[[output, []]])
+                self.assertEqual(operations[-1], "publish")
 
     def test_base_launch_already_accepts_quoted_domain(self):
         response = [[["Domain 'base_test' created from /exact/domain.xml", ""], []]]
-        _machine, _runner, published = self._run_rebuild(create_response=response)
-        self.assertEqual(published, ["publish"])
+        _machine, operations = self._run_rebuild(create_response=response)
+        self.assertEqual(operations[-1], "publish")
 
     def test_base_launch_rejects_invalid_records_and_preserves_raw_output(self):
         message = "Domain base_test created from /exact/domain.xml"
@@ -675,7 +684,7 @@ class QemuBaseImageMetadataTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError) as raised:
                     self._run_rebuild(create_response=[[output, []]])
                 self.assertIn(repr(output), str(raised.exception))
-                self.assertEqual(self._last_rebuild[2], [])
+                self._assert_not_published()
 
     def test_base_launch_stderr_and_nonzero_are_not_blank_normalized(self):
         message = "Domain base_test created from /exact/domain.xml"
@@ -683,40 +692,16 @@ class QemuBaseImageMetadataTests(unittest.TestCase):
             with self.subTest(error=error):
                 with self.assertRaises(RuntimeError):
                     self._run_rebuild(create_response=[[[message, ""], error]])
-                self.assertEqual(self._last_rebuild[2], [])
+                self._assert_not_published()
 
-    def test_successful_build_confirms_shutdown_then_publishes_atomically(self):
-        machine, _runner, published = self._run_rebuild()
+    def test_successful_build_confirms_shutdown_retires_seed_and_then_publishes(self):
+        """Publish the ready marker only after the domain and seed are gone."""
+        _machine, operations = self._run_rebuild()
 
-        decoded_commands = [
-            shlex.split(" ".join(call.args[1]))
-            if call.kwargs.get("ssh")
-            else call.args[1]
-            for call in machine.process.call_args_list
-        ]
-        operations = [
-            command[3]
-            for command in decoded_commands
-            if command[:3] == ["python3", "-c", qemu_module._HOST_CACHE_HELPER_SOURCE]
-        ]
-        self.assertEqual(operations, ["check", "invalidate", "cleanup", "publish"])
-        self.assertEqual(published, ["publish"])
-        virsh_operations = [
-            call.args[1][3]
-            for call in machine.process.call_args_list
-            if call.args[1][0] == "virsh"
-        ]
-        self.assertEqual(virsh_operations, ["create", "shutdown", "list"])
-        cache_or_virsh_operations = [
-            command[3]
-            for command in decoded_commands
-            if command[:3] == ["python3", "-c", qemu_module._HOST_CACHE_HELPER_SOURCE]
-            or command[0] == "virsh"
-        ]
-        self.assertEqual(
-            cache_or_virsh_operations,
-            ["check", "invalidate", "cleanup", "create", "shutdown", "list", "publish"],
-        )
+        self.assertEqual(operations, [
+            "check", "invalidate", "cleanup", "create", "verify hostname", "seal", "shutdown",
+            "list", "confirm UUID", "retire seed", "publish",
+        ])
 
     def _successful_shutdown_outputs(self):
         return (
@@ -727,15 +712,12 @@ class QemuBaseImageMetadataTests(unittest.TestCase):
         )
 
     def test_base_shutdown_uses_state_not_success_message(self):
-        message = "Domain '%s' is being shutdown" % RAW_BASE_NAME
-        response = Machine("local", True).process(
-            {}, [sys.executable, "-c", "print(%r)" % (message + "\n",)]
-        )
-        self.assertEqual(response, [[[message, ""], []]])
-        for output in self._successful_shutdown_outputs() + (response[0][0],):
+        for output in self._successful_shutdown_outputs():
             with self.subTest(output=output):
-                _machine, _runner, published = self._run_rebuild(shutdown_response=[[output, []]])
-                self.assertEqual(published, ["publish"])
+                _machine, operations = self._run_rebuild(shutdown_response=[[output, []]])
+                self.assertEqual(
+                    operations[-4:], ["list", "confirm UUID", "retire seed", "publish"],
+                )
 
     def test_base_shutdown_rejects_nonstring_records_and_preserves_raw_output(self):
         message = "Domain %s is being shutdown" % RAW_BASE_NAME
@@ -744,7 +726,7 @@ class QemuBaseImageMetadataTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError) as raised:
                     self._run_rebuild(shutdown_response=[[output, []]])
                 self.assertIn(repr(output), str(raised.exception))
-                self.assertEqual(self._last_rebuild[2], [])
+                self._assert_not_published()
 
     def test_successful_shutdown_messages_cannot_bypass_running_domain_confirmation(self):
         for output in self._successful_shutdown_outputs():
@@ -753,48 +735,41 @@ class QemuBaseImageMetadataTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "not confirmed after 2 attempts"):
                         self._run_rebuild(shutdown_response=[[output, []]],
                                           running_names=[RAW_BASE_NAME, ""])
-                self.assertEqual(self._last_rebuild[2], [])
-                list_calls = [call for call in self._last_rebuild[0].process.call_args_list
-                              if call.args[1][:4] == ["virsh", "--connect",
-                                                     "qemu:///system", "list"]]
-                self.assertEqual(len(list_calls), 2)
+                self._assert_not_published()
+                self.assertEqual(
+                    [event for _, event in self._last_rebuild_events].count("list"), 2,
+                )
 
-    def test_mixed_version_owners_all_confirm_stopped_before_any_publication(self):
+    def test_surviving_uuid_prevents_seed_retirement_and_publication(self):
+        """An empty name list is insufficient while the bound UUID is live."""
+        with self.assertRaisesRegex(RuntimeError, "base domain survived shutdown"):
+            self._run_rebuild(keep_uuid=True)
+        self._assert_not_published()
+
+    def test_local_and_remote_owners_publish_after_their_own_shutdown(self):
+        """Each owner independently refreshes its slot and retires only its own trust."""
         with tempfile.TemporaryDirectory() as tempdir:
-            config = base_config(tempdir)
             local = base_machine(raw_base_name="base_cloud_none_np1_mm0_0_user")
             remote = base_machine(is_local=False, raw_base_name="base_cloud_none_np1_mm0_1_user")
             remote.base_ips = ["192.0.2.21"]
-            events, published = [], []
-            for owner in (local, remote):
-                owner.process.side_effect = self._successful_rebuild_process(
-                    owner, published, events=events,
-                )
-            patches = (
-                mock.patch.object(infrastructure_module, "add_ssh"),
-                mock.patch.object(image_registry_module, "has_prefetch_requirements",
-                                  return_value=False),
-                mock.patch.object(qemu_module.config_access, "orchestrator_name",
-                                  return_value=None),
-                mock.patch.object(qemu_module, "_base_install_playbooks_for_base_names",
-                                  return_value=[]),
+            machines = [local, remote]
+            config = self._pinned_config(tempdir, machines)
+            self._write_base_trust(config, machines)
+            events = []
+            for owner in machines:
+                self._stub_rebuild(config, owner, events)
+
+            qemu_module.base_image(config, machines, runner=mock.Mock())
+
+            self.assertEqual(
+                [entry for entry in events if entry[1] in ("check", "confirm UUID", "publish")],
+                [
+                    (local.name, "check"), (local.name, "confirm UUID"), (local.name, "publish"),
+                    (remote.name, "check"), (remote.name, "confirm UUID"), (remote.name, "publish"),
+                ],
             )
-            with patches[0], patches[1], patches[2], patches[3]:
-                qemu_module.base_image(config, [local, remote], runner=mock.Mock())
-            self.assertEqual([event for event in events if event[1] in ("list", "publish")], [
-                (local.name, "list"), (remote.name, "list"),
-                (local.name, "publish"), (remote.name, "publish"),
-            ])
-            self.assertEqual(published, ["publish", "publish"])
-            for owner in (local, remote):
-                confirmations = [call for call in owner.process.call_args_list
-                                 if call.args[1][:4] == ["virsh", "--connect",
-                                                        "qemu:///system", "list"]]
-                self.assertEqual(len(confirmations), 1)
-                self.assertEqual(confirmations[0].args[1], ["virsh", "--connect",
-                                 "qemu:///system", "list", "--all", "--name"])
-                self.assertEqual(confirmations[0].kwargs,
-                                 {} if owner.is_local else {"ssh": remote.name, "ssh_key": False})
+            trust = pathlib.Path(config["ssh_known_hosts_file"]).read_text(encoding="ascii")
+            self.assertEqual(trust, "192.0.2.99 ssh-ed25519 unrelated-key\n")
 
     def test_base_shutdown_stderr_and_nonzero_remain_fatal(self):
         message = "Domain %s is being shutdown" % RAW_BASE_NAME
@@ -802,12 +777,12 @@ class QemuBaseImageMetadataTests(unittest.TestCase):
             with self.subTest(error=error):
                 with self.assertRaises(RuntimeError):
                     self._run_rebuild(shutdown_response=[[[message, ""], error]])
-                self.assertEqual(self._last_rebuild[2], [])
+                self._assert_not_published()
 
     def test_shutdown_confirmation_keeps_waiting_past_blank_presentation_records(self):
         with tempfile.TemporaryDirectory() as tempdir:
-            config = base_config(tempdir)
             machine = base_machine(is_local=False)
+            config = self._pinned_config(tempdir, [machine])
             selected = [(machine, RAW_BASE_NAME, "base_cloud_none_np1_mm0", "invalid")]
             machine.process.side_effect = [
                 [([RAW_BASE_NAME, ""], [])], [(["", "\t"], [])],
@@ -832,64 +807,51 @@ class QemuBaseImageMetadataTests(unittest.TestCase):
                     qemu_module.launch_vms({"infrastructure": {"base_path": "/exact"}}, [machine])
 
     def test_failed_machine_process_stages_prevent_publication(self):
-        stages = (
-            "create",
-            "boot",
-            "timezone",
-            "cloud-init",
-            "netplan",
-            "shutdown",
-            "list",
-        )
-        for stage in stages:
+        for stage in ("create", "boot", "timezone", "seal", "shutdown", "list"):
             with self.subTest(stage=stage):
                 with self.assertRaises(RuntimeError):
                     self._run_rebuild(fail_operation=stage)
-                self.assertEqual(self._last_rebuild[2], [])
+                self._assert_not_published()
 
     def test_preflight_timezone_is_reused_for_build_and_publication(self):
         timezone = "/usr/share/zoneinfo/UTC"
-        with mock.patch.object(qemu_module.os, "readlink", side_effect=[timezone, OSError("changed")]) as readlink:
-            machine, _runner, published = self._run_rebuild()
+        with mock.patch.object(
+            qemu_module.os, "readlink", side_effect=[timezone, OSError("changed")]
+        ) as readlink:
+            machine, operations = self._run_rebuild()
         readlink.assert_called_once_with("/etc/localtime")
-        self.assertEqual(published, ["publish"])
+        self.assertEqual(operations[-1], "publish")
         timezone_calls = [call for call in machine.process.call_args_list
                           if call.args[1][:2] == ["sudo", "ln"]]
-        self.assertEqual(timezone_calls[0].args[1], ["sudo", "ln", "-sf", timezone, "/etc/localtime"])
+        self.assertEqual(
+            timezone_calls[0].args[1], ["sudo", "ln", "-sf", timezone, "/etc/localtime"],
+        )
         for call in machine.process.call_args_list:
             command = shlex.split(" ".join(call.args[1]))
             if command[:4] == ["python3", "-c", qemu_module._HOST_CACHE_HELPER_SOURCE, "publish"]:
                 payload = json.loads(base64.b64decode(command[5]))
                 self.assertEqual(payload["base_recipe_inputs"]["timezone"], timezone)
+                self.assertEqual(payload["base_recipe_inputs"]["pinned_guest_seed_policy"], 3)
 
     def test_failed_readiness_and_software_stages_prevent_publication(self):
         cases = (
             ({"runner_failure": "prepare"}, "prepare failed"),
-            ({"readiness_failure": True}, "SSH readiness failed"),
+            ({"fail_operation": "readiness"}, "Cannot verify pinned QEMU guest identity"),
             ({"runner_failure": "install"}, "install failed"),
             ({"runner_failure": "common"}, "common failed"),
-            ({"prefetch_failure": True}, "prefetch failed"),
         )
         for case, message in cases:
             with self.subTest(case=case):
                 with self.assertRaisesRegex(RuntimeError, message):
                     self._run_rebuild(**case)
-                self.assertEqual(self._last_rebuild[2], [])
+                self._assert_not_published()
 
     def test_shutdown_confirmation_is_bounded_and_prevents_publication(self):
-        with tempfile.TemporaryDirectory() as tempdir:
-            config = base_config(tempdir)
-            machine = base_machine(is_local=False)
-            selected = [(machine, RAW_BASE_NAME, "base_cloud_none_np1_mm0", "invalid")]
-            machine.process.return_value = [([RAW_BASE_NAME], [])]
-            with mock.patch.object(qemu_module, "_BASE_SHUTDOWN_ATTEMPTS", 3):
-                with mock.patch.object(qemu_module.time, "sleep") as sleep_mock:
-                    with self.assertRaisesRegex(
-                        RuntimeError, "not confirmed after 3 attempts"
-                    ):
-                        qemu_module._confirm_base_vms_stopped(config, selected)
-            self.assertEqual(machine.process.call_count, 3)
-            self.assertEqual(sleep_mock.call_count, 2)
+        with mock.patch.object(qemu_module, "_BASE_SHUTDOWN_ATTEMPTS", 3):
+            with self.assertRaisesRegex(RuntimeError, "not confirmed after 3 attempts"):
+                self._run_rebuild(running_names=[RAW_BASE_NAME])
+        self.assertEqual([event for _, event in self._last_rebuild_events].count("list"), 3)
+        self._assert_not_published()
 
     def test_base_image_cache_invalid_without_metadata(self):
         with tempfile.TemporaryDirectory() as tempdir:

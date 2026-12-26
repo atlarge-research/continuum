@@ -52,8 +52,11 @@ class QemuGuestIdentityTests(unittest.TestCase):
         with patch.object(qemu.m, "gather_ips") as gather_ips:
             guest = qemu.Guest(bad, "cloud2_operator", "192.168.100.2")
             with self.assertRaisesRegex(ValueError, "VM 2.*quota"):
-                qemu.start(_config(), [host], guests=(guest,), fresh_workspace=True,
-                           bridge_gateway=("br0", "192.168.0.1"))
+                qemu.start(
+                    dict(_config(), qemu_base_recipes={}, prefetch_image_requirements=[]),
+                    [host], guests=(guest,), fresh_workspace=True,
+                    bridge_gateway=("br0", "192.168.0.1"),
+                )
         gather_ips.assert_not_called()
 
     def test_incomplete_launch_rejects_before_host_effects(self):
@@ -74,7 +77,8 @@ class QemuGuestIdentityTests(unittest.TestCase):
                 self.assertRaises(ValueError),
             ):
                 qemu.start(
-                    dict(_config(), ssh_pinned_host_keys=pinned), [host], guests=guests,
+                    dict(_config(), ssh_pinned_host_keys=pinned, qemu_base_recipes={},
+                         prefetch_image_requirements=[]), [host], guests=guests,
                     bridge_gateway=bridge, fresh_workspace=fresh,
                 )
             admit.assert_not_called()
