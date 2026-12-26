@@ -2133,11 +2133,8 @@ def start(config, machines, *, guests, bridge_gateway, fresh_workspace, base_ins
     generate.create_keypair(config)
     host_keys = generate.prepare_host_keys(config, machines, guests)
     runner = ansible.AnsibleRunner(config, machines)
-    ansible.create_inventory_machine(config, machines, placement_backed=True)
-    ansible.create_inventory_vm(config, machines, placement_backed=True)
-    ansible.generate_group_vars(
-        config, machines, os.path.join(config["tmp_dir"], "inventory_group_vars"),
-    )
+    ansible.create_inventory_machine(config, machines)
+    ansible.create_inventory_vm(config, machines)
     ansible.copy(config, machines)
 
     generate.start(config, machines, guests=guests, bridge_gateway=bridge_gateway,

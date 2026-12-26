@@ -7,6 +7,8 @@ import unittest
 from unittest import mock
 
 from infrastructure.qemu import qemu as qemu_module
+from input.configuration.descriptor_discovery import ModuleDescriptor, ModuleKind
+from input.configuration.resolved_experiment import ModuleSelection, Selector, freeze
 from tests.unit.image_fixtures import base_config, base_machine
 
 
@@ -91,6 +93,10 @@ class QemuRecipeFingerprintTests(unittest.TestCase):
             **variables,
         }
         raw_name = f"base_cloud_{name}_np1_mm0_0_matthijs"
+        config["canonical_orchestrator"] = ModuleSelection(
+            name, ModuleDescriptor(ModuleKind.SOFTWARE, name, software_role="orchestrator"),
+            Selector("cloud", ()), (1,), freeze({}), freeze({}),
+        )
         config["domains"] = {
             "software": {"modules": [{"id": name, "type": name, "config": {}}]},
         }

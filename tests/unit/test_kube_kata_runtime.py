@@ -332,8 +332,9 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
                              selection.config["node_artifact"]["archive"])
             closure = qemu.validate_base_recipe_sources({
                 "base": str(ROOT), "infrastructure": {"wireless_network_preset": ""},
+                "canonical_orchestrator": selection,
                 "domains": {"software": {"modules": [{"id": selection.id,
-                    "type": "kube_kata", "config": {}}]}},
+                    "type": "kube_kata", "config": dict(selection.config)}]}},
             }, recipe)
             self.assertIn(str(ROOT / "roles/resource_manager/kubecontrol_node/files/check_node.py"),
                           closure)

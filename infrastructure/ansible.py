@@ -891,16 +891,8 @@ def check_output(out, *, expected_hosts=(), allow_rescued=False):
         sys.exit(1)
 
 
-def create_inventory_machine(config, machines, *, placement_backed=False):
-    """Create ansible inventory for creating VMs, so ssh to all physical machines is needed
-
-    Remote workers must have verified host keys in the operator's OpenSSH trust store.
-
-    Args:
-        config (dict): Parsed configuration
-        machines (list(Machine object)): List of machine objects representing physical machines
-        placement_backed: Derive group presence from the populated placement buckets.
-    """
+def create_inventory_machine(config, machines):
+    """Group physical owners by placement and use the operator's verified SSH host keys."""
     logging.info("Generate Ansible inventory file for physical machines")
     infra_only = config_access.infra_only(config)
 
@@ -912,14 +904,9 @@ def create_inventory_machine(config, machines, *, placement_backed=False):
                 return name
         raise ValueError(f"Missing {tier} base image for {machine.name}")
 
-    if placement_backed:
-        has_cloud = any(machine.cloud_controller or machine.clouds for machine in machines)
-        has_edge = any(machine.edges for machine in machines)
-        has_endpoint = any(machine.endpoints for machine in machines)
-    else:
-        has_cloud = config["infrastructure"]["cloud_nodes"]
-        has_edge = config["infrastructure"]["edge_nodes"]
-        has_endpoint = config["infrastructure"]["endpoint_nodes"]
+    has_cloud = any(machine.cloud_controller or machine.clouds for machine in machines)
+    has_edge = any(machine.edges for machine in machines)
+    has_endpoint = any(machine.endpoints for machine in machines)
     with open(_tmp_path(config, "inventory"), "w", encoding="utf-8") as f:
         # Shared variables between all groups
         f.write("[all:vars]\n")
@@ -1056,54 +1043,28 @@ endpoint_start=%i endpoint_end=%i base_endpoint=%s\n"
                 endpoints += machine.endpoints
 
 
-def create_inventory_vm(config, machines, *, placement_backed=False):
-    """Create inventory for installing and configuring software in VMs
-
-    Args:
-        config (dict): Parsed configuration
-        machines (list(Machine object)): List of machine objects representing physical machines
-        placement_backed: Derive group presence from the populated placement buckets.
-    """
+def create_inventory_vm(config, machines):
+    """Write the selected placements with pinned guest SSH keys and exact base tiers."""
     logging.info("Generate Ansible inventory file for VMs")
     infra_only = config_access.infra_only(config)
-    kube_version = None if "canonical_orchestrator" in config else str(
-        config_access.orchestrator_overrides(config, ["kube_version"]).get(
-            "kube_version",
-            "v1.27.0",
-        )
-    )
-
+    orchestrator = config_access.orchestrator_name(config)
+    if not config.get("ssh_pinned_host_keys"):
+        raise ValueError("VM inventory requires pinned guest SSH keys")
+    args = shlex.join(scoped_ssh_options(config["ssh_known_hosts_file"]))
     repo_root = config.get("base", "")
-    if placement_backed:
-        has_controller = bool(machines[0].cloud_controller_names)
-        has_cloud = any(machine.cloud_names for machine in machines)
-        has_edge = any(machine.edge_names for machine in machines)
-        has_endpoint = any(machine.endpoint_names for machine in machines)
-        has_base_cloud = has_cloud or has_controller
-    else:
-        has_base_cloud = config["mode"] in ("cloud", "edge")
-        has_controller = (
-            has_base_cloud and config_access.orchestrator_name(config) != "mist"
-            and bool(machines[0].cloud_controller_ips_internal)
-        )
-        has_cloud = config["mode"] == "cloud"
-        has_edge = config["mode"] == "edge"
-        has_endpoint = config["infrastructure"]["endpoint_nodes"]
+    has_controller = bool(machines[0].cloud_controller_names)
+    has_cloud = any(machine.cloud_names for machine in machines)
+    has_edge = any(machine.edge_names for machine in machines)
+    has_endpoint = any(machine.endpoint_names for machine in machines)
 
     with open(_tmp_path(config, "inventory_vms"), "w", encoding="utf-8") as f:
         f.write("[all:vars]\n")
         f.write("ansible_python_interpreter=/usr/bin/python3\n")
-        if config.get("ssh_pinned_host_keys"):
-            args = shlex.join(scoped_ssh_options(config["ssh_known_hosts_file"]))
-            f.write(f"ansible_ssh_args={shlex.quote(args)}\n")
-            f.write("ansible_host_key_checking=True\n")
-        else:
-            f.write("ansible_ssh_common_args='-o StrictHostKeyChecking=no'\n")
+        f.write(f"ansible_ssh_args={shlex.quote(args)}\n")
+        f.write("ansible_host_key_checking=True\n")
         f.write("ansible_ssh_private_key_file=%s\n" % (config["ssh_key"]))
         f.write("continuum_repo_root=%s\n" % (repo_root))
-        f.write(
-            "continuum_resource_manager_type=%s\n" % (config_access.orchestrator_name(config))
-        )
+        f.write(f"continuum_resource_manager_type={orchestrator}\n")
 
         if "registry" in config:
             f.write("registry_ip=%s\n" % (config["registry"]))
@@ -1113,148 +1074,48 @@ def create_inventory_vm(config, machines, *, placement_backed=False):
             % (os.path.join(config["infrastructure"]["base_path"], ".continuum"))
         )
 
-        # Tier specific groups
-        if has_controller:
-            f.write("cloud_ip=%s\n" % (machines[0].cloud_controller_ips_internal[0]))
-            f.write("cloud_ip_external=%s\n" % (machines[0].cloud_controller_ips[0]))
-
-            # Cloud controller (is always on machine 0)
-            f.write("\n[cloudcontroller]\n")
+        def write_guest(name, ip, extra=""):
+            guest_user = orchestration_schema.guest_login_name(name)
             f.write(
-                "%s ansible_connection=ssh ansible_host=%s ansible_user=%s \
-username=%s cloud_mode=%i%s\n"
-                % (
-                    machines[0].cloud_controller_names[0],
-                    machines[0].cloud_controller_ips[0],
-                    orchestration_schema.guest_login_name(machines[0].cloud_controller_names[0]),
-                    orchestration_schema.guest_login_name(machines[0].cloud_controller_names[0]),
-                    config["mode"] == "cloud",
-                    (" kubeversion=%s kubeversion_major=%s" %
-                     (kube_version[1:], kube_version[:-2])) if kube_version is not None else "",
-                )
+                f"{name} ansible_connection=ssh ansible_host={ip} "
+                f"ansible_user={guest_user} username={guest_user}{extra}\n"
             )
 
-        # Cloud worker VM group
-        if has_cloud:
-            f.write("\n[clouds]\n")
+        if has_controller:
+            controller = machines[0]
+            f.write(f"cloud_ip={controller.cloud_controller_ips_internal[0]}\n")
+            f.write(f"cloud_ip_external={controller.cloud_controller_ips[0]}\n")
+            f.write("\n[cloudcontroller]\n")
+            write_guest(controller.cloud_controller_names[0], controller.cloud_controller_ips[0],
+                        f" cloud_mode={int(config['mode'] == 'cloud')}")
 
-            for machine in machines:
-                for name, ip in zip(machine.cloud_names, machine.cloud_ips):
-                    guest_user = orchestration_schema.guest_login_name(name)
-                    f.write(
-                        "%s ansible_connection=ssh ansible_host=%s \
-ansible_user=%s username=%s\n"
-                        % (name, ip, guest_user, guest_user)
-                    )
+        for tier, group, present in (("cloud", "clouds", has_cloud),
+                                     ("edge", "edges", has_edge),
+                                     ("endpoint", "endpoints", has_endpoint)):
+            if present:
+                f.write(f"\n[{group}]\n")
+                for machine in machines:
+                    for name, ip in zip(getattr(machine, tier + "_names"),
+                                        getattr(machine, tier + "_ips")):
+                        write_guest(name, ip)
 
-        # Edge VM group
-        if has_edge:
-            f.write("\n[edges]\n")
-
-            for machine in machines:
-                for name, ip in zip(machine.edge_names, machine.edge_ips):
-                    guest_user = orchestration_schema.guest_login_name(name)
-                    f.write(
-                        "%s ansible_connection=ssh ansible_host=%s \
-ansible_user=%s username=%s\n"
-                        % (name, ip, guest_user, guest_user)
-                    )
-
-        # Endpoint VM group
-        if has_endpoint:
-            f.write("\n[endpoints]\n")
-            for machine in machines:
-                for name, ip in zip(machine.endpoint_names, machine.endpoint_ips):
-                    guest_user = orchestration_schema.guest_login_name(name)
-                    f.write(
-                        "%s ansible_connection=ssh ansible_host=%s \
-ansible_user=%s username=%s\n"
-                        % (name, ip, guest_user, guest_user)
-                    )
-
-        # Only include base VM logic if there are base VMs
         if not machines[0].base_ips:
             return
 
-        # Make group with all base VMs for netperf installation
+        # A generic infrastructure base belongs only to the common installation group.
+        bases = [(name, ip) for machine in machines
+                 for name, ip in zip(machine.base_names, machine.base_ips)]
         f.write("\n[base]\n")
-        for machine in machines:
-            for name, ip in zip(machine.base_names, machine.base_ips):
-                guest_user = orchestration_schema.guest_login_name(name)
-                f.write(
-                    "%s ansible_connection=ssh ansible_host=%s ansible_user=%s username=%s\n"
-                    % (name, ip, guest_user, guest_user)
-                )
+        for name, ip in bases:
+            write_guest(name, ip)
 
-        # Make specific groups for cloud/edge/endpoint base VM. Infra-only QEMU
-        # can still use generic names like ``base0_user``; in that compatibility
-        # path, infer base tier membership from the scheduled VM counts.
-        if has_base_cloud:
-            f.write("\n[base_cloud]\n")
-            for machine in machines:
-                for name, ip in zip(machine.base_names, machine.base_ips):
-                    if "canonical_orchestrator" in config:
-                        include = orchestration_schema.tier_from_base_name(name) == "cloud"
-                    elif infra_only:
-                        include = machine.cloud_controller + machine.clouds > 0
-                    else:
-                        include = "cloud" in name
-                    if include:
-                        guest_user = orchestration_schema.guest_login_name(name)
-                        f.write(
-                            "%s ansible_connection=ssh ansible_host=%s \
-ansible_user=%s username=%s%s\n"
-                            % (
-                                name,
-                                ip,
-                                guest_user,
-                                guest_user,
-                                (" kubeversion=%s kubeversionstrp=%s kubeversion_major=%s" %
-                                 (kube_version[1:], kube_version.replace(".", ""),
-                                  kube_version[:-2])) if kube_version is not None else "",
-                            )
-                        )
-
-        if has_edge:
-            f.write("\n[base_edge]\n")
-            for machine in machines:
-                for name, ip in zip(machine.base_names, machine.base_ips):
-                    if "canonical_orchestrator" in config:
-                        include = orchestration_schema.tier_from_base_name(name) == "edge"
-                    elif infra_only:
-                        include = machine.edges > 0
-                    else:
-                        # The resource manager "kubeedge" has "edge" in the name,
-                        # so cloud_kubeedge may be caught as "edge", filter this out.
-                        # Only occurs for Qemu, because GCP doesn't really use base images.
-                        # And: Mist computing uses kubeedge base images
-                        occurences = len([i.start() for i in re.finditer("edge", name)])
-                        is_qemu_kubeedge = int(
-                            config["infrastructure"]["provider"] == "qemu"
-                            and config_access.orchestrator_name(config) in ("kubeedge", "mist")
-                        )
-                        include = occurences == 1 + is_qemu_kubeedge
-
-                    if include:
-                        guest_user = orchestration_schema.guest_login_name(name)
-                        f.write(
-                            "%s ansible_connection=ssh ansible_host=%s \
-ansible_user=%s username=%s\n"
-                            % (name, ip, guest_user, guest_user)
-                        )
-
-        if not infra_only and has_endpoint:
-            f.write("\n[base_endpoint]\n")
-            for machine in machines:
-                for name, ip in zip(machine.base_names, machine.base_ips):
-                    if (orchestration_schema.tier_from_base_name(name) == "endpoint"
-                        if "canonical_orchestrator" in config else "endpoint" in name):
-                        guest_user = orchestration_schema.guest_login_name(name)
-                        f.write(
-                            "%s ansible_connection=ssh ansible_host=%s \
-ansible_user=%s username=%s\n"
-                            % (name, ip, guest_user, guest_user)
-                        )
+        for tier, present in (("cloud", has_cloud or has_controller), ("edge", has_edge),
+                              ("endpoint", has_endpoint and not infra_only)):
+            if present:
+                f.write(f"\n[base_{tier}]\n")
+                for name, ip in bases:
+                    if orchestration_schema.tier_from_base_name(name) == tier:
+                        write_guest(name, ip)
 
 
 def copy(config, machines):
@@ -1290,87 +1151,3 @@ def copy(config, machines):
         elif output:
             logging.error("".join(output))
             sys.exit(1)
-
-
-def _write_group_vars(path, variables):
-    """Write one group_vars YAML-like file to disk.
-
-    Args:
-        path (str): Target file path.
-        variables (dict): Variables to serialize.
-    """
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as filep:
-        json.dump(variables, filep, indent=2, sort_keys=True)
-        filep.write("\n")
-
-
-def generate_group_vars(config, machines, inventory_dir):
-    """Generate group_vars files for future inventory-directory migration.
-
-    Args:
-        config (dict): Parsed Continuum configuration.
-        machines (list[Machine]): Machine objects with resolved IP/name data.
-        inventory_dir (str): Target inventory directory where ``group_vars`` is created.
-    """
-    continuum_home = os.path.join(config["infrastructure"]["base_path"], ".continuum")
-    repo_root = config.get("base", "")
-    kube_version = None if "canonical_orchestrator" in config else str(
-        config_access.orchestrator_overrides(config, ["kube_version"]).get(
-            "kube_version",
-            "v1.27.0",
-        )
-    )
-
-    all_vars = {
-        "ansible_python_interpreter": "/usr/bin/python3",
-        "ansible_ssh_common_args": "-o StrictHostKeyChecking=no",
-        "ansible_ssh_private_key_file": config["ssh_key"],
-        "continuum_base_path": config["infrastructure"]["base_path"],
-        "continuum_home": continuum_home,
-        "continuum_repo_root": repo_root,
-        "continuum_resource_manager_type": config_access.orchestrator_name(config),
-        "continuum_mode": config["mode"],
-        "continuum_username": config["username"],
-    }
-    if kube_version is not None:
-        all_vars.update({
-            "continuum_kubeversion": kube_version[1:] if kube_version.startswith("v") else kube_version,
-            "continuum_kubeversion_major": kube_version[:-2] if len(kube_version) > 2 else kube_version,
-            "continuum_kubeversionstrp": kube_version.replace(".", ""),
-        })
-    if config.get("ssh_pinned_host_keys"):
-        del all_vars["ansible_ssh_common_args"]
-        all_vars["ansible_host_key_checking"] = True
-        all_vars["ansible_ssh_args"] = shlex.join(
-            scoped_ssh_options(config["ssh_known_hosts_file"]),
-        )
-
-    if "registry" in config:
-        all_vars["continuum_registry_ip"] = config["registry"]
-
-    if machines and machines[0].cloud_controller_ips_internal:
-        all_vars["continuum_cloud_ip"] = machines[0].cloud_controller_ips_internal[0]
-    if machines and machines[0].cloud_controller_ips:
-        all_vars["continuum_cloud_ip_external"] = machines[0].cloud_controller_ips[0]
-
-    group_vars_dir = os.path.join(inventory_dir, "group_vars")
-    logging.info("Generate group_vars files in %s", group_vars_dir)
-    _write_group_vars(os.path.join(group_vars_dir, "all.yml"), all_vars)
-
-    group_defaults = {
-        "cloudcontroller": {
-            "continuum_role_group": "cloudcontroller",
-            "continuum_cloud_mode": int(config["mode"] == "cloud"),
-        },
-        "clouds": {"continuum_role_group": "clouds"},
-        "edges": {"continuum_role_group": "edges"},
-        "endpoints": {"continuum_role_group": "endpoints"},
-        "base": {"continuum_role_group": "base"},
-        "base_cloud": {"continuum_role_group": "base_cloud"},
-        "base_edge": {"continuum_role_group": "base_edge"},
-        "base_endpoint": {"continuum_role_group": "base_endpoint"},
-    }
-
-    for group, variables in group_defaults.items():
-        _write_group_vars(os.path.join(group_vars_dir, "%s.yml" % (group)), variables)

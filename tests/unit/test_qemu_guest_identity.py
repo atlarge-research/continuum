@@ -25,6 +25,7 @@ def _placement(vm_id, owner, *, controller=False, tier="cloud"):
 def _config(guest_middle=100, base_middle=90, postfix_upper=252):
     return {
         "username": "operator",
+        "canonical_orchestrator": None,
         "postfixIP_lower": 2,
         "postfixIP_upper": postfix_upper,
         "infrastructure": {
@@ -92,14 +93,15 @@ class QemuGuestIdentityTests(unittest.TestCase):
                 mode="endpoint",
                 tmp_dir=temporary,
                 ssh_key="/fixture/id_rsa",
+                ssh_pinned_host_keys=True, ssh_known_hosts_file=f"{temporary}/known_hosts",
                 domains={"software": {"modules": [{"id": "none", "type": "none", "config": {}}]}},
             )
             config["infrastructure"]["base_path"] = temporary
             rows = (_placement(2, host.name, controller=True), _placement(1, host.name))
             with patch.object(qemu.config_access, "infra_only", return_value=True):
                 qemu.set_placement_ip_names(config, [host], rows)
-                ansible.create_inventory_machine(config, [host], placement_backed=True)
-                ansible.create_inventory_vm(config, [host], placement_backed=True)
+                ansible.create_inventory_machine(config, [host])
+                ansible.create_inventory_vm(config, [host])
             inventory = (Path(temporary) / "inventory_vms").read_text(encoding="utf-8")
             self.assertIn("[cloudcontroller]\ncloud_controller_operator ", inventory)
             self.assertIn("[clouds]\ncloud1_operator ", inventory)
@@ -184,6 +186,7 @@ class QemuTierTests(unittest.TestCase):
         self.config = _config()
         self.config.update(
             username=self.login, mode="edge", tmp_dir=str(self.root), ssh_key="/fixture/id_rsa",
+            ssh_pinned_host_keys=True, ssh_known_hosts_file=str(self.root / "known_hosts"),
             canonical_orchestrator=ModuleSelection(
                 "cluster", KUBEEDGE, Selector("hosts", ()), (1, 2, 4), freeze({}), freeze({}),
             ),
@@ -197,8 +200,8 @@ class QemuTierTests(unittest.TestCase):
 
     def test_owner_and_guest_inventories_bind_the_same_tier(self):
         """Neither an account name nor the KubeEdge label can override the base tier."""
-        ansible.create_inventory_machine(self.config, self.owners, placement_backed=True)
-        ansible.create_inventory_vm(self.config, self.owners, placement_backed=True)
+        ansible.create_inventory_machine(self.config, self.owners)
+        ansible.create_inventory_vm(self.config, self.owners)
         physical = (self.root / "inventory").read_text(encoding="utf-8")
         self.assertCountEqual(
             [(line.split()[0], field) for line in physical.splitlines()
@@ -219,7 +222,7 @@ class QemuTierTests(unittest.TestCase):
         self.assertEqual(local.base_names.pop(), self.endpoint)
         local.base_ips.pop()
         with self.assertRaisesRegex(ValueError, "endpoint.*local"):
-            ansible.create_inventory_machine(self.config, self.owners, placement_backed=True)
+            ansible.create_inventory_machine(self.config, self.owners)
 
     def test_fresh_overlay_playbook_receives_each_owners_guests_and_bases(self):
         """Create only the assigned overlays, including a controller without cloud workers."""

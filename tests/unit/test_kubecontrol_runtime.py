@@ -21,6 +21,7 @@ import yaml
 
 from infrastructure.qemu import qemu
 from input.configuration.resolve_experiment import resolve_experiment
+from input.configuration.resolved_experiment import ModuleSelection, Selector, freeze
 from input.configuration.resolved_lock import prepare_lock, replay_lock
 from modules.runtime_dispatch import load_software_runtimes, software_action_groups
 from modules.software.kubecontrol import descriptor, runtime
@@ -162,15 +163,18 @@ class KubecontrolRuntimeTests(unittest.TestCase):
             archive = Path(directory) / "node.tar.gz"
             archive.write_bytes(b"explicit copied input; artifact verification tested separately")
             artifact = replace(self.artifact(), archive=archive)
-            selection = SimpleNamespace(config={
-                "kube_version": "v1.27.0",
-                "node_artifact": {"manifest_sha256": "c" * 64},
-            })
+            selection = ModuleSelection(
+                "control", descriptor.DESCRIPTOR, Selector("cloud", ()), (1,),
+                freeze({"kube_version": "v1.27.0",
+                        "node_artifact": {"manifest_sha256": "c" * 64}}), freeze({}),
+            )
             with mock.patch.object(runtime, "verify_node_artifact", return_value=artifact):
                 recipe = runtime.base_recipe(selection, "127.0.0.1:5000")
             config = {"base": str(ROOT), "infrastructure": {"wireless_network_preset": ""},
+                      "canonical_orchestrator": selection,
                       "domains": {"software": {"modules": [{
-                          "id": "control", "type": "kubecontrol", "config": {},
+                          "id": selection.id, "type": "kubecontrol",
+                          "config": dict(selection.config),
                       }]}}}
             closure = qemu.validate_base_recipe_sources(config, recipe)
             for source in (ROOT / "modules/software/kubecontrol/base.yml",

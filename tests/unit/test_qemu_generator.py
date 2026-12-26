@@ -13,8 +13,11 @@ import yaml
 from infrastructure.machine import Machine
 from infrastructure.qemu import generate
 from infrastructure.qemu import qemu
-from input.configuration.resolved_experiment import Resource, VmSpec, freeze
+from input.configuration.resolved_experiment import (
+    ModuleSelection, Resource, Selector, VmSpec, freeze,
+)
 from modules.infrastructure.qemu.placement import Placement
+from modules.software.kube_kata.descriptor import DESCRIPTOR as KATA
 
 
 class QemuGeneratorTests(unittest.TestCase):
@@ -33,11 +36,16 @@ class QemuGeneratorTests(unittest.TestCase):
                     root = Path(directory)
                     ssh_key = root / "id_rsa"
                     ssh_key.with_suffix(".pub").write_text("ssh-rsa test-key\n", encoding="utf-8")
+                    selected = None if orchestrator == "none" else ModuleSelection(
+                        "main", KATA, Selector("cloud", ()), (1,), freeze(options), freeze({}),
+                    )
                     config = {
+                        "canonical_orchestrator": selected,
                         "tmp_dir": str(root),
                         "ssh_key": str(ssh_key),
                         "domains": {"software": {"modules": [
-                            {"id": "main", "type": orchestrator, "config": options},
+                            {"id": selected.id if selected else "none", "type": orchestrator,
+                             "config": options},
                         ]}},
                         "infrastructure": {"base_path": str(root)},
                     }
@@ -156,6 +164,7 @@ class QemuGeneratorTests(unittest.TestCase):
             config = {
                 "tmp_dir": str(root),
                 "ssh_key": str(ssh_key),
+                "canonical_orchestrator": None,
                 "domains": {
                     "software": {"modules": [{"id": "none", "type": "none", "config": {}}]}
                 },

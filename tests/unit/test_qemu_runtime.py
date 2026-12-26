@@ -593,7 +593,8 @@ class QemuRuntimeTests(unittest.TestCase):
             self.assertEqual(len(names), 2)
             self.assertTrue(all("edge_stack" in name for name in names))
             Path(launch.config["tmp_dir"]).mkdir(parents=True)
-            ansible.create_inventory_vm(launch.config, (launch.owner,), placement_backed=True)
+            launch.config["ssh_pinned_host_keys"] = True
+            ansible.create_inventory_vm(launch.config, (launch.owner,))
             inventory = (Path(launch.config["tmp_dir"]) / "inventory_vms").read_text()
             for tier in ("cloud", "edge"):
                 section = inventory.split(f"[base_{tier}]\n")[1].split("\n[")[0]
@@ -601,10 +602,7 @@ class QemuRuntimeTests(unittest.TestCase):
                                   if line.startswith("base_")],
                                  [name for name in names if name.startswith(f"base_{tier}_")])
             self.assertNotIn("kubeversion", inventory)
-            ansible.generate_group_vars(launch.config, (launch.owner,), root / "inventory")
-            group = yaml.safe_load((root / "inventory/group_vars/all.yml").read_bytes())
-            self.assertEqual(group["continuum_resource_manager_type"], "edge_stack")
-            self.assertFalse(any("kubeversion" in key for key in group))
+            self.assertIn("continuum_resource_manager_type=edge_stack\n", inventory)
             metadata = runtime.qemu._expected_base_image_metadata(
                 launch.config, (launch.owner,), names[0], timezone="Etc/UTC",
             )
@@ -714,6 +712,9 @@ class QemuRuntimeTests(unittest.TestCase):
     def test_existing_kubeedge_closure_and_explicit_binary_archive_cache_identity(self):
         root = Path(__file__).resolve().parents[2]
         config = {"base": str(root), "infrastructure": {"wireless_network_preset": ""},
+                  "canonical_orchestrator": ModuleSelection(
+                      "legacy", KUBERNETES, Selector("cloud", ()), (1,), freeze({}), freeze({}),
+                  ),
                   "domains": {"software": {"modules": [{
                       "id": "legacy", "type": "kubernetes", "config": {},
                   }]}}}
@@ -1379,7 +1380,7 @@ class QemuRuntimeTests(unittest.TestCase):
             }):
                 runner = ansible.AnsibleRunner(config, (launch.owner,))
                 environment = runner._env()
-                ansible.create_inventory_vm(config, (launch.owner,), placement_backed=True)
+                ansible.create_inventory_vm(config, (launch.owner,))
             inventory = (Path(config["tmp_dir"]) / "inventory_vms").read_text(encoding="utf-8")
             self.assertEqual(environment["ANSIBLE_HOST_KEY_CHECKING"], "True")
             self.assertIn("ansible_host_key_checking=True", inventory)
@@ -1577,7 +1578,11 @@ class QemuRuntimeTests(unittest.TestCase):
                 tempfile.TemporaryDirectory() as directory,
             ):
                 orchestrator = 'none' if version == 'none' else 'kubernetes'
+                selected = None if version == 'none' else ModuleSelection(
+                    orchestrator, KUBERNETES, Selector("cloud", ()), (1,), freeze({}), freeze({}),
+                )
                 config = {'base': str(source), 'username': 'operator', 'ssh_pinned_host_keys': True,
+                          'canonical_orchestrator': selected,
                           'infrastructure': {'guest_release': release, 'base_path': '/allocation'},
                           'domains': {'software': {'modules': [
                               {'id': orchestrator, 'type': orchestrator, 'config': {}}]}}}
