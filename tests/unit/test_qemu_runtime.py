@@ -284,7 +284,7 @@ class QemuRuntimeTests(unittest.TestCase):
             experiment.infrastructure, resources=(first, replace(second, tier='edge')),
         ))
         repo = Path(__file__).resolve().parents[2]
-        self.assertEqual(runtime.validate_request(experiment, repo_root=repo), {})
+        self.assertEqual(runtime.validate_request(experiment, repo_root=repo), ({}, None))
         launch = runtime.plan(experiment, (HostCapacity('local', (1, 2, 3, 4)),),
                               repo_root=repo, username='operator')
         self.assertEqual(launch.owner.base_names, ['base0_operator'])
@@ -843,7 +843,8 @@ class QemuRuntimeTests(unittest.TestCase):
         experiment = fixture.experiment
         recipes = fixture.recipes()
         with patch.object(runtime, "admit_hosts") as admit:
-            selected = runtime.validate_request(experiment, base_recipes=recipes)
+            selected, replay = runtime.validate_request(experiment, base_recipes=recipes)
+        self.assertIsNone(replay)
         admit.assert_not_called()
         self.assertEqual(set(selected), {"endpoint"})
         launch = runtime.plan(

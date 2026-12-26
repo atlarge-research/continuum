@@ -146,9 +146,9 @@ def _select_recipes(experiment, base_recipes):
         raise ValueError("QEMU pilot requires explicit base recipes for all selected software")
     selected = {}
     resources = {vm.vm_id: vm for vm in experiment.infrastructure.resources}
+    identity = cache_identity(experiment.provider.config.get("guest_release", "20.04"))
     for module in experiment.software:
         recipe = requests[module.id]
-        identity = cache_identity(experiment.provider.config.get("guest_release", "20.04"))
         if not isinstance(recipe, qemu.BaseRecipe):
             raise ValueError(f"QEMU pilot requires a typed base recipe for {module.id!r}")
         supplied = set(recipe.variables).intersection(identity)
@@ -161,22 +161,15 @@ def _select_recipes(experiment, base_recipes):
                    for key in recipe.variables)
         ):
             raise ValueError("QEMU base recipe requires the exact core guest Python identity")
-        if module.descriptor.software_role == "addon" and not recipe.playbooks:
-            assigned = module.assigned_vm_ids
-            known = {vm.vm_id for vm in experiment.infrastructure.resources}
-            if (
-                not isinstance(assigned, tuple) or not assigned
-                or not all(is_int(vm_id) for vm_id in assigned)
-                or len(set(assigned)) != len(assigned) or not set(assigned) <= known
-                or set(recipe.variables) != set(identity)
-            ):
-                raise ValueError(f"QEMU pilot add-on {module.id!r} has invalid empty base inputs")
-            continue
         assigned = module.assigned_vm_ids
         if (not isinstance(assigned, tuple) or not assigned
             or not all(is_int(vm_id) for vm_id in assigned)
-            or len(set(assigned)) != len(assigned) or not set(assigned) <= set(resources)):
+            or len(set(assigned)) != len(assigned) or not set(assigned) <= resources.keys()):
             raise ValueError(f"QEMU base recipe for {module.id!r} has invalid assignments")
+        if module.descriptor.software_role == "addon" and not recipe.playbooks:
+            if set(recipe.variables) != set(identity):
+                raise ValueError(f"QEMU pilot add-on {module.id!r} has invalid empty base inputs")
+            continue
         if not recipe.playbooks or recipe.playbooks[-1] != _COMMON_BASE:
             raise ValueError(f"QEMU base recipe for {module.id!r} must use common setup last")
         qemu.validate_base_recipe_variables(recipe.variables)
@@ -194,24 +187,22 @@ def _select_recipes(experiment, base_recipes):
 
 def _bind_recipe(config, name, recipe):
     """Freeze the inventory values which the exact scoped installer must receive."""
+    supplied = dict(recipe.variables)
     replay = config.get('qemu_replay')
     if replay is not None:
         enabled = orchestration_schema.tier_from_base_name(name) in (None, 'endpoint')
-        recipe = qemu.BaseRecipe(recipe.playbooks, {
-            **recipe.variables, 'continuum_enable_mahimahi': enabled,
-        })
-    if replay is not None and orchestration_schema.tier_from_base_name(name) in (None, 'endpoint'):
-        cache = str(Path(config['infrastructure']['base_path'])/'.continuum/mahimahi')
-        identity = {key: value for key, value in replay.items() if key != 'helper_path'}
-        recipe = qemu.BaseRecipe(recipe.playbooks, {
-            **recipe.variables, 'continuum_enable_mahimahi': True,
-            'continuum_replay_inputs_sha256': hashlib.sha256(
-                json.dumps(identity, sort_keys=True).encode()).hexdigest(),
-            'mahimahi_cache_dir': cache, 'mahimahi_repo_dir': cache+'/repo',
-            'mahimahi_source_dir': cache+'/source', 'mahimahi_build_dir': '/home/mahimahi',
-        })
+        supplied['continuum_enable_mahimahi'] = enabled
+        if enabled:
+            cache = str(Path(config['infrastructure']['base_path'])/'.continuum/mahimahi')
+            identity = {key: value for key, value in replay.items() if key != 'helper_path'}
+            supplied.update(
+                continuum_replay_inputs_sha256=hashlib.sha256(
+                    json.dumps(identity, sort_keys=True).encode()).hexdigest(),
+                mahimahi_cache_dir=cache, mahimahi_repo_dir=cache+'/repo',
+                mahimahi_source_dir=cache+'/source', mahimahi_build_dir='/home/mahimahi',
+            )
     if not recipe.playbooks:
-        return recipe
+        return qemu.BaseRecipe((), supplied)
     orchestrator = config["domains"]["software"]["modules"][0]
     variables = {
         "continuum_repo_root": config["base"],
@@ -222,18 +213,15 @@ def _bind_recipe(config, name, recipe):
         "registry_ip": "",
     }
     # The registry may be supplied through either existing role variable.
-    registry = recipe.variables.get(
-        "registry_ip", recipe.variables.get("continuum_registry_ip", ""),
-    )
-    if recipe.variables.get("continuum_registry_ip", registry) != registry:
+    registry = supplied.get("registry_ip", supplied.get("continuum_registry_ip", ""))
+    if supplied.get("continuum_registry_ip", registry) != registry:
         raise ValueError("QEMU pilot base recipe registry variables disagree")
     if registry and not re.fullmatch(r"[A-Za-z0-9_.:-]+", registry):
         raise ValueError("QEMU pilot base recipe registry must be a host and optional port")
-    variables.update(recipe.variables)
+    variables.update(supplied)
     variables.update(cache_identity(config["infrastructure"].get("guest_release", "20.04")))
     variables["registry_ip"] = variables["continuum_registry_ip"] = registry
-    bound = qemu.BaseRecipe(recipe.playbooks, variables)
-    return bound
+    return qemu.BaseRecipe(recipe.playbooks, variables)
 
 
 def _orchestrator_context(experiment):
@@ -250,26 +238,27 @@ def _orchestrator_context(experiment):
 
 
 def validate_request(experiment, *, base_recipes=None, repo_root=None):
-    """Validate resolved provider and base intent without probing hosts or image sources."""
+    """Return verified recipes by tier and replay inputs before host or registry probes."""
     _validate_scope(experiment, base_recipes)
     recipes = _select_recipes(experiment, base_recipes)
     orchestrator, projected = _orchestrator_context(experiment)
+    repo = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[3]
     config = {
-        "base": str(Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[3]),
+        "base": str(repo),
         "canonical_orchestrator": orchestrator,
         "domains": {"software": {"modules": [projected]}},
         "infrastructure": {
             "wireless_network_preset": experiment.infrastructure.network.wireless_preset,
         },
     }
-    prepare_replay_inputs(experiment.infrastructure.network, config['base'])
+    replay = prepare_replay_inputs(experiment.infrastructure.network, config['base'])
     for recipe in recipes.values():
         qemu.validate_base_recipe_sources(config, recipe)
     # Uncontributed slots still run core common setup, with the managed interpreter.
     if {vm.tier for vm in experiment.infrastructure.resources} - set(recipes):
         qemu.validate_base_recipe_sources(config, _common_recipe(
             experiment.provider.config.get("guest_release", "20.04")))
-    return recipes
+    return recipes, replay
 
 
 def _common_recipe(guest_release="20.04"):
@@ -279,8 +268,9 @@ def _common_recipe(guest_release="20.04"):
 def plan(experiment, capacities, *, repo_root, username, base_recipes=None,
          owner_admissions=()) -> LaunchPlan:
     """Plan explicit owners without reading or changing workspace or guest state."""
-    recipes_by_tier = validate_request(experiment, base_recipes=base_recipes, repo_root=repo_root)
-    launch = replace(_plan_guests(experiment, capacities, repo_root, username),
+    recipes_by_tier, replay = validate_request(
+        experiment, base_recipes=base_recipes, repo_root=repo_root)
+    launch = replace(_plan_guests(experiment, capacities, repo_root, username, replay=replay),
                      owner_admissions=tuple(owner_admissions))
     common = _common_recipe(experiment.provider.config.get("guest_release", "20.04"))
     slots = {}
@@ -292,7 +282,7 @@ def plan(experiment, capacities, *, repo_root, username, base_recipes=None,
     return launch
 
 
-def _plan_guests(experiment, capacities, repo_root, username):
+def _plan_guests(experiment, capacities, repo_root, username, *, replay=None):
     expected = ('local', *experiment.provider.config['external_physical_machines'])
     if tuple(host.owner_id for host in capacities) != expected:
         raise ValueError('QEMU requires the exact configured admitted owner order')
@@ -344,14 +334,15 @@ def _plan_guests(experiment, capacities, repo_root, username):
     }
     if "guest_release" in options:
         config["infrastructure"]["guest_release"] = guest_image(options["guest_release"]).release
-    replay = prepare_replay_inputs(experiment.infrastructure.network, repo)
+    if replay is None and experiment.infrastructure.network.trace_pair is not None:
+        replay = prepare_replay_inputs(experiment.infrastructure.network, repo)
     if replay is not None:
         config['qemu_replay'] = replay
     placement = options.get('placement')
     owner_by_vm = (None if placement is None else
                    {int(key): owner for key, owner in placement.items()})
-    rows = place_resources(experiment.infrastructure.resources, capacities, cpu_pin=options['cpu_pin'],
-                           owner_by_vm=owner_by_vm)
+    rows = place_resources(experiment.infrastructure.resources, capacities,
+                           cpu_pin=options['cpu_pin'], owner_by_vm=owner_by_vm)
     if not rows:
         raise ValueError("QEMU pilot requires at least one guest")
     owner = Machine("local", True)

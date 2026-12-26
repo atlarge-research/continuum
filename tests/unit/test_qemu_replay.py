@@ -52,15 +52,45 @@ class QemuReplayTests(unittest.TestCase):
         self.assertEqual(prepared['helper_sha256'], guest_replay.hashlib.sha256(
             (ROOT/'infrastructure/replay.py').read_bytes()).hexdigest())
 
+    @staticmethod
+    def _allocation(network):
+        experiment = _experiment(Path('/private/replay-allocation'))
+        cloud, other = experiment.infrastructure.resources
+        return replace(experiment, infrastructure=replace(
+            experiment.infrastructure, resources=(cloud, replace(other, tier='endpoint')),
+            network=network))
+
     def test_custom_trace_bytes_are_verified_before_native_work(self):
-        """A supplied digest and a valid positive timestamp schedule are both required."""
+        """Check each direction once per plan, including changes during a host probe."""
         with tempfile.TemporaryDirectory() as directory:
             trace = Path(directory)/'trace'
             trace.write_bytes(b'0\n1\n')
             digest = 'sha256:'+guest_replay.hashlib.sha256(trace.read_bytes()).hexdigest()
-            pair = TracePair(TraceFile(str(trace), digest), TraceFile(str(trace), digest))
+            downlink = Path(directory)/'downlink'
+            downlink.write_bytes(trace.read_bytes())
+            pair = TracePair(TraceFile(str(trace), digest), TraceFile(str(downlink), digest))
             settings = replace(self.settings(), wireless_preset='custom_mahimahi', trace_pair=pair)
-            self.assertTrue(replay.prepare_inputs(settings, ROOT)['custom'])
+            experiment = self._allocation(settings)
+            capacities = (HostCapacity('local', tuple(range(8))),)
+            with patch.object(guest_replay, 'validate_trace',
+                              wraps=guest_replay.validate_trace) as check:
+                launch = runtime.plan(experiment, capacities, repo_root=ROOT, username='alice')
+            self.assertCountEqual([c.args for c in check.call_args_list],
+                                  [(str(trace), digest), (str(downlink), digest)])
+            self.assertTrue(launch.config['qemu_replay']['custom'])
+
+            def change_trace(*_args):
+                downlink.write_bytes(b'0\n2\n')
+                return capacities
+
+            with patch.object(runtime, 'admit_hosts', side_effect=change_trace) as probe:
+                with self.assertRaisesRegex(ValueError, 'trace bytes'):
+                    runtime.prepare(experiment, repo_root=ROOT)
+                probe.assert_called_once()
+                probe.reset_mock()
+                with self.assertRaisesRegex(ValueError, 'trace bytes'):
+                    runtime.prepare(experiment, repo_root=ROOT)
+                probe.assert_not_called()
             trace.write_bytes(b'changed')
             with self.assertRaises(ValueError):
                 replay.prepare_inputs(settings, ROOT)
@@ -114,11 +144,7 @@ class QemuReplayTests(unittest.TestCase):
 
     def test_replay_plan_binds_build_and_helper_into_existing_generic_base(self):
         """The shared infrastructure-only base explicitly installs replay for both clones."""
-        experiment = _experiment(Path('/private/replay-allocation'))
-        resources = (experiment.infrastructure.resources[0],
-                     replace(experiment.infrastructure.resources[1], tier='endpoint'))
-        experiment = replace(experiment, infrastructure=replace(
-            experiment.infrastructure, resources=resources, network=self.settings()))
+        experiment = self._allocation(self.settings())
         launch = runtime.plan(experiment, (HostCapacity('local', tuple(range(8))),),
                               repo_root=ROOT, username='alice')
         recipes = list(launch.config['qemu_base_recipes'].values())
