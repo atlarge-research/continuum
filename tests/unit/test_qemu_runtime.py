@@ -296,8 +296,9 @@ class QemuRuntimeTests(unittest.TestCase):
             launch.config, (launch.owner,), 'base0_operator', timezone='Etc/UTC',
         )
         self.assertIn(_COMMON, {x['path'] for x in metadata['base_install_fingerprints']})
-        self.assertNotIn("pinned_guest_seed_policy", metadata["base_recipe_inputs"])
-        self.assertEqual(metadata["base_recipe_inputs"]["legacy_guest_seed_policy"], 3)
+        self.assertNotIn("legacy_guest_seed_policy", metadata["base_recipe_inputs"])
+        self.assertEqual(metadata["base_recipe_inputs"]["pinned_guest_seed_policy"], 3)
+        self.assertEqual(metadata["base_recipe_inputs"]["preloaded_images"], [])
 
     def test_core_default_sources_reject_before_host_admission(self):
         with _installed_base_fixture() as (root, _experiment_value, _prepared, _recipes):
@@ -1522,31 +1523,29 @@ class QemuRuntimeTests(unittest.TestCase):
         qemu = runtime.qemu
         owner = launch.owner
         name = owner.base_names[0]
-        with patch.object(qemu, "_base_install_playbooks_for_base_names",
-                          side_effect=AssertionError("legacy recipe fallback")):
-            before = qemu._expected_base_image_metadata(
-                launch.config, (owner,), name, timezone="Etc/UTC",
-            )
-            for key, value in cache_identity().items():
-                changed_python = dict(launch.config)
-                original = launch.config["qemu_base_recipes"][name]
-                changed_python["qemu_base_recipes"] = {
-                    name: _recipe(playbooks, {
-                        **original.variables,
-                        key: value + 1 if isinstance(value, int) else "0" * 64,
-                    }),
-                }
-                after_python = qemu._expected_base_image_metadata(
-                    changed_python, (owner,), name, timezone="Etc/UTC",
-                )
-                with self.subTest(identity_key=key):
-                    self.assertNotEqual(before["base_recipe_inputs"],
-                                        after_python["base_recipe_inputs"])
-            changed = dict(launch.config)
-            changed["qemu_base_recipes"] = {
-                name: _recipe(playbooks, {"continuum_kubeversion": "1.27.1"}),
+        before = qemu._expected_base_image_metadata(
+            launch.config, (owner,), name, timezone="Etc/UTC",
+        )
+        for key, value in cache_identity().items():
+            changed_python = dict(launch.config)
+            original = launch.config["qemu_base_recipes"][name]
+            changed_python["qemu_base_recipes"] = {
+                name: _recipe(playbooks, {
+                    **original.variables,
+                    key: value + 1 if isinstance(value, int) else "0" * 64,
+                }),
             }
-            after = qemu._expected_base_image_metadata(changed, (owner,), name, timezone="Etc/UTC")
+            after_python = qemu._expected_base_image_metadata(
+                changed_python, (owner,), name, timezone="Etc/UTC",
+            )
+            with self.subTest(identity_key=key):
+                self.assertNotEqual(before["base_recipe_inputs"],
+                                    after_python["base_recipe_inputs"])
+        changed = dict(launch.config)
+        changed["qemu_base_recipes"] = {
+            name: _recipe(playbooks, {"continuum_kubeversion": "1.27.1"}),
+        }
+        after = qemu._expected_base_image_metadata(changed, (owner,), name, timezone="Etc/UTC")
         self.assertEqual(before["base_install_playbooks"], list(playbooks))
         self.assertNotEqual(before["base_recipe_inputs"], after["base_recipe_inputs"])
         self.assertIn({"path": playbooks[0], "sha256": qemu._file_digest(root / playbooks[0])},

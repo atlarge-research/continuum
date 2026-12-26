@@ -23,7 +23,8 @@ def base_config(base_path):
         "base": str(pathlib.Path(__file__).parents[2]),
         "home": base_path,
         "mode": "cloud",
-        "module": {},
+        "ssh_pinned_host_keys": True,
+        "qemu_base_recipes": {RAW_BASE_NAME: qemu_module.BaseRecipe((), {})},
         "prefetch_image_requirements": [],
         "infrastructure": {
             "base_path": base_path,

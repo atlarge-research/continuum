@@ -263,78 +263,6 @@ def _select_base_image_rebuilds(config, machines, timezone=None, *, expected_by_
     return rebuild_names, selected_entries
 
 
-def _base_install_playbooks_for_base_names(config, machines, normalized_base_names):
-    """Return required base-image install playbooks for the selected base names.
-
-    QEMU infra-only resume still uses generic base names such as ``base0_user``.
-    Those names do not encode a tier, so planner-level tier detection skips the
-    resource-manager base install playbook. Infer cloud/edge intent from the
-    machine schedule in that compatibility path so retained infra-only runs can
-    still bake orchestrator prerequisites into shared base images.
-    """
-    from resource_manager import plans as rm_plans
-
-    try:
-        playbooks = rm_plans.build_base_image_playbooks(config, normalized_base_names)
-    except (KeyError, TypeError, ValueError):
-        playbooks = []
-
-    try:
-        infra_only = config_access.infra_only(config)
-    except (KeyError, TypeError, ValueError):
-        infra_only = False
-
-    try:
-        prepare_for_resume = infra_only and config_access.prepare_for_resume_enabled(config)
-    except (KeyError, TypeError, ValueError):
-        prepare_for_resume = False
-
-    rm_module = config.get("module", {}).get("resource_manager")
-    if not prepare_for_resume or not rm_module:
-        return playbooks
-
-    normalized_set = set(normalized_base_names)
-    for machine in machines:
-        for raw_base_name in getattr(machine, "base_names", []):
-            normalized_name = orchestration_schema.normalized_base_name(raw_base_name)
-            if normalized_name not in normalized_set:
-                continue
-            if orchestration_schema.tier_from_base_name(normalized_name) is not None:
-                continue
-
-            for tier, count in (
-                ("cloud", getattr(machine, "cloud_controller", 0) + getattr(machine, "clouds", 0)),
-                ("edge", getattr(machine, "edges", 0)),
-            ):
-                if count <= 0:
-                    continue
-                if not hasattr(rm_module, "base_install_playbook"):
-                    logging.error(
-                        "Resource manager %s does not define base_install_playbook()",
-                        config_access.orchestrator_name(config),
-                    )
-                    sys.exit(1)
-                playbook = rm_module.base_install_playbook(config, tier)
-                if playbook and playbook not in playbooks:
-                    playbooks.append(playbook)
-
-    return playbooks
-
-
-def _common_base_install_hosts_for_base_names(normalized_base_names):
-    """Return the inventory host pattern for common setup on rebuilt base VMs."""
-    groups = []
-    for normalized_name in normalized_base_names:
-        tier = orchestration_schema.tier_from_base_name(normalized_name)
-        if tier is None:
-            return "base"
-        group = "base_%s" % (tier)
-        if group not in groups:
-            groups.append(group)
-
-    return ":".join(groups) if groups else "base"
-
-
 def _repo_path(config, path):
     """Return an absolute path for one repository-relative path."""
     if os.path.isabs(path):
@@ -357,28 +285,6 @@ def _role_path(config, role_name):
         if os.path.isdir(candidate):
             return candidate
     return None
-
-
-def _playbook_role_names(config, playbook):
-    """Return role names referenced directly by an Ansible playbook."""
-    playbook_path = _repo_path(config, playbook)
-    data = _recipe_yaml(playbook_path)
-    if not isinstance(data, list) or not data or not all(isinstance(play, dict) for play in data):
-        raise RuntimeError("Invalid QEMU base playbook %s: expected plays" % playbook_path)
-
-    role_names = []
-    for play in data:
-        roles = play.get("roles", [])
-        if not isinstance(roles, list):
-            raise RuntimeError("Invalid QEMU base playbook roles: %s" % playbook_path)
-        for role in roles:
-            role_name = role if isinstance(role, str) else None
-            if isinstance(role, dict):
-                role_name = role.get("role")
-            if not isinstance(role_name, str) or not role_name or "{{" in role_name:
-                raise RuntimeError("QEMU base playbook requires literal roles: %s" % playbook_path)
-            role_names.append(role_name)
-    return role_names
 
 
 def _file_digest(path):
@@ -415,23 +321,6 @@ def _recipe_yaml(path):
             return yaml.safe_load(filep)
     except (OSError, yaml.YAMLError) as exc:
         raise RuntimeError("Cannot read QEMU base recipe %s: %s" % (path, exc)) from exc
-
-
-def _literal_role_includes(value):
-    """Yield literal included roles and their explicit task vars, including blocks."""
-    if isinstance(value, list):
-        for item in value:
-            yield from _literal_role_includes(item)
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            if key in ("include_role", "import_role", "ansible.builtin.include_role",
-                       "ansible.builtin.import_role"):
-                name = item.get("name") if isinstance(item, dict) else item
-                if not isinstance(name, str) or not name or "{{" in name:
-                    raise RuntimeError("QEMU base cache requires literal included role names")
-                yield name, value.get("vars", {})
-            elif key in ("block", "rescue", "always"):
-                yield from _literal_role_includes(item)
 
 
 def _validate_base_role_sources(path):
@@ -831,40 +720,6 @@ def _canonical_source_closure(config, playbooks, variables):
     return roles, sorted(files)
 
 
-def _base_recipe_roles(config, playbooks, raw_base_name, *, variables=None, source_files=None):
-    """Resolve the current recipes' literal role closure, not general Ansible logic."""
-    if variables is not None:
-        roles, files = _canonical_source_closure(config, playbooks, variables)
-        if source_files is not None:
-            source_files.extend(files)
-        return roles
-    pending = [(name, {}) for playbook in playbooks
-               for name in _playbook_role_names(config, playbook)]
-    roles = []
-    visited = set()
-    while pending:
-        name, overrides = pending.pop(0)
-        if name in visited:
-            continue
-        visited.add(name)
-        if name == "mahimahi" and not _mahimahi_enabled(config):
-            continue
-        # This is the explicit hostname condition in k8s_base_install.yml.
-        if name == "k8s_binary_override" and not any(
-            token in raw_base_name for token in ("kubecontrol", "kube_kata")
-        ):
-            continue
-        path = _role_path(config, name)
-        if not path:
-            raise RuntimeError("Cannot resolve required QEMU base role: %s" % name)
-        _validate_base_role_sources(path)
-        roles.append((name, path, overrides))
-        for task_path in _files_under(os.path.join(path, "tasks")):
-            if task_path.endswith((".yml", ".yaml")):
-                pending.extend(_literal_role_includes(_recipe_yaml(task_path)))
-    return roles
-
-
 def _resolved_recipe_value(value, context, label):
     """Render only a known copied-source/version field with inventory input values."""
     if not isinstance(value, str) or not value.strip():
@@ -890,9 +745,8 @@ def _node_archive_source(variables, overrides):
     return path
 
 
-def _copied_base_recipe_inputs(config, roles, variables=None):
+def _copied_base_recipe_inputs(config, roles, variables):
     """Return required copied files and values actually consumed by these roles."""
-    canonical = variables is not None
     copied = []
     inputs = {}
     relevant = {name for name, _path, _overrides in roles}
@@ -903,17 +757,6 @@ def _copied_base_recipe_inputs(config, roles, variables=None):
         "continuum_repo_root": os.path.abspath(config.get("base", ".")),
         "continuum_resource_manager_type": config_access.orchestrator_name(config),
     }
-    if variables is None:
-        version = config_access.orchestrator_overrides(config, ["kube_version"]).get(
-            "kube_version", "v1.27.0"
-        )
-        context.update({
-            "kubeversionstrp": version.replace(".", ""),
-            "continuum_kubeversionstrp": version.replace(".", ""),
-            "kubeversion_major": version[:-2],
-            "continuum_kubeversion_major": version[:-2],
-        })
-    variables = variables or {}
     context.update(variables)
     if relevant.intersection({"containerd_setup", "docker_setup"}):
         inputs["registry"] = variables.get(
@@ -928,10 +771,10 @@ def _copied_base_recipe_inputs(config, roles, variables=None):
             continue
         defaults_path = os.path.join(path, "defaults", "main.yml")
         defaults = _recipe_yaml(defaults_path) or {}
-        if (name in {"k8s_binary_override", "kubecontrol_node"} and canonical
+        if (name in {"k8s_binary_override", "kubecontrol_node"}
             and key not in variables and key not in overrides):
             raise RuntimeError(f"Canonical base requires explicit admitted {key}")
-        node_archive = canonical and name == "kubecontrol_node"
+        node_archive = name == "kubecontrol_node"
         if node_archive:
             resolved = _node_archive_source(variables, overrides)
         else:
@@ -941,7 +784,7 @@ def _copied_base_recipe_inputs(config, roles, variables=None):
             inputs["kubeedge_repo_major_minor"] = resolved
             continue
         source = _repo_path(config, resolved)
-        if canonical and name == "containerd_setup":
+        if name == "containerd_setup":
             root, candidate = Path(config["base"]), Path(source)
             if (".." in candidate.parts or not candidate.is_relative_to(root)
                 or any(item.is_symlink() for item in (candidate, *candidate.parents)
@@ -1055,17 +898,14 @@ def validate_base_recipe_variables(variables):
 def validate_base_recipe_sources(config, recipe):
     """Admit complete static sources and required copied inputs before effects."""
     validate_base_recipe_variables(recipe.variables)
-    source_files = []
-    roles = _base_recipe_roles(config, recipe.playbooks, "", variables=recipe.variables,
-                               source_files=source_files)
+    roles, source_files = _canonical_source_closure(config, recipe.playbooks, recipe.variables)
     _copied_base_recipe_inputs(config, roles, recipe.variables)
     return source_files
 
 
 def _canonical_base_recipe(config, raw_base_name):
-    if "qemu_base_recipes" not in config:
-        return None
-    recipe = config["qemu_base_recipes"].get(raw_base_name)
+    recipes = config.get("qemu_base_recipes")
+    recipe = recipes.get(raw_base_name) if isinstance(recipes, Mapping) else None
     if not isinstance(recipe, BaseRecipe):
         raise ValueError(f"Missing canonical QEMU base recipe for {raw_base_name}")
     return recipe
@@ -1083,27 +923,20 @@ def _base_cache_variables(config, variables, fingerprints):
     return {**variables, "continuum_repo_root": "."}
 
 
-def _expected_base_image_metadata(config, machines, raw_base_name, timezone=None):
+def _expected_base_image_metadata(config, _machines, raw_base_name, timezone=None):
     """Return the expected ready-marker payload for one base image."""
     recipe = _canonical_base_recipe(config, raw_base_name)
-    if recipe is None:
-        normalized_name = orchestration_schema.normalized_base_name(raw_base_name)
-        playbooks = _base_install_playbooks_for_base_names(config, machines, [normalized_name])
-        variables = None
-    else:
-        playbooks = list(recipe.playbooks)
-        variables = dict(recipe.variables)
+    playbooks = list(recipe.playbooks)
+    variables = dict(recipe.variables)
     recipe_inputs = {
         "timezone": _controller_timezone() if timezone is None else timezone,
-        "mahimahi_enabled": (variables.get('continuum_enable_mahimahi', False)
-                             if variables is not None else _mahimahi_enabled(config)),
+        "mahimahi_enabled": variables.get("continuum_enable_mahimahi", False),
+        "pinned_guest_seed_policy": 3,
+        "preloaded_images": [],
     }
     image = guest_image(config["infrastructure"].get("guest_release", "20.04"))
     if image.release != "20.04":
         recipe_inputs["guest_image"] = image.identity()
-    seed_policy = ("pinned_guest_seed_policy" if config.get("ssh_pinned_host_keys")
-                   else "legacy_guest_seed_policy")
-    recipe_inputs[seed_policy] = 3
     source_files = []
     if recipe_inputs["mahimahi_enabled"]:
         source = os.path.join(
@@ -1114,30 +947,20 @@ def _expected_base_image_metadata(config, machines, raw_base_name, timezone=None
     fingerprint_playbooks = list(playbooks)
     if "playbooks/infrastructure/common_base_install.yml" not in fingerprint_playbooks:
         fingerprint_playbooks.append("playbooks/infrastructure/common_base_install.yml")
-    roles = _base_recipe_roles(config, fingerprint_playbooks, raw_base_name,
-                               variables=variables, source_files=source_files)
-    if variables is None:
-        copied_files, copied_inputs = _copied_base_recipe_inputs(config, roles)
-    else:
-        copied_files, copied_inputs = _copied_base_recipe_inputs(config, roles, variables)
+    roles, files = _canonical_source_closure(config, fingerprint_playbooks, variables)
+    source_files.extend(files)
+    copied_files, copied_inputs = _copied_base_recipe_inputs(config, roles, variables)
     source_files.extend(copied_files)
     recipe_inputs.update(copied_inputs)
-    recipe_inputs["preloaded_images"] = []
-    if recipe is None:
-        from infrastructure import image_registry  # pylint: disable=import-outside-toplevel
-        recipe_inputs["preloaded_images"] = image_registry.qemu_base_preload_identities(
-            config, machines, raw_base_name,
-        )
     fingerprints = _base_install_fingerprints(
         config, fingerprint_playbooks, additional_files=source_files, roles=roles)
-    if variables is not None:
-        if any(name == "kubecontrol_node" for name, _, _ in roles):
-            archive = variables["rm_k8s_binary_override_tarball_path"]
-            pin = {"path": os.path.relpath(archive, config["base"]),
-                   "sha256": variables["rm_kubecontrol_node_archive_sha256"]}
-            if pin not in fingerprints:
-                raise ValueError("Kubernetes node archive differs from the admitted pin")
-        recipe_inputs["canonical_variables"] = _base_cache_variables(config, variables, fingerprints)
+    if any(name == "kubecontrol_node" for name, _, _ in roles):
+        archive = variables["rm_k8s_binary_override_tarball_path"]
+        pin = {"path": os.path.relpath(archive, config["base"]),
+               "sha256": variables["rm_kubecontrol_node_archive_sha256"]}
+        if pin not in fingerprints:
+            raise ValueError("Kubernetes node archive differs from the admitted pin")
+    recipe_inputs["canonical_variables"] = _base_cache_variables(config, variables, fingerprints)
     return {
         "schema_version": 1,
         "status": "ready",
@@ -1195,7 +1018,7 @@ def _base_image_cache_invalid_reason(config, machines, raw_base_name, machine=No
     if variables.get("continuum_repo_root") == ".":
         # Old ready markers are valid at their original locator with all old fields intact.
         recipe = _canonical_base_recipe(config, raw_base_name)
-        if recipe is not None and recipe.variables.get("continuum_repo_root") == config["base"]:
+        if recipe.variables.get("continuum_repo_root") == config["base"]:
             original = {**variables, "continuum_repo_root": config["base"]}
             old_inputs = {**inputs, "canonical_variables": original}
             if payload == {**expected, "base_recipe_inputs": old_inputs}:

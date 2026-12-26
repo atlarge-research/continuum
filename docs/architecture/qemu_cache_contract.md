@@ -14,13 +14,13 @@ For a valid slot preserve the QCOW2, marker, ownership, mode and ACL. Retire new
 
 QEMU seed policy 3 supplies each guest’s static address through [NoCloud network configuration](https://docs.cloud-init.io/en/latest/reference/datasources/nocloud.html#network-config) at boot. New guests use SSH keys with password login and root access over SSH disabled. The initial SSH check waits for cloud-init to finish before setup. Before shutdown a base removes `/etc/netplan/50-cloud-init.yaml` so clones start without the base address. Rebuild bases with an old or missing policy, including legacy bases. Never edit a marker to claim this work.
 
-The marker compares the RM execution playbooks and sorted content hashes for:
+Each slot requires an explicit recipe before the owner cache is queried. The marker records the selected playbooks and compares content hashes for the following inputs.
 
-- Those playbooks and the separately executed common base-install playbook.
-- Active direct roles and their literal include_role/import_role dependencies. The current included dependencies are KubeEdge's Docker/containerd roles.
+- The recipe playbooks and the common base-install playbook.
+- Active roles and their literal dependencies, including KubeEdge's Docker and containerd roles.
 - Common netperf sources/defaults and, only when enabled, Mahimahi role files and its available cached source payload, excluding .git as the role does.
-- The resolved containerd config.toml copied by the selected role, including KubeEdge's explicit Kubernetes source rather than a guessed stack-local path.
-- The explicit local Kubernetes node archive when selected. Both the legacy override and the [instrumented recipes](../projects/columbo_on_continuum.md#explicit-software-inputs) require a source. Missing inputs stop recipe resolution before cache use.
+- The resolved containerd `config.toml` copied by the selected role, including KubeEdge's explicit Kubernetes source.
+- The local Kubernetes node archive when selected. The [instrumented recipes](../projects/columbo_on_continuum.md#explicit-software-inputs) check the archive against the admitted pin.
 
 The `base_recipe_inputs` mapping records the controller timezone, Mahimahi enablement and source availability, the registry endpoint where Docker or containerd uses it and KubeEdge's consumed repository version. Base recipes require an empty prefetch list and record `preloaded_images: []`. The [image staging path](runtime_execution_pipeline.md#br23-workload-image-release) verifies workloads separately.
 
@@ -62,6 +62,6 @@ Require exit zero and `phase_leg.json` with `phase_completed: software` and `gue
 
 ## Limits
 
-This is a bounded recipe check, not a general Ansible interpreter or a bit-reproducibility guarantee. Literal included roles are followed conservatively; dynamic role names are unsupported. The existing Mahimahi and instrumented-binary conditions are handled explicitly. Unrelated benchmark frequency/duration, topology and Git revision are not baked inputs. The stock Kubernetes 1.27 runtime pins kubeadm, kubelet and kubectl to `1.27.0-2.1` and containerd.io to `1.7.27-1`; those recipe variables enter the cache identity. Legacy callers using role defaults need separate installed-version evidence. Selecting another `kube_version` does not qualify a new cohort; the separately pinned 1.35 cohort has its own qualification gates.
+The recipe check follows literal role includes and rejects dynamic role names. It handles the Mahimahi and instrumented-binary conditions explicitly. Benchmark frequency and duration, topology and Git revision do not enter the base identity. Stock Kubernetes 1.27 pins kubeadm, kubelet and kubectl to `1.27.0-2.1` and containerd.io to `1.7.27-1`. The recipe variables include those pins. The 1.35 cohort has its own pins and qualification gates. Changing `kube_version` alone cannot qualify a new cohort.
 
 The default Ubuntu image/download provenance and mutable upstream apt/source contents remain limitations. Base/workload VM disks and cloud-init ISOs are not hashed. Concurrent external changes to recipe sources or registry tags during a build are not synchronized; do not mutate these inputs concurrently. Cache tests do not renew runtime or reproduction certification. See the [acceptance gates](../development/rework_milestone_release_plan.md#5-exact-candidate-acceptance).

@@ -351,8 +351,8 @@ class QemuBaseImageMetadataTests(unittest.TestCase):
     def test_publication_path_and_canonical_payload_are_inert_argv_data(self):
         raw_base_name = "base0_peer user;$(touch SHOULD_NOT_EXIST)"
         with tempfile.TemporaryDirectory(prefix="continuum publish ; ") as tempdir:
-            config = base_config(tempdir)
             machine = base_machine(is_local=False, raw_base_name=raw_base_name)
+            config = self._pinned_config(tempdir, [machine])
             machine.process.return_value = cache_protocol({"status": "ok"})
 
             qemu_module._write_base_image_metadata(
@@ -855,9 +855,8 @@ class QemuBaseImageMetadataTests(unittest.TestCase):
 
     def test_base_image_cache_invalid_without_metadata(self):
         with tempfile.TemporaryDirectory() as tempdir:
-            config = {"infrastructure": {"base_path": tempdir}, "module": {},
-                      "prefetch_image_requirements": []}
-            raw_base_name = "base_cloud_kubernetes_np1_mm0_0_continuum-smoke"
+            raw_base_name = RAW_BASE_NAME
+            config = base_config(tempdir)
             images_dir = pathlib.Path(tempdir) / ".continuum" / "images"
             images_dir.mkdir(parents=True, exist_ok=True)
             (images_dir / ("%s.qcow2" % (raw_base_name))).write_text("", encoding="utf-8")
@@ -869,9 +868,8 @@ class QemuBaseImageMetadataTests(unittest.TestCase):
 
     def test_base_image_cache_valid_with_matching_metadata(self):
         with tempfile.TemporaryDirectory() as tempdir:
-            config = {"infrastructure": {"base_path": tempdir}, "module": {},
-                      "prefetch_image_requirements": []}
-            raw_base_name = "base_cloud_kubernetes_np1_mm0_0_continuum-smoke"
+            raw_base_name = RAW_BASE_NAME
+            config = base_config(tempdir)
             images_dir = pathlib.Path(tempdir) / ".continuum" / "images"
             images_dir.mkdir(parents=True, exist_ok=True)
             (images_dir / ("%s.qcow2" % (raw_base_name))).write_bytes(b"qcow2")
@@ -882,195 +880,13 @@ class QemuBaseImageMetadataTests(unittest.TestCase):
                 qemu_module._base_image_cache_invalid_reason(config, [], raw_base_name)
             )
 
-    def test_infra_only_base_install_playbooks_require_resume_prep(self):
-        rm_module = mock.Mock(
-            base_install_playbook=mock.Mock(
-                side_effect=lambda _config, tier: "playbooks/%s_base.yml" % (tier)
+    def test_missing_recipe_fails_before_owner_cache_access(self):
+        """A stale owner cache cannot supply a missing recipe."""
+        machine = base_machine()
+        config = base_config("/unused")
+        del config["qemu_base_recipes"]
+        with self.assertRaisesRegex(ValueError, "Missing canonical QEMU base recipe"):
+            qemu_module._base_image_cache_invalid_reason(
+                config, [machine], RAW_BASE_NAME, machine=machine,
             )
-        )
-        config = {
-            "mode": "cloud",
-            "module": {"resource_manager": rm_module},
-            "domains": {
-                "run": {
-                    "targets": ["infrastructure"],
-                    "prepare_for_resume": False,
-                }
-            },
-        }
-        raw_base_name = "base0_continuum-smoke"
-        machines = [
-            mock.Mock(
-                base_names=[raw_base_name],
-                cloud_controller=1,
-                clouds=1,
-                edges=0,
-                endpoints=0,
-            )
-        ]
-
-        playbooks = qemu_module._base_install_playbooks_for_base_names(
-            config,
-            machines,
-            [orchestration_schema.normalized_base_name(raw_base_name)],
-        )
-
-        self.assertEqual(playbooks, [])
-        rm_module.base_install_playbook.assert_not_called()
-
-    def test_base_image_cache_invalid_when_required_playbooks_change(self):
-        with tempfile.TemporaryDirectory() as tempdir:
-            repo_root = pathlib.Path(tempdir)
-            for relative in ("playbooks/cloud_base.yml", "playbooks/edge_base.yml",
-                             "playbooks/infrastructure/common_base_install.yml"):
-                path = repo_root / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("---\n- hosts: base\n  tasks: []\n", encoding="utf-8")
-            config = {
-                "base": tempdir,
-                "prefetch_image_requirements": [],
-                "mode": "cloud",
-                "module": {
-                    "resource_manager": mock.Mock(
-                        base_install_playbook=mock.Mock(
-                            side_effect=lambda _config, tier: "playbooks/%s_base.yml" % (tier)
-                        )
-                    )
-                },
-                "infrastructure": {"base_path": tempdir},
-                "domains": {
-                    "run": {
-                        "targets": ["infrastructure"],
-                        "prepare_for_resume": True,
-                    }
-                },
-            }
-            raw_base_name = "base0_continuum-smoke"
-            images_dir = pathlib.Path(tempdir) / ".continuum" / "images"
-            images_dir.mkdir(parents=True, exist_ok=True)
-            (images_dir / ("%s.qcow2" % (raw_base_name))).write_bytes(b"qcow2")
-            machines = [
-                mock.Mock(
-                    base_names=[raw_base_name],
-                    cloud_controller=1,
-                    clouds=1,
-                    edges=0,
-                    endpoints=1,
-                )
-            ]
-            (images_dir / ("%s.meta.json" % (raw_base_name))).write_text(
-                json.dumps(
-                    {
-                        "schema_version": 1,
-                        "status": "ready",
-                        "guest_user": orchestration_schema.guest_login_name(raw_base_name),
-                        "base_install_playbooks": [],
-                    }
-                ),
-                encoding="utf-8",
-            )
-
-            self.assertEqual(
-                qemu_module._base_image_cache_invalid_reason(config, machines, raw_base_name),
-                "metadata base_install_playbooks mismatch",
-            )
-
-    def test_base_image_cache_invalid_when_base_install_role_changes(self):
-        with tempfile.TemporaryDirectory() as tempdir:
-            repo_root = pathlib.Path(tempdir)
-            playbook_path = repo_root / "playbooks/resource_manager/k8s_base_install.yml"
-            playbook_path.parent.mkdir(parents=True)
-            playbook_path.write_text(
-                "---\n- hosts: base_cloud\n  roles:\n    - role: containerd_setup\n",
-                encoding="utf-8",
-            )
-            role_task_path = (
-                repo_root
-                / "roles/resource_manager/containerd_setup/tasks/main.yml"
-            )
-            role_task_path.parent.mkdir(parents=True)
-            role_task_path.write_text("---\n- debug:\n    msg: old\n", encoding="utf-8")
-            defaults = role_task_path.parents[1] / "defaults/main.yml"
-            defaults.parent.mkdir()
-            copied_config = repo_root / "config.toml"
-            copied_config.write_text("# copied containerd config\n", encoding="utf-8")
-            common = repo_root / "playbooks/infrastructure/common_base_install.yml"
-            common.parent.mkdir(parents=True)
-            common.write_text("---\n- hosts: base\n  tasks: []\n", encoding="utf-8")
-            defaults.write_text(
-                '---\nrm_containerd_setup_config_src: "%s"\n' % copied_config,
-                encoding="utf-8",
-            )
-
-            config = {
-                "base": tempdir,
-                "mode": "cloud",
-                "module": {
-                    "resource_manager": mock.Mock(
-                        base_install_playbook=mock.Mock(
-                            return_value="playbooks/resource_manager/k8s_base_install.yml"
-                        )
-                    )
-                },
-                "infrastructure": {"base_path": tempdir},
-                "prefetch_image_requirements": [],
-                "domains": {
-                    "software": {"modules": [
-                        {"id": "rm", "type": "kubernetes", "config": {"kube_version": "v1.27.0"}}
-                    ]},
-                    "run": {
-                        "targets": ["infrastructure"],
-                        "prepare_for_resume": True,
-                    }
-                },
-            }
-            raw_base_name = "base0_continuum-smoke"
-            images_dir = pathlib.Path(tempdir) / ".continuum" / "images"
-            images_dir.mkdir(parents=True, exist_ok=True)
-            (images_dir / ("%s.qcow2" % (raw_base_name))).write_bytes(b"qcow2")
-            machines = [
-                mock.Mock(
-                    base_names=[raw_base_name],
-                    cloud_controller=1,
-                    clouds=1,
-                    edges=0,
-                    endpoints=1,
-                )
-            ]
-            (images_dir / ("%s.meta.json" % (raw_base_name))).write_text(
-                json.dumps(
-                    {
-                        "schema_version": 1,
-                        "status": "ready",
-                        "guest_user": orchestration_schema.guest_login_name(raw_base_name),
-                        "base_install_playbooks": [
-                            "playbooks/resource_manager/k8s_base_install.yml"
-                        ],
-                        "base_install_fingerprints": [],
-                    }
-                ),
-                encoding="utf-8",
-            )
-
-            self.assertEqual(
-                qemu_module._base_image_cache_invalid_reason(
-                    config,
-                    machines,
-                    raw_base_name,
-                ),
-                "metadata base_install_fingerprints mismatch",
-            )
-
-    def test_common_base_install_hosts_target_only_rebuilt_tiers(self):
-        self.assertEqual(
-            qemu_module._common_base_install_hosts_for_base_names(
-                ["base_cloud_kubeedge_np1", "base_edge_kubeedge_np1"]
-            ),
-            "base_cloud:base_edge",
-        )
-
-    def test_common_base_install_hosts_falls_back_for_legacy_base_names(self):
-        self.assertEqual(
-            qemu_module._common_base_install_hosts_for_base_names(["base0_continuum-smoke"]),
-            "base",
-        )
+        machine.process.assert_not_called()
