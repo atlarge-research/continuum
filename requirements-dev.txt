@@ -1,8 +1,5 @@
 -r requirements.txt
 
-# Legacy resource manager regression tests.
-requests==2.32.3
-
 ansible-lint==26.11.0
 black==26.10.1
 pylint==3.3.9

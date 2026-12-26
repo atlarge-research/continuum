@@ -221,6 +221,7 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                      'tags': [], 'references': []}],
                     'processes': {'local': {'serviceName': 'kata'}}}]}
             calls = []
+            delayed = {f'{100:032x}'}
             class Response(io.BytesIO):
                 def getcode(self):
                     return 200
@@ -231,6 +232,9 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                     if parsed.path == '/api/traces':
                         tags = json.loads(parse_qs(parsed.query)['tags'][0])
                         tid = f'{int(tags["container_id"], 16):032x}'
+                        if tid in delayed:
+                            delayed.remove(tid)
+                            return Response(b'{"data": []}')
                     else:
                         self_test.assertEqual(parsed.query, 'raw=true')
                         tid = parsed.path.rsplit('/', 1)[-1]
@@ -247,20 +251,39 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                     program = shlex.split(argv[-1])[-1]
                     exec(compile(program, '<fixed trace reads>', 'exec'), {})
                 return 0, output.getvalue().encode(), b''
-            with (patch.object(run, 'collector'),
+            with (patch.object(run, 'collector'), patch.object(kata_runtime.time, 'sleep'),
                   patch.object(kata_runtime.execution, 'capture', side_effect=capture)):
                 run.traces()
             proof = json.loads((root/'benchmark/trace-proof.json').read_bytes())
             self.assertEqual(len(proof['pods']), 100)
             self.assertGreater(sum(len(json.dumps(value).encode())
                                    for value in documents.values()), 16*1024*1024)
-            self.assertEqual([len(paths) for paths in calls], [16]*6+[4]+[16]*6+[4])
-            self.assertEqual(len(list((root/'benchmark').glob('command-*.stdout'))), 14)
+            # Only the last search was empty. Retry it and reread the exact trace.
+            self.assertEqual([len(paths) for paths in calls], [16]*6+[4]+[16]*6+[3, 1, 1])
+            self.assertEqual(calls[-2], calls[6][-1:])
+            self.assertEqual(len(list((root/'benchmark').glob('command-*.stdout'))), len(calls))
             documents[f'{100:032x}']['data'][0]['spans'][0]['tags'][1]['value'] = CID
             with (patch.object(run, 'collector'),
                   patch.object(kata_runtime.execution, 'capture', side_effect=capture),
                   self.assertRaises(ValueError)):
                 run.traces()
+            self.assertIsNone(run.phase_deadline)
+
+    def test_kata_missing_traces_expire_without_a_proof(self):
+        """Empty collector searches can retry only within the shared deadline."""
+        with tempfile.TemporaryDirectory() as temporary:
+            run = kata_runtime._Run(Path(temporary), None, None, None, REF,
+                                    PIN['config_digest'], {}, REF, 'owner', applications=100)
+            run.proofs = {str(i): {'current': {'container_id': f'{i+1:064x}',
+                                               'sandbox_id': f'{i+101:064x}'}} for i in range(100)}
+            with (patch.object(run, 'collector'), patch.object(kata_runtime.time, 'sleep'),
+                  patch.object(kata_runtime.time, 'monotonic', side_effect=[0, 1, 29, 30]),
+                  patch.object(run, 'trace_documents', return_value=[{'data': []}]*100) as read,
+                  self.assertRaisesRegex(ValueError, 'Missing current Kata trace anchors')):
+                run.traces()
+            self.assertEqual(read.call_count, 2)
+            self.assertNotIn('trace-proof.json', run.artifacts)
+            self.assertEqual(run.trace_count, 0)
             self.assertIsNone(run.phase_deadline)
 
     def test_kata_collector_chunks_preserve_failed_raw_responses(self):

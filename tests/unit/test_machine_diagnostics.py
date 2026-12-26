@@ -12,7 +12,6 @@ from infrastructure.qemu import qemu as qemu_module
 from infrastructure import ansible as infrastructure_ansible
 from infrastructure import machine as machine_module
 from infrastructure.machine import Machine
-from resource_manager.endpoint import endpoint as endpoint_module
 
 
 class MachineProcessDiagnosticsTests(unittest.TestCase):
@@ -444,77 +443,6 @@ class MachineProcessCommandShapeTests(unittest.TestCase):
             machine.process({}, ["printf first", "printf second"], shell=True),
             [[['first'], []], [['second'], []]],
         )
-
-
-class EndpointDockerStartDiagnosticsTests(unittest.TestCase):
-    class _FakeMachine:
-        def __init__(self, results):
-            self.results = results
-            self.calls = []
-
-        def process(self, config, commands, ssh=None):
-            self.calls.append({"config": config, "commands": commands, "ssh": ssh})
-            return self.results
-
-    def test_docker_container_status_command_uses_remote_shell_quotes(self):
-        command = endpoint_module._DOCKER_CONTAINER_STATUS_COMMAND
-
-        self.assertEqual(
-            command,
-            'docker container ls -a --format "{{.ID}}: {{.Status}} {{.Names}}"',
-        )
-        self.assertNotIn("\\\"", command)
-
-    def test_docker_start_allows_pull_progress_with_container_id(self):
-        stderr = [
-            "Unable to find image '192.168.1.104:5000/image:latest' locally\n"
-            "latest: Pulling from image\n"
-            "Digest: sha256:abc\n"
-            "Status: Downloaded newer image for 192.168.1.104:5000/image:latest\n"
-            "WARNING: Your kernel does not support swap limit capabilities or the "
-            "cgroup is not mounted. Memory limited without swap."
-        ]
-
-        self.assertFalse(endpoint_module._docker_start_stderr_is_fatal(["abc123"], stderr))
-
-    def test_docker_start_treats_daemon_error_as_fatal_even_with_output(self):
-        stderr = ["docker: Error response from daemon: pull access denied for image."]
-
-        self.assertTrue(endpoint_module._docker_start_stderr_is_fatal(["abc123"], stderr))
-
-    def test_docker_start_requires_container_id_before_accepting_stderr(self):
-        stderr = ["WARNING: Your kernel does not support swap limit capabilities."]
-
-        self.assertTrue(endpoint_module._docker_start_stderr_is_fatal([], stderr))
-
-    def test_remove_existing_endpoint_containers_ignores_absent_container(self):
-        machine = self._FakeMachine(
-            [([], ["Error: No such container: cloud0_endpoint0"])]
-        )
-
-        endpoint_module._remove_existing_endpoint_containers(
-            {},
-            [machine],
-            ["cloud0_endpoint0"],
-            sshs=["endpoint0@192.168.100.4"],
-        )
-
-        self.assertEqual(
-            machine.calls[0]["commands"],
-            [["docker", "container", "rm", "--force", "cloud0_endpoint0"]],
-        )
-        self.assertEqual(machine.calls[0]["ssh"], ["endpoint0@192.168.100.4"])
-
-    def test_remove_existing_endpoint_containers_fails_on_real_error(self):
-        machine = self._FakeMachine([([], ["permission denied"])])
-
-        with self.assertRaises(SystemExit):
-            endpoint_module._remove_existing_endpoint_containers(
-                {},
-                [machine],
-                ["cloud0_endpoint0"],
-                sshs=["endpoint0@192.168.100.4"],
-            )
 
 
 class AnsibleCheckOutputDiagnosticsTests(unittest.TestCase):

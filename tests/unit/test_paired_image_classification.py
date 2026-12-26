@@ -286,6 +286,8 @@ class DockerTranscript:
         image = self.images[role]
         if args[1] == "version":
             return 0, b'{"Server":{"Version":"20.10.24"}}', b""
+        if operation in (["image", "pull"], ["image", "inspect"], ["container", "create"]):
+            self_test.assertEqual(args[-1], image.immutable_ref)
         if operation == ["image", "pull"]:
             return 0, b"pulled\n", b""
         if operation == ["image", "inspect"]:
@@ -323,7 +325,7 @@ class DockerTranscript:
             return 0, b"started\n", b""
         if operation == ["container", "inspect"]:
             record = self.records[vm]
-            if len(self.started) == len(self.roles):
+            if len(self.started) == len(self.roles) and not (self.failure == "running" and vm == 1):
                 record["State"]["Status"] = "exited"
                 record["State"].update(Running=False, Pid=0)
                 if self.failure == "exit" and vm == 1:
@@ -393,13 +395,15 @@ class PairedLifecycleTests(unittest.TestCase):
         directory = Path(temporary.name) / ("a" * 32)
         directory.mkdir(mode=0o700)
         transcript = DockerTranscript(staged, failure=failure, count=count)
-        clock = iter(range(0, 10000, 100)) if failure in ('readiness', 'processes') else None
+        clock = failure in ('readiness', 'processes', 'running')
         with ExitStack() as stack:
             stack.enter_context(mock.patch.object(paired, "capture",
                                                    side_effect=transcript.capture))
             stack.enter_context(mock.patch.object(paired.time, "sleep"))
             if clock:
-                stack.enter_context(mock.patch.object(paired.time, "monotonic", side_effect=clock))
+                stack.enter_context(mock.patch.object(
+                    paired.time, "monotonic", side_effect=iter(range(0, 10000, 100)),
+                ))
             try:
                 evidence = runtime.run_benchmark(experiment, prepared.plan, deployment, None,
                                                  staged, forwards, directory)
@@ -629,7 +633,7 @@ class PairedLifecycleTests(unittest.TestCase):
         """Independent workload and collection failures still reach both cleanups."""
         for failure in ("subscriber.image pull", "publisher.container create",
                         "publisher.container start", "readiness", "exit", "oom", "restart",
-                        "policy", "counts", "subscriber.container logs"):
+                        "policy", "counts", "running", "subscriber.container logs"):
             with self.subTest(failure=failure):
                 _directory, evidence, transcript, _prepared = self.run_case(failure)
                 self.assertNotEqual(evidence.status, "succeeded")
@@ -638,6 +642,8 @@ class PairedLifecycleTests(unittest.TestCase):
                 self.assertEqual(transcript.records, {})
                 if failure == "readiness":
                     self.assertEqual(evidence.status, "readiness_timeout")
+                if failure == "running":
+                    self.assertIn("completion timed out", evidence.detail)
 
     def test_full_sixty_record_pair_matches_configured_completion_counts(self):
         """The first physical case's configured 60 records require all actual series."""
@@ -671,6 +677,13 @@ class PairedLifecycleTests(unittest.TestCase):
         self.assertEqual(kernel['status'], 'incomplete')
         self.assertEqual(set(kernel['samples']), {'subscriber', 'publisher.1'})
         self.assertTrue(all(row['status'] == 'unobserved' for row in kernel['samples'].values()))
+
+    def test_failed_removal_leaves_peer_cleanup_intact(self):
+        """A daemon refusal on one VM must remain visible after cleaning the other."""
+        _directory, evidence, transcript, _prepared = self.run_case("subscriber.container rm")
+        self.assertEqual(evidence.cleanup, "failed")
+        self.assertIn("container rm", evidence.cleanup_detail)
+        self.assertEqual(set(transcript.records), {2})
 
     def test_foreign_identity_blocks_removal_but_other_owned_container_is_cleaned(self):
         """An ownership mismatch blocks deletion of that identity only."""
