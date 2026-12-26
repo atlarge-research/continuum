@@ -19,7 +19,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class CanonicalInvocationTests(unittest.TestCase):
-    def test_standalone_classification_uses_its_own_valid_pins_without_operational_a3_policy(self):
+    def test_standalone_classification_uses_its_own_valid_pins_without_operational_policy(self):
+        """Independent CLI runs may select other compatible workload images."""
         import yaml
         from input.configuration.resolved_lock import prepare_lock, _intent
         from input.configuration.resolve_experiment import resolve_experiment

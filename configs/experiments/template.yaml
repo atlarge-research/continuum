@@ -37,4 +37,4 @@ infrastructure:
 
 # Use the benchmark target with one benchmark mapping.
 # See benchmark_smoke/03_application_k8s_image_classification.yaml for a
-# retained software continuation with operator-supplied image pins.
+# retained software continuation with pinned images and operator-supplied archive paths.

@@ -10,7 +10,6 @@ from input.configuration import resume_contract
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
 from modules.runtime_dispatch import load_benchmark_runtime
-from tests.unit.workload_fixtures import pilot_pin_fixture
 
 
 class ResumeContractTests(unittest.TestCase):
@@ -22,7 +21,6 @@ class ResumeContractTests(unittest.TestCase):
         ]
 
         root = Path(__file__).resolve().parents[2]
-        _, benchmark_pins = pilot_pin_fixture()
         with tempfile.TemporaryDirectory() as temporary:
             private = Path(temporary)
             software_path = private / 'software.yaml'
@@ -39,8 +37,6 @@ class ResumeContractTests(unittest.TestCase):
                 environment_path.write_text(yaml.safe_dump(environment), encoding='utf-8')
                 document['use'] = {'environment': str(environment_path),
                                    'software': str(software_path)}
-                if 'benchmark' in document:
-                    document['benchmark']['config']['image_pins'] = benchmark_pins
                 path = private / Path(relative).name
                 path.write_text(yaml.safe_dump(document), encoding='utf-8')
                 prepared.append(prepare_lock(resolve_experiment(path)))

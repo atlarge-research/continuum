@@ -51,4 +51,11 @@ benchmark:
     application_worker_memory: 1.0
     application_endpoint_cpu: 0.5
     application_endpoint_memory: 1.0
-    # The private --manifest experiment supplies the accepted A3 publisher/subscriber OCI pins.
+    # Replace the two archive paths in the private copy. Keep both image identities.
+    image_pins:
+      publisher:
+        source_ref: oci-archive:/REPLACE_WITH_PRIVATE_INPUT/publisher/image.oci.tar@sha256:f00c89b5ad57396afd007f754b54bb3468a08d4a14e760e221a5c5a8ccedaddd
+        config_digest: sha256:769314d85b804537543dc5d395c17077f67a9cd6b37cfbc92537ffa902bf426d
+      subscriber:
+        source_ref: oci-archive:/REPLACE_WITH_PRIVATE_INPUT/subscriber/image.oci.tar@sha256:547b9faf962ebe24f52847d47a4492a5997c1bcfd41c64888bb9f1d08dfb2ec9
+        config_digest: sha256:90febb2d5671e8b9e3b7103f67f19f0e674433ebd89d85d73688c2285473179d

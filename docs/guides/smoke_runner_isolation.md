@@ -119,12 +119,7 @@ Precreate an empty, dedicated owner-controlled workspace for each child on every
 - Preserve benchmark, protocol, frequency, duration, topology, resources and phases. Change only profile references and approved immutable workload locators in the experiments. Keep software IDs, types, assignments and all effective options equivalent, including Kubernetes and Flannel pins. Keep provider policy except for admitted base, address, worker and placement inputs, the isolated port below and requested fresh teardown. Supply the actual physical bridge/gateway where the selection leaves it open. Preserve explicit constraints and logical networking. Consumed tools must have the verified identity.
 - For both infrastructure-only cases keep the [empty software profile](../../configs/profiles/software/none.yaml). The other four need the selected Kubernetes or Kubernetes/endpoint cohort, explicit platform pins and the consumed Flannel manifest. The ordinary CLI needs no runner manifest.
 - For the four cases with images, the private environment may supply `provider.config.registry_port` if the selection omits it and neither profile specifies `registry_namespace`. Choose a free loopback port from 1024 through 65535 on the coordinator and guests. The default is 5000. Use the same port for all three retained legs. Leave existing registries alone. A shared namespace requires separate authorization.
-- The classification template omits the private locators. Use owner-private `oci-archive:` exports with `config_digest` and the following A3 pins. Keep 1 Hz offered for 30 seconds and all declared CPU and memory values. Verify acquisition and staging. No public image location is implied.
-
-| Role | Manifest | Config |
-| --- | --- | --- |
-| Publisher | `sha256:554ba1575dca03269db21dd9fceaff82ec33a590e4f2e3f6977773bb0cf44312` | `sha256:c3cd6df128cb39a3b1e0037b2e4084bfc05bb52b10de9f52e1f0ea07811d4d7f` |
-| Subscriber | `sha256:144b42bc19b0a33b0b4718e901b9ea59bde451f65a9b43d05d1da94cea1e0d62` | `sha256:683376a55bf0f91731e17e12f99775b257bf4ec290548395c7339714a25f8359` |
+- In the [classification experiment](../../configs/experiments/benchmark_smoke/03_application_k8s_image_classification.yaml), replace both `/REPLACE_WITH_PRIVATE_INPUT/` paths with your [private MQTT exports](../applications/image_classification.md#build-and-verify). The publisher and subscriber were built at `04a91ccd`. Keep both manifest and config digests. The runner requires local archives and compares each role with the selected YAML before launch and during replay. Keep 1 Hz offered for 30 seconds and all declared CPU and memory values. Verify acquisition, staging and actual workload identities. Public distribution is pending.
 
 Use the selected live checkout after admission. The first three commands inspect the setup. The fourth runs VMs.
 
@@ -137,7 +132,7 @@ sh scripts/test/run_smoke_host.sh operational_regression --manifest /absolute/pr
 
 An operational pass produces **four fresh summaries for six executions**. Inspect `infra_one_vm`, `software_k8s_two_vm` and `network_netperf_two_vm` with verified teardown, then `benchmark_k8s_resume` with ordered infrastructure, software and benchmark entries sharing one deployment. The first two retain guests. The final leg requests verified teardown. The benchmark suite requires all three legs in order. Use the individual `benchmark_k8s_resume_infra`, `benchmark_k8s_resume_software` or `benchmark_k8s_resume_application` scenario only for an intentional single leg with its required state. Check each predecessor state hash against live state before launch and again under guard. Preserve the paired UUID and lock handoff. Failures, cancellations, name collisions, missing proof and uncertain cleanup stop the sequence. Use a fresh admitted allocation and evidence location for the next pass.
 
-Replay old summaries with their original revision, paths and operator profiles. Switching the two infrastructure-only cases and network validation to the shipped empty profile changes their public YAML hashes.
+Replay old summaries with their original revision, paths and operator profiles. The empty software profile and the new [MQTT pins](../../configs/experiments/benchmark_smoke/03_application_k8s_image_classification.yaml) changed public YAML hashes. Use the original A3 exports for the older classification evidence.
 
 ### Standalone cases
 

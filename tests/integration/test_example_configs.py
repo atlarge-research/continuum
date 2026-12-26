@@ -116,8 +116,11 @@ class ExampleConfigTests(unittest.TestCase):
                         'observability-main': 'observability',
                     })
                 if path.parent.name == 'benchmark_smoke' and path.name.startswith('03_'):
-                    with self.assertRaisesRegex(ValueError, 'image_pins.*publisher and subscriber'):
-                        load_benchmark_runtime(prepared, repo_root=ROOT)
+                    runtime = load_benchmark_runtime(prepared, repo_root=ROOT)
+                    self.assertEqual(runtime.procedure_id, 'image_classification')
+                    self.assertEqual({row.role: row.target_vm_ids
+                                      for row in prepared.plan.phases[-1].images},
+                                     {'subscriber': (2,), 'publisher': (3,)})
         self._plan_unreferenced_profiles(covered)
 
     def _plan_unreferenced_profiles(self, covered):

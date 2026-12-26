@@ -257,14 +257,10 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                         path.write_text(yaml.safe_dump(data))
                         document['use'][name] = './'+path.name
                     if 'benchmark' in document:
-                        document['benchmark']['config']['image_pins'] = {
-                            role: {'source_ref': f'oci-archive:{private}/{role}.tar@sha256:'+manifest,
-                                   'config_digest': 'sha256:'+config}
-                            for role, manifest, config in (
-                                ('publisher', '554ba1575dca03269db21dd9fceaff82ec33a590e4f2e3f6977773bb0cf44312',
-                                 'c3cd6df128cb39a3b1e0037b2e4084bfc05bb52b10de9f52e1f0ea07811d4d7f'),
-                                ('subscriber', '144b42bc19b0a33b0b4718e901b9ea59bde451f65a9b43d05d1da94cea1e0d62',
-                                 '683376a55bf0f91731e17e12f99775b257bf4ec290548395c7339714a25f8359'))}
+                        for pin in document['benchmark']['config']['image_pins'].values():
+                            pin['source_ref'] = pin['source_ref'].replace(
+                                '/REPLACE_WITH_PRIVATE_INPUT/', f'{private}/',
+                            )
                     copy = private / case.name
                     copy.write_text(yaml.safe_dump(document))
                     original_copy = copy.read_bytes()
@@ -300,14 +296,7 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                     if 'benchmark' in document:
                         self.assertEqual(load_benchmark_runtime(prepared, repo_root=root).procedure_id,
                                          'image_classification')
-                        publisher = document['benchmark']['config']['image_pins']['publisher']
-                        original = publisher['config_digest']
-                        publisher['config_digest'] = 'sha256:'+'f'*64
-                        copy.write_text(yaml.safe_dump(document))
-                        with mock.patch.object(yaml_io.Path, 'home', return_value=private), \
-                                self.assertRaisesRegex(ValueError, 'accepted immutable A3 pair'):
-                            test_utils.resolve_canonical_case(str(case), manifest)
-                        publisher['config_digest'] = original
+                        self._reject_other_mqtt_images(str(case), manifest, copy)
                     document['infrastructure']['clusters'][0]['resources']['vms']['spec']['cores'] += 1
                     copy.write_text(yaml.safe_dump(document))
                     with mock.patch.object(yaml_io.Path, 'home', return_value=private), \
@@ -336,6 +325,24 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
             environment_path.write_text(yaml.safe_dump(environment))
             with self.assertRaisesRegex(ValueError, 'one compatible base and admission'):
                 test_utils.validate_canonical_admissions(list(chain), {'experiments': chain})
+
+    def _reject_other_mqtt_images(self, selection, manifest, copy):
+        document = yaml.safe_load(copy.read_bytes())
+        pins = document['benchmark']['config']['image_pins']
+        for role, pin in pins.items():
+            source = pin['source_ref']
+            for field, altered in (
+                ('source_ref', source.partition('@')[0] + '@sha256:' + 'f' * 64),
+                ('config_digest', 'sha256:' + 'e' * 64),
+                ('source_ref', source.replace(str(copy.parent), '/REPLACE_WITH_PRIVATE_INPUT')),
+                ('source_ref', 'example.org/other/image@' + source.partition('@')[2]),
+            ):
+                with mock.patch.dict(pin, {field: altered}):
+                    copy.write_text(yaml.safe_dump(document))
+                for launch in (True, False):
+                    with (self.subTest(role=role, value=altered, launch=launch),
+                          self.assertRaisesRegex(ValueError, 'operational classification')):
+                        test_utils.resolve_canonical_case(selection, manifest, for_launch=launch)
 
     def test_preflight_checks_tools_even_without_a_private_mapping(self):
         """An unchanged input still needs its required files before the first child."""

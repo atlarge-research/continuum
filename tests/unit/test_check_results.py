@@ -798,12 +798,14 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                     "software": str(root / "software.yaml"),
                     "environment": str(root / "environment.yaml"),
                 }
+                self.enterContext(mock.patch.dict(
+                    e2e_utils.OPERATIONAL_CASES, fixture=(str(selection),)
+                ))
+                if historical:
+                    del document["benchmark"]["config"]["image_pins"]
                 selection.write_text(yaml.safe_dump(document))
                 port = 5000 if historical else 15300
                 if not historical:
-                    self.enterContext(mock.patch.dict(
-                        e2e_utils.OPERATIONAL_CASES, fixture=(str(selection),)
-                    ))
                     operator_env = root / "operator-environment.yaml"
                     environment = yaml.safe_load((root / "environment.yaml").read_bytes())
                     environment["provider"]["config"]["registry_port"] = port
@@ -812,24 +814,28 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                         (root / "environment.yaml").write_text(yaml.safe_dump(environment))
                     operator_env.write_text(yaml.safe_dump(environment))
                     document["use"]["environment"] = str(operator_env)
-                document["benchmark"]["config"]["image_pins"] = {
-                    role: {
-                        "source_ref": "oci-archive:/private/" + role + ".tar@sha256:" + leaf,
-                        "config_digest": "sha256:" + config,
+                    for role, pin in document["benchmark"]["config"]["image_pins"].items():
+                        digest = pin["source_ref"].partition("@")[2]
+                        pin["source_ref"] = f"oci-archive:/private/{role}.tar@{digest}"
+                else:
+                    document["benchmark"]["config"]["image_pins"] = {
+                        role: {
+                            "source_ref": "oci-archive:/private/" + role + ".tar@sha256:" + leaf,
+                            "config_digest": "sha256:" + config,
+                        }
+                        for role, leaf, config in (
+                            (
+                                "publisher",
+                                "554ba1575dca03269db21dd9fceaff82ec33a590e4f2e3f6977773bb0cf44312",
+                                "c3cd6df128cb39a3b1e0037b2e4084bfc05bb52b10de9f52e1f0ea07811d4d7f",
+                            ),
+                            (
+                                "subscriber",
+                                "144b42bc19b0a33b0b4718e901b9ea59bde451f65a9b43d05d1da94cea1e0d62",
+                                "683376a55bf0f91731e17e12f99775b257bf4ec290548395c7339714a25f8359",
+                            ),
+                        )
                     }
-                    for role, leaf, config in (
-                        (
-                            "publisher",
-                            "554ba1575dca03269db21dd9fceaff82ec33a590e4f2e3f6977773bb0cf44312",
-                            "c3cd6df128cb39a3b1e0037b2e4084bfc05bb52b10de9f52e1f0ea07811d4d7f",
-                        ),
-                        (
-                            "subscriber",
-                            "144b42bc19b0a33b0b4718e901b9ea59bde451f65a9b43d05d1da94cea1e0d62",
-                            "683376a55bf0f91731e17e12f99775b257bf4ec290548395c7339714a25f8359",
-                        ),
-                    )
-                }
                 private = root / "operator.yaml"
                 private.write_text(yaml.safe_dump(document))
                 prepared = prepare_lock(resolve_experiment(private))
@@ -927,6 +933,12 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                 )
                 if historical:
                     binding["admission"] = "/historical/admission.json"
+                    with self.assertRaisesRegex(ValueError, "historical"):
+                        e2e_utils.resolve_canonical_case(
+                            str(selection),
+                            {"experiments": {str(selection): {"experiment": str(private)}}},
+                            historical=True, for_launch=True,
+                        )
                 test_config = root / "scripts/test/test_config.json"
                 test_config.parent.mkdir(parents=True)
                 test_config.write_bytes((source_root / reader.TEST_CONFIG_PATH).read_bytes())

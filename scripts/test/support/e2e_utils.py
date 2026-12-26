@@ -13,6 +13,9 @@ from typing import Dict, List, Optional
 from uuid import UUID
 
 from input.configuration import validation_utils
+from input.configuration.image_requirements import (
+    expected_source_manifest_digest, local_oci_archive_path,
+)
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
 from input.configuration.yaml_io import load_yaml_source
@@ -478,10 +481,42 @@ def _software_roster(experiment, fixed_pins):
             for item in experiment.software]
 
 
+def _classification_pair(benchmark):
+    return {
+        role: (expected_source_manifest_digest(pin['source_ref']), pin['config_digest'])
+        for role, pin in benchmark.config.get('image_pins', {}).items()
+    }
+
+
+def _check_classification_pair(selected, actual, historical):
+    if historical:
+        # The canonical-v2 selection omitted pins and required the A3 exports.
+        expected = {
+            'publisher': (
+                'sha256:554ba1575dca03269db21dd9fceaff82ec33a590e4f2e3f6977773bb0cf44312',
+                'sha256:c3cd6df128cb39a3b1e0037b2e4084bfc05bb52b10de9f52e1f0ea07811d4d7f',
+            ),
+            'subscriber': (
+                'sha256:144b42bc19b0a33b0b4718e901b9ea59bde451f65a9b43d05d1da94cea1e0d62',
+                'sha256:683376a55bf0f91731e17e12f99775b257bf4ec290548395c7339714a25f8359',
+            ),
+        }
+    else:
+        expected = _classification_pair(selected)
+    if set(expected) != {'publisher', 'subscriber'} or _classification_pair(actual) != expected:
+        raise ValueError('operational classification requires the selected MQTT image pair')
+    if not historical:
+        for pin in actual.config['image_pins'].values():
+            path = local_oci_archive_path(pin['source_ref'])
+            if path is None or path.startswith('/REPLACE_WITH_PRIVATE_INPUT/'):
+                raise ValueError('operational classification requires private OCI archives')
+
+
 def resolve_canonical_case(selection, manifest, *, historical=False, for_launch=False,
                            preflight_tools=False):
     """Return the public/private binding and the lock of that same validated experiment."""
-    from input.configuration.image_requirements import expected_source_manifest_digest
+    if historical and for_launch:
+        raise ValueError('cannot launch with historical runner policy')
 
     entries = manifest.get('experiments', {}) if manifest else {}
     key = Path(selection).as_posix()
@@ -489,7 +524,7 @@ def resolve_canonical_case(selection, manifest, *, historical=False, for_launch=
     # Public selections describe the protocol. Launch only the operator's separate copy.
     operational = is_operational_case(selection)
     # Apply the same case rules to launch and replay. Preserve the v2 read policy.
-    case = None if historical and not for_launch else Path(selection).resolve()
+    case = None if historical else Path(selection).resolve()
     if for_launch and (operational or case in (NETWORK_CASE, MONITORING_CASE)):
         if entry is None or Path(entry['experiment']).resolve() == case:
             raise ValueError('manifest requires a private experiment for '+key)
@@ -559,17 +594,7 @@ def resolve_canonical_case(selection, manifest, *, historical=False, for_launch=
         raise ValueError('operational infrastructure-only cases require an empty software roster')
     if (operational and selected.benchmark
         and selected.benchmark.descriptor.name == 'image_classification'):
-        pins = actual.benchmark.config.get('image_pins', {})
-        identities = {
-            'publisher': ('sha256:554ba1575dca03269db21dd9fceaff82ec33a590e4f2e3f6977773bb0cf44312',
-                          'sha256:c3cd6df128cb39a3b1e0037b2e4084bfc05bb52b10de9f52e1f0ea07811d4d7f'),
-            'subscriber': ('sha256:144b42bc19b0a33b0b4718e901b9ea59bde451f65a9b43d05d1da94cea1e0d62',
-                           'sha256:683376a55bf0f91731e17e12f99775b257bf4ec290548395c7339714a25f8359'),
-        }
-        if (set(pins) != set(identities) or any(
-            (expected_source_manifest_digest(pins[role]['source_ref']),
-             pins[role]['config_digest']) != identity for role, identity in identities.items())):
-            raise ValueError('operational classification requires the accepted immutable A3 pair')
+        _check_classification_pair(selected.benchmark, actual.benchmark, historical)
     from modules.pilot_execution import consumed_tools
 
     if selected.provider.config.get('tools') != actual.provider.config.get('tools'):
