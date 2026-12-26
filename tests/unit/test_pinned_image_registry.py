@@ -124,19 +124,44 @@ class PinnedRegistryTests(unittest.TestCase):
             with self.subTest(authority=authority), self.assertRaises(ValueError):
                 registry.SharedRegistry(authority, "continuum/course")
 
-    def test_shared_software_tag_conflict_never_overwrites_cohort(self):
-        """An occupied software version tag cannot be silently overwritten."""
+    def _shared_software(self):
         declaration = replace(_declaration(alias="kube-proxy:v1.27.0"),
                               owner="software.module:kube")
         self.binding = registry.SharedRegistry("127.0.0.1:5000", "continuum/course",
                                                (declaration,))
-        destination = self.binding.destination(declaration)
-        repository, _, tag = destination.partition(":")
+        return declaration
+
+    def test_shared_software_tag_conflict_prevents_all_writes(self):
+        """One foreign software tag stops even an earlier missing workload alias."""
+        declaration = self._shared_software()
+        repository, _, tag = self.binding.destination(declaration).partition(":")
         self.local[repository, tag] = MANIFEST + b" "
         for mode in ("missing", "all"):
             with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "conflict"):
-                self._stage((declaration,), mode)
+                self._stage((_declaration(alias="first:stable"), declaration), mode)
             self.transport.copy.assert_not_called()
+
+    def test_shared_software_hit_checks_one_tag_and_the_immutable_image(self):
+        """The conflict check and cache decision use the same tag observation."""
+        declaration = self._shared_software()
+        destination = self.binding.destination(declaration)
+        self._copy(SOURCE, self.binding, destination)
+        repository, _, tag = destination.partition(":")
+        staged, = self._stage((declaration,), limit=0)
+        self.assertEqual(self.transport.local_manifest.call_args_list, [
+            mock.call(self.binding, repository, tag),
+            mock.call(self.binding, repository, PIN),
+        ])
+        self.transport.local_config.assert_called_once_with(self.binding, repository, _sha(CONFIG))
+        self.transport.local_blob_present.assert_called_once_with(
+            self.binding, repository, staged.identity.layers[0],
+        )
+        self.transport.copy.assert_not_called()
+
+        self.transport.local_blob_present.return_value = False
+        with self.assertRaisesRegex(ValueError, "Cannot verify staged"):
+            self._stage((declaration,))
+        self.transport.copy.assert_called_once_with(SOURCE, self.binding, destination)
 
     def test_shared_preflight_is_read_only_and_refuses_redirect_or_missing_api(self):
         """The operator API admission is bounded and never follows a redirect."""
@@ -400,6 +425,7 @@ class MixedPlatformRegistryTests(unittest.TestCase):
         )
 
     def test_mixed_source_preflight_budget_stage_and_shared_role_bindings(self):
+        """Charge once per alias and preserve all bindings across platforms."""
         shared = replace(self.wasm, role="other", target_vm_ids=(4,))
         batch = self.batch((self.linux, self.wasm, shared))
         self.transport.local_manifest.assert_not_called()
@@ -437,6 +463,7 @@ class MixedPlatformRegistryTests(unittest.TestCase):
         self.transport.copy.assert_not_called()
 
     def test_wasi_source_platform_and_index_fail_before_cache_or_copy(self):
+        """Refuse the wrong platform or an index before accessing the destination."""
         for mismatch in (
             replace(self.linux, platform="wasi/wasm"),
             replace(self.wasm, platform="linux/amd64"),
@@ -475,6 +502,7 @@ class MixedPlatformRegistryTests(unittest.TestCase):
         self.transport.copy.assert_not_called()
 
     def test_wasi_stale_metadata_missing_blob_and_refresh_need_exact_postcopy_identity(self):
+        """Verify the repaired Wasm image even when a refresh was requested."""
         for stale in ("manifest", "platform", "blob", "all"):
             with self.subTest(stale=stale):
                 self.copy(self.wasm.source_ref, self.binding, "wasm")

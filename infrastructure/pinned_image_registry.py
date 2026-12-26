@@ -141,15 +141,20 @@ class SharedRegistry:
         cohort = sorted(set(_image_key(item) for item in self.software_images))
         return f"{self.loopback}/{self.namespace}/software/{_identity_hash(cohort)}"
 
+    def is_software(self, declaration):
+        """Software aliases retain version tags under a content-specific prefix."""
+        key = _image_key(declaration)
+        return any(_image_key(item) == key for item in self.software_images)
+
     def destination(self, declaration):
         """Map logical aliases to content-stable repositories within the admitted prefix."""
         _runnable_source(declaration)
-        key = _image_key(declaration)
-        if any(_image_key(item) == key for item in self.software_images):
+        if self.is_software(declaration):
             root = self.software_repository.partition("/")[2]
             return f"{root}/{declaration.local_name}"
         repository = declaration.local_name.partition(":")[0]
-        return f"{self.namespace}/workloads/{repository}:sha256-{_identity_hash(key)}"
+        digest = _identity_hash(_image_key(declaration))
+        return f"{self.namespace}/workloads/{repository}:sha256-{digest}"
 
 
 @dataclass(frozen=True)
@@ -387,13 +392,16 @@ def _source_identity(transport, declaration):
     if leaf.config.size > _MAX_METADATA:
         raise ValueError("Pinned source config exceeds the metadata limit")
     config = transport.source_config(source, leaf.config.digest)
-    return oci.verify_leaf(
-        manifest, config, digest, declaration.platform,
+    return oci.verify_leaf_config(
+        leaf, config, declaration.platform,
         expected_config_digest=declaration.expected_config_digest,
     )
 
 
-def _cached_identity(transport, registry, declaration, expected_config):
+def _cached_identity(transport, registry, declaration, expected_config, *, refresh=False):
+    protected = isinstance(registry, SharedRegistry) and registry.is_software(declaration)
+    if refresh and not protected:
+        return None
     repository, _, tag = registry.destination(declaration).partition(":")
     manifest = transport.local_manifest(registry, repository, tag or "latest")
     if manifest is None:
@@ -401,17 +409,18 @@ def _cached_identity(transport, registry, declaration, expected_config):
     digest = declaration.source_manifest_digest
     try:
         leaf = oci.verify_leaf_manifest(manifest, digest)
-    except ValueError:
+    except ValueError as exc:
+        if protected:
+            alias = declaration.local_name
+            raise ValueError(f"Shared software tag conflict for {alias!r}") from exc
         return None
-    if leaf.config.size > _MAX_METADATA or leaf.config.digest != expected_config:
+    if refresh or leaf.config.size > _MAX_METADATA or leaf.config.digest != expected_config:
         return None
     if transport.local_manifest(registry, repository, digest) != manifest:
         return None
     config = transport.local_config(registry, repository, leaf.config.digest)
     try:
-        identity = oci.verify_leaf(
-            manifest, config, digest, declaration.platform, expected_config_digest=expected_config,
-        )
+        identity = oci.verify_leaf_config(leaf, config, declaration.platform)
     except ValueError:
         identity = None
     return identity if identity is not None and all(
@@ -505,22 +514,13 @@ def stage_pinned_images(
     for alias, group in sorted(aliases.items()):
         declaration = group[0]
         origin = batch.sources[_source_key(declaration)]
-        if isinstance(registry, SharedRegistry) and any(
-            _image_key(item) == _image_key(declaration) for item in registry.software_images
-        ):
-            repository, _, tag = registry.destination(declaration).partition(":")
-            existing = transport.local_manifest(registry, repository, tag or "latest")
-            if existing is not None:
-                try:
-                    oci.verify_leaf_manifest(existing, declaration.source_manifest_digest)
-                except ValueError as exc:
-                    raise ValueError(f"Shared software tag conflict for {alias!r}") from exc
-        if batch.mode == "missing":
-            identity = _cached_identity(transport, registry, declaration, origin.config_digest)
-            if identity is not None:
-                ready[alias] = identity
-                continue
-        to_copy[alias] = origin
+        identity = _cached_identity(
+            transport, registry, declaration, origin.config_digest, refresh=batch.mode == "all",
+        )
+        if identity is None:
+            to_copy[alias] = origin
+        else:
+            ready[alias] = identity
 
     _require_blob_budget(to_copy.values(), max_declared_blob_bytes)
 

@@ -156,6 +156,19 @@ def verify_leaf(
 ) -> ImageIdentity:
     """Authenticate a runnable manifest and config for the exact expected image platform."""
     manifest = verify_leaf_manifest(manifest_bytes, expected_manifest_digest)
+    return verify_leaf_config(
+        manifest, config_bytes, platform, expected_config_digest=expected_config_digest,
+    )
+
+
+def verify_leaf_config(
+    manifest: LeafManifest,
+    config_bytes: bytes,
+    platform: str,
+    *,
+    expected_config_digest: str | None = None,
+) -> ImageIdentity:
+    """Bind the config and platform to the leaf returned by verify_leaf_manifest."""
     if expected_config_digest is not None and expected_config_digest != manifest.config.digest:
         raise ValueError("Manifest does not match the expected config digest")
     _require_digest(config_bytes, manifest.config.digest, "config")
