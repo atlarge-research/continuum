@@ -40,6 +40,12 @@ def _manifest(config=CONFIG, layers=(b"one", b"two")):
     }
 
 
+def _leaf(manifest):
+    """Supply the correct digest even when testing a malformed response body."""
+    blob = manifest if isinstance(manifest, bytes) else json.dumps(manifest).encode()
+    return oci.verify_leaf_manifest(blob, _digest(blob))
+
+
 def _verify(manifest, config=CONFIG, **options):
     blob = manifest if isinstance(manifest, bytes) else json.dumps(manifest).encode()
     return oci.verify_leaf(blob, config, _digest(blob), "linux/amd64", **options)
@@ -196,14 +202,57 @@ class OciLeafIdentityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "runnable"):
             _verify(manifest)
 
-    def test_validates_every_layer_descriptor(self):
-        """An invalid descriptor anywhere in the ordered layer list fails verification."""
-        for key, value in (("mediaType", "text/plain"), ("size", -1),
-                           ("size", True), ("digest", "sha256:short")):
-            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, "layer"):
+    def test_requires_exactly_one_complete_manifest(self):
+        """A matching digest cannot rescue trailing JSON or incomplete schema-2 fields."""
+        raw = json.dumps(_manifest()).encode()
+        self.assertEqual(_leaf(raw + b"\n \t\n").config.digest, _digest(CONFIG))
+        for tail in (b"\ninvalid", b'\n{"extra": true}'):
+            with self.subTest(tail=tail), self.assertRaises(ValueError):
+                _leaf(raw + tail)
+        for key, values in (("schemaVersion", (2.0, "2")), ("config", ([],)),
+                            ("layers", ({}, [None]))):
+            for value in (None, *values):
                 manifest = _manifest()
-                manifest["layers"][1][key] = value
-                _verify(manifest)
+                if value is None:
+                    del manifest[key]
+                else:
+                    manifest[key] = value
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    _leaf(manifest)
+
+    def test_descriptor_types_follow_the_manifest_family(self):
+        """Accept all supported OCI and Docker layer encodings in descriptor order."""
+        docker_config = "application/vnd.docker.container.image.v1+json"
+        docker_layers = ("application/vnd.docker.image.rootfs.diff.tar.gzip",
+                         "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip")
+        oci_layers = tuple(f"application/vnd.oci.image.layer{kind}.v1.tar{compression}"
+                           for kind in ("", ".nondistributable")
+                           for compression in ("", "+gzip", "+zstd"))
+        for family, config, layers in (
+            (oci.OCI_MANIFEST, "application/vnd.oci.image.config.v1+json", oci_layers),
+            (oci.DOCKER_MANIFEST, docker_config, docker_layers),
+        ):
+            manifest = _manifest()
+            manifest["mediaType"] = family
+            manifest["config"]["mediaType"] = config
+            manifest["layers"] = [_descriptor(kind, b"layer") for kind in layers]
+            self.assertEqual(tuple(item.media_type for item in _leaf(manifest).layers), layers)
+
+    def test_validates_config_and_each_layer_descriptor(self):
+        """Check malformed values and Docker substitutions within an OCI manifest."""
+        for part, wrong_family in (
+            ("config", "application/vnd.docker.container.image.v1+json"),
+            ("layer", "application/vnd.docker.image.rootfs.diff.tar.gzip"),
+        ):
+            for key, value in (("mediaType", wrong_family), ("mediaType", "text/plain"),
+                               ("size", -1), ("size", True), ("digest", "sha256:short")):
+                manifest = _manifest()
+                target = manifest["config"] if part == "config" else manifest["layers"][1]
+                target[key] = value
+                with self.subTest(part=part, key=key, value=value), self.assertRaisesRegex(
+                    ValueError, part
+                ):
+                    _leaf(manifest)
 
     def test_requires_runnable_rootfs_matching_the_manifest_layer_count(self):
         """Authenticate a valid rootfs, allowing a scratch image with zero layers."""
