@@ -44,4 +44,4 @@ benchmark:
     application_worker_memory: 4
     application_endpoint_cpu: 2
     application_endpoint_memory: 4
-    # The private experiment supplies only the exact accepted combined A image pin.
+    # Supply the private combined image pin.

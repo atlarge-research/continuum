@@ -55,4 +55,4 @@ benchmark:
     application_worker_memory: 15.13671875
     application_endpoint_cpu: 2
     application_endpoint_memory: 4
-    # The private experiment supplies the exact accepted flower publisher/subscriber image pins.
+    # Supply the private MQTT publisher and subscriber image pins.

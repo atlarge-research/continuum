@@ -75,21 +75,23 @@ python3 continuum.py /path/to/private/r01-f04-qemu-cloud.yaml --output-dir /path
 
 ### Private cached classification inputs
 
-Verify [preserved exports](../development/rework_release_handoff.md#workload-and-serving-evidence) before reuse. Under `benchmark.config.image_pins` supply `source_ref: oci-archive:/absolute/private/cache/image.oci.tar@sha256:<runnable-leaf>` and `config_digest: sha256:<config>`. Use canonical absolute paths to regular files you own. Each immediate parent must also be yours with mode `0700`. Use both A3 roles for MQTT, only `combined` for local and the last two roles for HTTP. Combined A was preserved under `combined-image-6ebfda8` separately from A3. Reuse establishes no new cold build or distribution grant.
+For new runs use the matching `04a91ccd` MQTT pair or local combined image below, or the two HTTP images for Knative. Obtain the exports and [build receipts](#selection-and-receipts) from an authorized operator. If you [build your own](../applications/image_classification.md#prepare-private-inputs), use your verified digests throughout the comparison. Preserve earlier results with their original builds. For the A3 and Combined A pins see `git show e5368344:docs/projects/fastcontinuum-2023.md`.
+
+Under `benchmark.config.image_pins` supply `source_ref: oci-archive:/absolute/private/cache/image.oci.tar@sha256:<runnable-leaf>` and `config_digest: sha256:<config>`. Use canonical absolute paths to regular files you own. Each immediate parent must also be yours with mode `0700`. Verify the archive hashes separately. Private verification grants no distribution rights.
 
 | Role | Runnable leaf SHA-256 | Config SHA-256 |
 | --- | --- | --- |
-| A3 publisher | `554ba1575dca03269db21dd9fceaff82ec33a590e4f2e3f6977773bb0cf44312` | `c3cd6df128cb39a3b1e0037b2e4084bfc05bb52b10de9f52e1f0ea07811d4d7f` |
-| A3 subscriber | `144b42bc19b0a33b0b4718e901b9ea59bde451f65a9b43d05d1da94cea1e0d62` | `683376a55bf0f91731e17e12f99775b257bf4ec290548395c7339714a25f8359` |
-| Combined A | `2c35ee400d07d2962341d1c4d7f31fa99fd4543b04742e49b69064deb4de3378` | `b93916b6bca601a38ffebb289aea651bd28a6aae470055d0bd3b9632cf526654` |
+| MQTT publisher | `f00c89b5ad57396afd007f754b54bb3468a08d4a14e760e221a5c5a8ccedaddd` | `769314d85b804537543dc5d395c17077f67a9cd6b37cfbc92537ffa902bf426d` |
+| MQTT subscriber | `547b9faf962ebe24f52847d47a4492a5997c1bcfd41c64888bb9f1d08dfb2ec9` | `90febb2d5671e8b9e3b7103f67f19f0e674433ebd89d85d73688c2285473179d` |
+| Local combined | `9c92e944b00a58dc47ebb9b40a0627809ab8077be34fbb2b8e63f6b39c75ac65` | `11955d4a98fc5ab897596f28ef04b26fecc2246e13c730bb870d0da50e9c6707` |
 | HTTP function (`305dec5`) | `81338afaf8c749a006f07cf525db45e2613af0a897e3c3cc429c721d522ceb9c` | `2484ccabc3da6443b51dd5197080d6e2886835d839827ac9f803e323f8d99c83` |
 | HTTP publisher (`612b790`) | `ce7c90e00367203c653f8ef05f9345b67f0bfe017852d86a38024d3f7f8a40cc` | `63096830f26700821999af80e37a54217d4c0c12521e3fecd8a47d19ab3d7249` |
 
 | Export | OCI archive SHA-256 |
 | --- | --- |
-| A3 publisher | `fd6e5c1eeb91ab5ad2e83572eb41e4d87708460ca2392f718ccc73e69cf0b983` |
-| A3 subscriber | `2b05dc9648fe5f73bad59fa8f3ffb39964fa51ee6dfba89f3435cc7a20a0efcc` |
-| Combined A | `ddb0fda4bbf8f3edeec93d7e1991b7bfaef4d6bd45e6d53badc89205e9acc2ba` |
+| MQTT publisher | `232c845dc69f63821d5a4751a11aeb82124bd196068ad24ecf788a225ec903ca` |
+| MQTT subscriber | `636460f6b2befe6b30f6b30d1279a2e1f21f63b82eeed7fdbc11284c8290ab93` |
+| Local combined | `14c5325d36c6ede24d522aab8382c69124fd179d1ec95d8330829c8e5b93f281` |
 | HTTP function | `1535be607c90e87dd23f6e841cfef0d25efac8a4167280b503bed32ad782ff4d` |
 | HTTP publisher | `a6a7eac2bfbb43809adf6b2515cec94f8fc3e38c53a2ff02717e69415e272b8d` |
 

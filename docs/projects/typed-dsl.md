@@ -63,7 +63,7 @@ Set `PRIVATE` to a fresh absolute directory outside the checkout with mode `0700
 
 1. Copy the [Jammy profile](../../configs/profiles/environment/local-qemu-22.04.yaml) as `environment.yaml`. Under `provider.config` set `delete_on_exit: true`, `netperf: true` and `cpu_pin: false`. Configure the [workspace, bridge, gateway and addresses](../guides/configuration_reference.md#configure-the-qemu-environment) for three guests and two bases. Choose a free `registry_port` and cache the [pinned Distribution image](../../infrastructure/owned_registry.py) in Docker. Under `tools` supply absolute paths for `guest_python_bundle`, `guest_python_manifest`, `regctl` and `flannel_manifest`.
 2. Copy the [Kubernetes 1.35 profile](../../configs/profiles/software/k8s-knative135.yaml) as `software.yaml`. Remove the entire `serving` entry from `software.modules`. Keep `stock135` and `endpoints` unchanged, including the Kubernetes pins and Flannel manifest hash.
-3. Verify both [A3 MQTT exports](fastcontinuum-2023.md#private-cached-classification-inputs) or [build the publisher and subscriber](../applications/image_classification.md#prepare-private-inputs). Save `runtime-inputs.json` as shown below. Supply each role’s verified archive path, runnable manifest digest and config digest.
+3. Verify both [MQTT exports from `04a91ccd`](fastcontinuum-2023.md#private-cached-classification-inputs) or [build the publisher and subscriber](../applications/image_classification.md#prepare-private-inputs). Save `runtime-inputs.json` as shown below. Supply each role’s verified archive path, runnable manifest digest and config digest.
 
 ```json
 {

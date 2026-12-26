@@ -62,4 +62,4 @@ benchmark:
     application_worker_processes: 2
     application_endpoint_cpu: 2
     application_endpoint_memory: 4
-    # The private experiment supplies the exact accepted A3 publisher/subscriber image pins.
+    # Supply the private MQTT publisher and subscriber image pins.
