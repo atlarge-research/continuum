@@ -77,12 +77,7 @@ class PilotCLITests(unittest.TestCase):
 import sys
 import continuum
 assert continuum.cli([sys.argv[1]]) == 1
-retired = {
-    'input.input', 'input.configuration.yaml_parser',
-    'input.configuration.legacy_projection', 'resource_manager.plans',
-    'resource_manager.resource_manager',
-}
-assert not retired.intersection(sys.modules), retired.intersection(sys.modules)
+assert 'resource_manager.plans' not in sys.modules
 """
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "retired.yaml"

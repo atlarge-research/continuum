@@ -340,7 +340,6 @@ def prepare(context):
 def _kata_inventory(context, archive, reference, assets, inventory):
     """Add worker-local Kata values without widening the admitted SSH host fields."""
     inventory["all"]["vars"].update({
-        "rm_kata_containers_canonical": True,
         "rm_kata_containers_archive": str(archive),
         "rm_kata_containers_archive_sha256": artifact.RELEASE_SHA256,
         "rm_kata_containers_jaeger_image_ref": reference,

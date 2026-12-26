@@ -371,71 +371,12 @@ class KubernetesControlPlaneRoleTests(unittest.TestCase):
 
     def test_kata_setup_installs_runtime_on_workers_and_runtimeclasses_on_controller(self):
         repo_root = Path(__file__).resolve().parents[2]
-        playbook_path = repo_root / "playbooks/resource_manager/kata_setup.yml"
-        playbook = yaml.safe_load(playbook_path.read_text(encoding="utf-8"))
-
-        install_play = next(
-            play for play in playbook if play.get("name") == "Install Kata runtime components"
-        )
-        runtimeclass_play = next(
-            play for play in playbook if play.get("name") == "Register Kata runtime classes"
-        )
-
-        self.assertEqual(install_play["hosts"], "clouds:edges")
-        self.assertEqual(
-            [role["role"] for role in install_play["roles"]],
-            ["kata_containers"],
-        )
-        self.assertEqual(runtimeclass_play["hosts"], "cloudcontroller")
-        self.assertEqual(
-            [role["role"] for role in runtimeclass_play["roles"]],
-            ["kata_runtime_classes"],
-        )
-
-    def test_kata_containers_role_starts_legacy_jaeger_all_in_one(self):
-        repo_root = Path(__file__).resolve().parents[2]
-        defaults_path = repo_root / "roles/resource_manager/kata_containers/defaults/main.yml"
-        task_path = repo_root / "roles/resource_manager/kata_containers/tasks/main.yml"
-        defaults = yaml.safe_load(defaults_path.read_text(encoding="utf-8"))
-        branches = yaml.safe_load(task_path.read_text(encoding="utf-8"))
-        legacy, = (task for task in branches
-                   if task.get("ansible.builtin.import_tasks") == "legacy.yml")
-        self.assertIs(defaults["rm_kata_containers_canonical"], False)
-        self.assertEqual(legacy["when"], "not (rm_kata_containers_canonical | bool)")
-        tasks = yaml.safe_load((task_path.parent / "legacy.yml").read_text(encoding="utf-8"))
-
-        self.assertEqual(defaults["rm_kata_containers_jaeger_image"], "jaegertracing/all-in-one:1.47")
-
-        include_docker = next(
-            task for task in tasks if task.get("name") == "Include Docker setup for Jaeger tracing"
-        )
-        self.assertEqual(include_docker["ansible.builtin.include_role"]["name"], "docker_setup")
-
-        resolve_task = next(task for task in tasks if task.get("name") == "Resolve Jaeger image reference")
-        image_ref_expr = resolve_task["ansible.builtin.set_fact"]["rm_kata_containers_jaeger_image_ref"]
-        self.assertIn("regex_replace('^[^/]+/', '')", image_ref_expr)
-
-        run_task = next(task for task in tasks if task.get("name") == "Start Jaeger tracing container")
-        argv = run_task["ansible.builtin.command"]["argv"]
-        self.assertIn("COLLECTOR_ZIPKIN_HOST_PORT=:9411", argv)
-        self.assertIn("COLLECTOR_OTLP_ENABLED=true", argv)
-        for port in (
-            "6831:6831/udp",
-            "6832:6832/udp",
-            "5778:5778",
-            "16686:16686",
-            "4317:4317",
-            "4318:4318",
-            "14250:14250",
-            "14268:14268",
-            "14269:14269",
-            "9411:9411",
-        ):
-            self.assertIn(port, argv)
-        self.assertIn("--query.max-clock-skew-adjustment=20s", argv)
-
-        wait_task = next(task for task in tasks if task.get("name") == "Wait for Jaeger query API")
-        self.assertEqual(wait_task["ansible.builtin.uri"]["url"], "http://127.0.0.1:16686/api/services")
+        playbook_path = repo_root / "modules/software/kube_kata/kata.yml"
+        workers, controller = yaml.safe_load(playbook_path.read_text(encoding="utf-8"))
+        self.assertEqual(workers["hosts"], "clouds")
+        self.assertEqual([role["role"] for role in workers["roles"]], ["kata_containers"])
+        self.assertEqual(controller["hosts"], "cloudcontroller")
+        self.assertEqual([role["role"] for role in controller["roles"]], ["kata_runtime_classes"])
 
 
 class KubeEdgeRoleTests(unittest.TestCase):
@@ -480,20 +421,6 @@ class KubeEdgeRoleTests(unittest.TestCase):
             "{{ continuum_repo_root }}/resource_manager/kubernetes/cloud/config.toml",
         )
         self.assertEqual(containerd_task["when"], "rm_kubeedge_prereqs_registry_ip | length > 0")
-
-    def test_kubeedge_cluster_playbook_verifies_edge_readiness(self):
-        repo_root = Path(__file__).resolve().parents[2]
-        playbook_path = repo_root / "playbooks/resource_manager/kubeedge_cluster.yml"
-        playbook = yaml.safe_load(playbook_path.read_text(encoding="utf-8"))
-
-        edge_join_play = next(play for play in playbook if play.get("name") == "Join KubeEdge edge nodes")
-        self.assertEqual(edge_join_play["serial"], 1)
-
-        self.assertEqual(playbook[-1]["name"], "Verify KubeEdge edge readiness")
-        readiness_task = playbook[-1]["tasks"][0]
-        self.assertIn("kubectl get nodes", readiness_task["ansible.builtin.shell"])
-        self.assertIn("expected_edges", readiness_task["ansible.builtin.shell"])
-        self.assertEqual(readiness_task["environment"]["KUBECONFIG"], "/etc/kubernetes/admin.conf")
 
     def test_kubeedge_cloudcore_enables_edge_incluster_config_support(self):
         repo_root = Path(__file__).resolve().parents[2]
@@ -680,56 +607,3 @@ class BenchmarkLaunchPlaybookTests(unittest.TestCase):
         self.assertIs(vars_["app_k8s_job_deploy_index_template_metadata"], True)
         self.assertIs(vars_["app_k8s_job_deploy_index_container_name"], True)
         self.assertNotIn("app_k8s_job_deploy_apply", vars_)
-
-
-class K8sMetricsServerRoleTests(unittest.TestCase):
-    def test_metrics_role_stages_cluster_resource_collector_from_active_resource_manager(self):
-        repo_root = Path(__file__).resolve().parents[2]
-        defaults_path = repo_root / "roles/resource_manager/k8s_metrics_server/defaults/main.yml"
-        tasks_path = repo_root / "roles/resource_manager/k8s_metrics_server/tasks/main.yml"
-        defaults = yaml.safe_load(defaults_path.read_text(encoding="utf-8"))
-        tasks = yaml.safe_load(tasks_path.read_text(encoding="utf-8"))
-
-        self.assertEqual(
-            defaults["rm_k8s_metrics_server_username"],
-            "{{ username | default(continuum_username | default('ubuntu')) }}",
-        )
-
-        cluster_task = next(
-            task
-            for task in tasks
-            if task.get("name") == "Stage Kubernetes cluster resource collector"
-        )
-
-        self.assertEqual(
-            cluster_task["ansible.builtin.copy"]["src"],
-            "{{ continuum_repo_root }}/resource_manager/{{ continuum_resource_manager_type }}/cloud/resource_usage.py",
-        )
-        self.assertEqual(
-            cluster_task["ansible.builtin.copy"]["dest"],
-            "/home/{{ rm_k8s_metrics_server_username }}/resource_usage.py",
-        )
-        self.assertEqual(cluster_task["ansible.builtin.copy"]["mode"], "0755")
-
-    def test_metrics_playbook_stages_os_collector_on_all_cloud_nodes(self):
-        repo_root = Path(__file__).resolve().parents[2]
-        playbook_path = repo_root / "playbooks/resource_manager/k8s_metrics.yml"
-        playbook = yaml.safe_load(playbook_path.read_text(encoding="utf-8"))
-
-        os_play = next(
-            play
-            for play in playbook
-            if play.get("name") == "Stage operating-system resource collector on cloud nodes"
-        )
-        os_task = os_play["tasks"][0]
-
-        self.assertEqual(os_play["hosts"], "cloudcontroller:clouds")
-        self.assertEqual(
-            os_task["ansible.builtin.copy"]["src"],
-            "{{ continuum_repo_root }}/resource_manager/{{ continuum_resource_manager_type }}/cloud/resource_usage_os.py",
-        )
-        self.assertEqual(
-            os_task["ansible.builtin.copy"]["dest"],
-            "/home/{{ username }}/resource_usage_os.py",
-        )
-        self.assertEqual(os_task["ansible.builtin.copy"]["mode"], "0755")

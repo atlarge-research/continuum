@@ -705,12 +705,14 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
         self.assertFalse(any("docker" in arguments or "runtimeclass" in arguments
                              or "curl" in arguments for arguments in calls))
 
-    def test_native_readback_rejects_unloaded_kata_handler_and_foreign_jaeger(self):
+    def test_native_readback_rejects_runtime_and_jaeger_failures(self):
         fixture, runtime, context = kata_context(self)
         node = NodeArtifact(Path("/private/node.tar.gz"), "a" * 64, {"version": "v1.27.0"}, {}, {})
         fault = [None]
 
         def query(*args, **kwargs):
+            if fault[0] == "api" and args[2][-1] == "http://127.0.0.1:16686/api/services":
+                raise RuntimeError("Jaeger API unreachable")
             rows = kata_query(fixture, context, *args, **kwargs)
             if fault[0] == "runtime" and args[2][-1] == "info":
                 payload = json.loads(rows[0])
@@ -735,6 +737,9 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
                 fault[0] = value
                 with self.subTest(fault=value), self.assertRaises(ValueError):
                     prepared.after_action(2)
+            fault[0] = "api"
+            with self.assertRaisesRegex(RuntimeError, "Jaeger API unreachable"):
+                prepared.after_action(2)
 
     def test_actual_execute_software_admits_all_inventories_before_running_owned_plays(self):
         self.execute_owned_case()

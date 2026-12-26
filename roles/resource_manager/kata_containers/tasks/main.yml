@@ -1,8 +1,3 @@
 ---
 - name: Install the explicit canonical Kata cohort
   ansible.builtin.import_tasks: canonical.yml
-  when: rm_kata_containers_canonical | bool
-
-- name: Preserve legacy Kata installation defaults
-  ansible.builtin.import_tasks: legacy.yml
-  when: not (rm_kata_containers_canonical | bool)

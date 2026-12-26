@@ -468,7 +468,7 @@ class FrameworkOnly:
                                 "application.image_classification.image_classification",
                                 "infrastructure.infrastructure", "infrastructure.image_registry",
                                 "resource_manager.kubernetes.kubernetes",
-                                "resource_manager.legacy_execution", "resource_manager.plans"}):
+                                "resource_manager.plans"}):
             raise AssertionError(f"Framework imports {fullname}")
 
 sys.meta_path.insert(0, FrameworkOnly)

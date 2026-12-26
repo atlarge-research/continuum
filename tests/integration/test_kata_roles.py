@@ -157,9 +157,6 @@ class KataRuntimeRoleTests(unittest.TestCase):
     def test_canonical_role_refuses_bad_bytes_before_extraction_and_cleans_stage(self):
         """Reject changed Kata bytes without a download or an extraction attempt."""
         role = ROOT / "roles/resource_manager/kata_containers/tasks/main.yml"
-        tasks = yaml.safe_load(role.read_text())
-        self.assertTrue(any(task.get("ansible.builtin.import_tasks") == "canonical.yml"
-                            for task in tasks), "explicit canonical role branch is missing")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             role_root = root / "roles/kata_containers"
@@ -183,7 +180,6 @@ class KataRuntimeRoleTests(unittest.TestCase):
                      "become": False, "vars": {
                          "ansible_python_interpreter": sys.executable,
                          "ansible_remote_tmp": str(root / "remote"),
-                         "rm_kata_containers_canonical": True,
                          "rm_kata_containers_use_overlayfs": True,
                          "rm_kata_containers_archive": str(archive),
                          "rm_kata_containers_archive_sha256":

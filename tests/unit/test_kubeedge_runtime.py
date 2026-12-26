@@ -112,6 +112,12 @@ class KubeEdgeRuntimeTests(KubeEdgeCase):
                                  '1.7.27-1')
                 self.assertTrue(recipe.variables['continuum_scoped_kubeedge'])
 
+    def test_cloud_only_selection_cannot_skip_the_edge_worker(self):
+        """A valid topology must still assign the worker to KubeEdge."""
+        self.software['software']['modules'][0]['assign_to'] = {'any_of': [{'tier': 'cloud'}]}
+        with self.assertRaisesRegex(ValueError, 'KubeEdge'):
+            prepare_lock(self.resolve())
+
     def test_wrong_topology_cohort_and_action_fail_before_host_effects(self):
         """Neither extra roles nor edited compiled actions authorize execution."""
         for tier, count in (('cloud', 2), ('edge', 11), ('endpoint', 1)):

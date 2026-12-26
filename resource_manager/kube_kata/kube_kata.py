@@ -1,7 +1,4 @@
-"""\
-Setup Kubernetes on cloud
-This resource manager doesn't have any/many help functions, see the /kubernetes folder instead
-"""
+"""Kata base installation, configuration options and trace parsing."""
 
 import json
 import logging
@@ -12,8 +9,7 @@ from typing import Dict, List
 import requests
 
 from input.configuration import config_access
-from resource_manager import orchestrator_options, plans
-from resource_manager.kubernetes import kubernetes
+from resource_manager import orchestrator_options
 
 
 def add_options(_config):
@@ -60,17 +56,6 @@ def verify_options(parser, config):
         )
 
 
-def start(runner):
-    """[INTERFACE] Execute kube_kata software-phase installation.
-
-    Args:
-        runner (AnsibleRunner): Shared Ansible runner with config and machine state.
-    """
-    from resource_manager import resource_manager
-
-    resource_manager.start(runner)
-
-
 def base_install_playbook(_config, tier):
     """[INTERFACE] Return kube_kata base-install playbook for a tier.
 
@@ -84,140 +69,6 @@ def base_install_playbook(_config, tier):
     if tier in ("cloud", "edge"):
         return "playbooks/resource_manager/k8s_base_install.yml"
     return None
-
-
-def build_phase_plan(config):
-    """[INTERFACE] Build software-phase plan entries for kube_kata RM.
-
-    Args:
-        config (dict): Parsed configuration.
-
-    Returns:
-        list[PlanEntry]: Ordered software-phase execution entries.
-    """
-    observability_owner = None
-    if config_access.has_addon(config, "observability"):
-        observability_owner = config_access.software_module_by_type(config, "observability")
-
-    entries = [
-        plans.PlanEntry(
-            kind="playbook",
-            playbook="playbooks/resource_manager/k8s_cluster.yml",
-            extra_vars={"ignore_preflight_errors": True},
-            legacy_target_groups=("cloudcontroller", "clouds", "edges"),
-        )
-    ]
-
-    runtime = str(config_access.orchestrator_value(config, "runtime"))
-    use_overlayfs = config_access.orchestrator_value(config, "runtime_filesystem") == "overlayfs"
-    if "kata" in runtime:
-        entries.append(
-            plans.PlanEntry(
-                kind="playbook",
-                playbook="playbooks/resource_manager/kata_setup.yml",
-                extra_vars={"continuum_use_overlayfs": use_overlayfs},
-                legacy_target_groups=("cloudcontroller", "clouds", "edges"),
-            )
-        )
-
-    entries.append(
-        plans.PlanEntry(
-            kind="playbook",
-            playbook="playbooks/resource_manager/k8s_metrics.yml",
-            legacy_target_groups=("cloudcontroller", "clouds"),
-        )
-    )
-    if observability_owner is not None:
-        entries.append(
-            plans.PlanEntry(
-                kind="playbook",
-                playbook="playbooks/resource_manager/k8s_observability.yml",
-                owner_id=observability_owner["id"],
-                owner_type=observability_owner["type"],
-                legacy_target_groups=("cloudcontroller",),
-            )
-        )
-    return entries
-
-
-def post_phase_hook(runner):
-    """[INTERFACE] Run post-install verification for kube_kata RM.
-
-    Args:
-        runner (AnsibleRunner): Shared runner instance.
-    """
-    kubernetes.verify_running_cluster(runner.config, runner.machines)
-    _verify_kata_runtime_install(runner.config, runner.machines)
-
-
-def _verify_kata_runtime_install(config, machines):
-    """Log and verify Kata runtime classes and guest runtime installation."""
-    runtime = str(config_access.orchestrator_value(config, "runtime"))
-    if "kata" not in runtime:
-        return
-
-    controller_ssh = config["cloud_ssh"][0]
-    runtime_class_command = "kubectl get runtimeclass kata-qemu kata-fc runc -o name"
-    output, error = machines[0].process(
-        config, runtime_class_command, shell=True, ssh=controller_ssh
-    )[0]
-    if error and not _benign_kubectl_stderr(error):
-        logging.error("Kata runtime-class check failed: %s", "".join(error))
-        raise RuntimeError("Kata runtime-class check failed")
-    logging.info("Kata runtime classes: %s", "".join(output).strip())
-
-    expected_classes = {"runtimeclass.node.k8s.io/kata-qemu", "runtimeclass.node.k8s.io/runc"}
-    observed_classes = {line.strip() for line in output if line.strip()}
-    missing_classes = expected_classes - observed_classes
-    if missing_classes:
-        raise RuntimeError("Missing Kata runtime classes: %s" % (", ".join(sorted(missing_classes))))
-
-    guest_command = (
-        "test -e /dev/kvm && "
-        "test -x /opt/kata/bin/kata-runtime && "
-        "grep -q 'io.containerd.kata-qemu.v2' /etc/containerd/config.toml && "
-        "curl -fsS http://127.0.0.1:16686/api/services >/dev/null && "
-        "/opt/kata/bin/kata-runtime --version"
-    )
-    worker_ssh_targets = list(config.get("cloud_ssh", [])[1:]) + list(config.get("edge_ssh", []))
-    if not worker_ssh_targets:
-        raise RuntimeError("No worker SSH targets available for Kata guest runtime check")
-    for ssh_target in worker_ssh_targets:
-        output, error = machines[0].process(
-            config, guest_command, shell=True, ssh=ssh_target
-        )[0]
-        if error:
-            logging.error("Kata guest runtime check failed on %s: %s", ssh_target, "".join(error))
-            raise RuntimeError("Kata guest runtime check failed on %s" % (ssh_target,))
-        logging.info("Kata guest runtime ready on %s: %s", ssh_target, "".join(output).strip())
-        _verify_jaeger_query_endpoint(ssh_target)
-
-
-def _worker_ip_from_ssh_target(ssh_target):
-    """Return the host/IP part from a Continuum SSH target."""
-    if "@" in ssh_target:
-        return ssh_target.rsplit("@", 1)[1]
-    return ssh_target
-
-
-def _verify_jaeger_query_endpoint(ssh_target):
-    """Verify the host-side Jaeger query API used for Kata trace collection."""
-    worker_ip = _worker_ip_from_ssh_target(ssh_target)
-    url = "http://%s:16686/api/services" % (worker_ip,)
-    try:
-        response = requests.get(url, timeout=10)
-        response.raise_for_status()
-    except requests.RequestException as exc:
-        raise RuntimeError(
-            "Kata Jaeger query API is not reachable on %s (%s): %s"
-            % (ssh_target, url, exc)
-        ) from exc
-    logging.info("Kata Jaeger query API ready on %s", url)
-
-
-def _benign_kubectl_stderr(lines):
-    """Return whether kubectl stderr only contains Continuum timing trace lines."""
-    return bool(lines) and all("[CONTINUUM]" in line for line in lines)
 
 
 def get_deployment_duration(config, machines):

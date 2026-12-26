@@ -1,12 +1,10 @@
-"""\
-Setup Kubernetes on cloud
-"""
+"""Kubernetes base installation, options and cluster readiness."""
 
 import logging
 import re
 import sys
 import time
-from input.configuration import config_access
+
 from resource_manager import orchestrator_options
 
 
@@ -80,17 +78,6 @@ def verify_options(parser, config):
         parser.error(r"ERROR: Kubernetes requires (#clouds-1) % #endpoints == 0 (-1 for control)")
 
 
-def start(runner):
-    """[INTERFACE] Execute Kubernetes software-phase installation.
-
-    Args:
-        runner (AnsibleRunner): Shared Ansible runner with config and machine state.
-    """
-    from resource_manager import resource_manager
-
-    resource_manager.start(runner)
-
-
 def base_install_playbook(_config, tier):
     """[INTERFACE] Return Kubernetes base-install playbook for a tier.
 
@@ -104,51 +91,6 @@ def base_install_playbook(_config, tier):
     if tier in ("cloud", "edge"):
         return "playbooks/resource_manager/k8s_base_install.yml"
     return None
-
-
-def build_phase_plan(config):
-    """[INTERFACE] Build software-phase plan entries for Kubernetes RM.
-
-    Args:
-        config (dict): Parsed configuration.
-
-    Returns:
-        list[PlanEntry]: Ordered software-phase execution entries.
-    """
-    # Keep the legacy planner out of scoped readiness checks.
-    from resource_manager import plans  # pylint: disable=import-outside-toplevel
-
-    observability_owner = None
-    if config_access.has_addon(config, "observability"):
-        observability_owner = config_access.software_module_by_type(config, "observability")
-
-    entries = [
-        plans.PlanEntry(
-            kind="playbook",
-            playbook="playbooks/resource_manager/k8s_cluster.yml",
-            legacy_target_groups=("cloudcontroller", "clouds", "edges"),
-        )
-    ]
-    if observability_owner is not None:
-        entries.append(
-            plans.PlanEntry(
-                kind="playbook",
-                playbook="playbooks/resource_manager/k8s_observability.yml",
-                owner_id=observability_owner["id"],
-                owner_type=observability_owner["type"],
-                legacy_target_groups=("cloudcontroller",),
-            )
-        )
-    return entries
-
-
-def post_phase_hook(runner):
-    """[INTERFACE] Run post-install verification for Kubernetes RM.
-
-    Args:
-        runner (AnsibleRunner): Shared runner instance.
-    """
-    verify_running_cluster(runner.config, runner.machines)
 
 
 def _stderr_has_real_error(err_lines):

@@ -81,17 +81,6 @@ def _remove_existing_endpoint_containers(config, machines, container_names, sshs
             logging.info("Removed stale endpoint container %s", cont_name)
 
 
-def start(runner):
-    """[INTERFACE] Setup endpoint VMs using Ansible.
-
-    Args:
-        runner (AnsibleRunner): Shared Ansible runner with config and machine state.
-    """
-    from resource_manager import resource_manager
-
-    resource_manager.start(runner)
-
-
 def base_install_playbook(_config, tier):
     """[INTERFACE] Return endpoint base-install playbook for a tier.
 

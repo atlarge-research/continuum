@@ -1,10 +1,7 @@
-"""\
-Setup KubeEdge on cloud/edge
-This resource manager doesn't have any/many help functions, see the /kubernetes folder instead
-"""
+"""KubeEdge base installation and configuration options."""
 
 from input.configuration import config_access
-from resource_manager import orchestrator_options, plans
+from resource_manager import orchestrator_options
 
 
 def add_options(config):
@@ -45,17 +42,6 @@ def verify_options(parser, config):
         parser.error("ERROR: KubeEdge requires #edges %% #endpoints == 0")
 
 
-def start(runner):
-    """[INTERFACE] Execute KubeEdge software-phase installation.
-
-    Args:
-        runner (AnsibleRunner): Shared Ansible runner with config and machine state.
-    """
-    from resource_manager import resource_manager
-
-    resource_manager.start(runner)
-
-
 def base_install_playbook(config, tier):
     """[INTERFACE] Return KubeEdge base-install playbook for a tier.
 
@@ -73,25 +59,3 @@ def base_install_playbook(config, tier):
         return "playbooks/resource_manager/kubeedge_base_install.yml"
 
     return None
-
-
-def build_phase_plan(config):
-    """[INTERFACE] Build software-phase plan entries for KubeEdge.
-
-    Args:
-        config (dict): Parsed configuration.
-
-    Returns:
-        list[PlanEntry]: Ordered software-phase execution entries.
-    """
-    if config_access.orchestrator_name(config) == "mist":
-        raise ValueError("Standalone edge-tier Mist execution is retired; use explicit paired "
-                         "endpoint groups with endpoint_runtime")
-
-    return [
-        plans.PlanEntry(
-            kind="playbook",
-            playbook="playbooks/resource_manager/kubeedge_cluster.yml",
-            legacy_target_groups=("cloudcontroller", "edges"),
-        )
-    ]

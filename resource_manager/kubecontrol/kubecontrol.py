@@ -1,11 +1,6 @@
-"""\
-Setup Kubernetes on cloud
-This resource manager doesn't have any/many help functions, see the /kubernetes folder instead
-"""
+"""KubeControl base installation and configuration options."""
 
-from input.configuration import config_access
-from resource_manager import orchestrator_options, plans
-from resource_manager.kubernetes import kubernetes
+from resource_manager import orchestrator_options
 
 
 def add_options(_config):
@@ -43,17 +38,6 @@ def verify_options(parser, config):
         parser.error(r"ERROR: Kubernetes requires (#clouds-1) % #endpoints == 0 (-1 for control)")
 
 
-def start(runner):
-    """[INTERFACE] Execute kubecontrol software-phase installation.
-
-    Args:
-        runner (AnsibleRunner): Shared Ansible runner with config and machine state.
-    """
-    from resource_manager import resource_manager
-
-    resource_manager.start(runner)
-
-
 def base_install_playbook(_config, tier):
     """[INTERFACE] Return kubecontrol base-install playbook for a tier.
 
@@ -67,51 +51,3 @@ def base_install_playbook(_config, tier):
     if tier in ("cloud", "edge"):
         return "playbooks/resource_manager/k8s_base_install.yml"
     return None
-
-
-def build_phase_plan(config):
-    """[INTERFACE] Build software-phase plan entries for kubecontrol RM.
-
-    Args:
-        config (dict): Parsed configuration.
-
-    Returns:
-        list[PlanEntry]: Ordered software-phase execution entries.
-    """
-    observability_owner = None
-    if config_access.has_addon(config, "observability"):
-        observability_owner = config_access.software_module_by_type(config, "observability")
-
-    entries = [
-        plans.PlanEntry(
-            kind="playbook",
-            playbook="playbooks/resource_manager/k8s_cluster.yml",
-            extra_vars={"ignore_preflight_errors": True},
-            legacy_target_groups=("cloudcontroller", "clouds", "edges"),
-        ),
-        plans.PlanEntry(
-            kind="playbook",
-            playbook="playbooks/resource_manager/k8s_metrics.yml",
-            legacy_target_groups=("cloudcontroller", "clouds"),
-        ),
-    ]
-    if observability_owner is not None:
-        entries.append(
-            plans.PlanEntry(
-                kind="playbook",
-                playbook="playbooks/resource_manager/k8s_observability.yml",
-                owner_id=observability_owner["id"],
-                owner_type=observability_owner["type"],
-                legacy_target_groups=("cloudcontroller",),
-            )
-        )
-    return entries
-
-
-def post_phase_hook(runner):
-    """[INTERFACE] Run post-install verification for kubecontrol RM.
-
-    Args:
-        runner (AnsibleRunner): Shared runner instance.
-    """
-    kubernetes.verify_running_cluster(runner.config, runner.machines)
