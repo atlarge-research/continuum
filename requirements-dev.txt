@@ -1,7 +1,6 @@
 -r requirements.txt
 
-# Legacy application and resource manager regression tests.
-pandas==2.2.2
+# Legacy resource manager regression tests.
 requests==2.32.3
 
 ansible-lint==26.11.0

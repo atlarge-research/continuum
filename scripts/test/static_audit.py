@@ -24,7 +24,8 @@ REQUIRED = {
         "infrastructure",
         "resource_manager",
         "modules",
-        "application/runtime_helpers.py",
+        "application",
+        "applications",
         "scripts/test",
         "tests",
     ],
@@ -36,12 +37,7 @@ REQUIRED = {
     "docs": PYTHON + ["scripts/test/check_docs_paths.py"],
     "suites": PYTHON + ["scripts/test/run_tests.py", "--list-suites"],
 }
-LINT_PATHS = [
-    "playbooks",
-    "roles",
-    "application/image_classification/launch_benchmark_kubernetes.yml",
-    "application/text_translation/launch_benchmark_kubernetes.yml",
-]
+LINT_PATHS = ["playbooks", "roles"]
 LINT = {
     "yaml": PYTHON + ["-m", "yamllint", "-c", "sysconfig/yamllint.yml", "configs", *LINT_PATHS],
     "ansible": PYTHON + ["-m", "ansiblelint", "--offline", "-c", ".ansible-lint", *LINT_PATHS],

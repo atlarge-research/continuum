@@ -350,7 +350,6 @@ def _role_path(config, role_name):
     role_roots = (
         "roles/resource_manager",
         "roles/infrastructure",
-        "roles/application",
         "roles",
     )
     for root in role_roots:
