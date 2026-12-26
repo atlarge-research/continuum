@@ -63,6 +63,8 @@ def pinned_json(root, reference):
 
 
 def _input_file(files, name):
+    if name not in files:
+        raise ValueError(f"Producer input is missing: {name}")
     record = files[name]
     if set(record) != {"sha256", "size", "mode"} or record["mode"] != "0644":
         raise ValueError("Invalid producer input file fingerprint")
@@ -73,23 +75,64 @@ def _input_file(files, name):
     return {"sha256": record["sha256"], "size": record["size"]}
 
 
+def _historical_data(files, reference, expected, observed, role):
+    if (role == "combined" or "asset_manifest" in reference
+        or "asset_manifest_sha256" in expected or "asset_manifest_sha256" in observed
+        or observed.get("input_set", "historical-unversioned") != "historical-unversioned"):
+        raise ValueError("Contradictory historical producer input identity")
+    required = ({f"src/images/ILSVRC2012_val_{i:08d}.JPEG" for i in range(1, 61)}
+                if role == "publisher" else {"src/model.tflite", "src/labels.txt"})
+    if role == "publisher" and {
+        name for name in files if name.startswith("src/images/")
+    } != required:
+        raise ValueError("Historical producer photo inventory differs")
+    return {name: _input_file(files, name) for name in sorted(required)}
+
+
+def _licensed_data(assets, policy, files, role):
+    """Match the data and notices packaged by this role against the same manifest."""
+    data, notices = {}, {}
+    if role in {"publisher", "combined"}:
+        images = policy["photos"]["images"]
+        photos = {image["context_path"]: image for image in images}
+        if (len(images) != 60 or len(photos) != 60
+            or {name for name in files if name.startswith("src/images/")} != photos.keys()):
+            raise ValueError("Producer flower photo inventory differs")
+        for name, image in sorted(photos.items()):
+            data[name] = _input_file(files, name)
+            if data[name] != {"sha256": image["sha256"], "size": image["bytes"]}:
+                raise ValueError("Producer flower photo fingerprint differs")
+        raw = (assets / "flower60.NOTICE.txt").read_bytes()
+        notices["src/flower60.NOTICE.txt"] = {"sha256": digest(raw), "size": len(raw)}
+
+    if role in {"subscriber", "combined"}:
+        for name in ("src/labels.txt", "src/model.tflite"):
+            data[name] = _input_file(files, name)
+        for source in policy["model_labels"]["sources"]:
+            name = "src/model.tflite" if source["kind"] == "model" else "src/labels.txt"
+            if data[name] != {"sha256": source["member_sha256"], "size": source["bytes"]}:
+                raise ValueError("Producer model/label fingerprint differs")
+
+    if role == "combined":
+        for notice in policy["model_labels"]["notice_binding"]["files"]:
+            raw = (assets / notice["path"]).read_bytes()
+            pin = {"sha256": notice["sha256"], "size": notice["bytes"]}
+            if {"sha256": digest(raw), "size": len(raw)} != pin:
+                raise ValueError("Combined model/label notice fingerprint differs")
+            notices["src/notices/" + notice["path"]] = pin
+    for name, pin in notices.items():
+        if _input_file(files, name) != pin:
+            raise ValueError(f"Producer notice differs: {name}")
+    return data, notices
+
+
 def _producer_inputs(root, reference, expected, observed, role, *, program_path=None):
-    """Admit the copied raw manifest for flower inputs or preserve explicit historical identity."""
+    """Bind each role's copied manifest once, including the combined publisher and model."""
     files = expected["files"]
     if "input_set" not in expected:
-        if (observed.get("input_set", "historical-unversioned") != "historical-unversioned"
-            or "asset_manifest_sha256" in expected or "asset_manifest_sha256" in observed
-            or "asset_manifest" in reference):
-            raise ValueError("Contradictory historical producer input identity")
+        data = _historical_data(files, reference, expected, observed, role)
         identity, manifest_sha = "historical-imagenet60-unversioned", None
-        required = ({f"src/images/ILSVRC2012_val_{i:08d}.JPEG" for i in range(1, 61)}
-                    if role == "publisher" else {"src/model.tflite", "src/labels.txt"})
-        if not required <= set(files):
-            raise ValueError("Producer model/data/source inventory is incomplete")
-        if role == "publisher" and {
-            name for name in files if name.startswith("src/images/")
-        } != required:
-            raise ValueError("Historical producer photo inventory differs")
+        notices = {}
     else:
         assets = Path(__file__).resolve().parents[2] / "application/image_classification/src/assets"
         policy_raw = (assets / "inputs.json").read_bytes()
@@ -102,69 +145,16 @@ def _producer_inputs(root, reference, expected, observed, role, *, program_path=
             raise ValueError("Unknown or contradictory versioned producer input identity")
         raw = _pinned_bytes(root, reference["asset_manifest"], max_bytes=len(policy_raw))
         fingerprint = _input_file(files, "src/classification-inputs.json")
-        if (raw != policy_raw or reference["asset_manifest"]["sha256"] != manifest_sha
-            or fingerprint != {"sha256": manifest_sha, "size": len(raw)}):
+        if raw != policy_raw or fingerprint != {"sha256": manifest_sha, "size": len(raw)}:
             raise ValueError("Producer raw asset manifest differs")
-        if role == "publisher":
-            images = policy["photos"]["images"]
-            required = {image["context_path"] for image in images}
-            if (len(images) != 60 or len(required) != 60
-                or {name for name in files if name.startswith("src/images/")} != required):
-                raise ValueError("Producer flower photo inventory differs")
-            for image in images:
-                if _input_file(files, image["context_path"]) != {
-                    "sha256": image["sha256"], "size": image["bytes"],
-                }:
-                    raise ValueError("Producer flower photo fingerprint differs")
-            notice = (assets / "flower60.NOTICE.txt").read_bytes()
-            if _input_file(files, "src/flower60.NOTICE.txt") != {
-                "sha256": digest(notice), "size": len(notice),
-            }:
-                raise ValueError("Producer flower notice differs")
-        else:
-            required = {"src/model.tflite", "src/labels.txt"}
-            for source in policy["model_labels"]["sources"]:
-                name = "model.tflite" if source["kind"] == "model" else "labels.txt"
-                if _input_file(files, "src/" + name) != {
-                    "sha256": source["member_sha256"], "size": source["bytes"],
-                }:
-                    raise ValueError("Producer model/label fingerprint differs")
-    return {"input_set": identity, "asset_manifest_sha256": manifest_sha,
-            "data": {name: _input_file(files, name) for name in sorted(required)},
-            "program": _input_file(files, program_path or f"src/{role}.py"),
-            "notice": _input_file(files, "src/flower60.NOTICE.txt")
-            if role == "publisher" and manifest_sha is not None else None}
-
-
-def _combined_producer_inputs(root, reference, expected, observed):
-    """Require the versioned photo/model union and both packaged notice families."""
-    if 'input_set' not in expected:
-        raise ValueError('Combined producers require versioned licensed inputs')
-    assets = Path(__file__).resolve().parents[2] / 'application/image_classification/src/assets'
-    policy = read_json((assets / 'inputs.json').read_bytes())
-    notice_files = policy['model_labels']['notice_binding']['files']
-    required = {'src/combined.py', 'src/model.tflite', 'src/labels.txt',
-                'src/flower60.NOTICE.txt',
-                *('src/notices/' + notice['path'] for notice in notice_files)}
-    if not required <= set(expected['files']):
-        raise ValueError('Combined program, model or notice inventory is incomplete')
-    photos = _producer_inputs(root, reference, expected, observed, 'publisher',
-                              program_path='src/combined.py')
-    model = _producer_inputs(root, reference, expected, observed, 'subscriber',
-                             program_path='src/combined.py')
-    notices = {'src/flower60.NOTICE.txt': photos['notice']}
-    for notice in notice_files:
-        name = 'src/notices/' + notice['path']
-        raw = (assets / notice['path']).read_bytes()
-        pin = {'sha256': notice['sha256'], 'size': notice['bytes']}
-        if ({'sha256': digest(raw), 'size': len(raw)} != pin
-            or _input_file(expected['files'], name) != pin):
-            raise ValueError('Combined model/label notice fingerprint differs')
-        notices[name] = pin
-    return {'input_set': photos['input_set'],
-            'asset_manifest_sha256': photos['asset_manifest_sha256'],
-            'data': {**photos['data'], **model['data']},
-            'program': photos['program'], 'notices': notices}
+        data, notices = _licensed_data(assets, policy, files, role)
+    result = {"input_set": identity, "asset_manifest_sha256": manifest_sha, "data": data,
+              "program": _input_file(files, program_path or f"src/{role}.py")}
+    if role == "combined":
+        result["notices"] = notices
+    else:
+        result["notice"] = notices.get("src/flower60.NOTICE.txt")
+    return result
 
 
 def producer_binding(root, references, observed_images):
@@ -205,9 +195,7 @@ def producer_binding(root, references, observed_images):
             or expected["producer_git"]["revision"] != reference["producer_revision"]
             or expected["files"] != reference["files"]):
             raise ValueError("Producer source/model/data receipt differs")
-        if combined:
-            inputs[role] = _combined_producer_inputs(root, reference, expected, observed)
-        elif http:
+        if http:
             prefix = 'src/application/image_classification/src/'
             program = prefix + ('knative_function.py' if role == 'function'
                                  else 'knative_publisher.py')

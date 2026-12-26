@@ -122,6 +122,22 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
                 lambda value: value['image'].update(config_digest='sha256:' + '0' * 64))
             check_incomplete()
 
+    def test_each_producer_checks_its_own_manifest_copy(self):
+        """The same expected digest does not authenticate a second file."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _, chosen = selection_fixture(root, self.analysis, flower=True)
+            producers = chosen['runs'][0]['producers']
+            images = chosen['protocol']['observed_images']
+            expected = self.analysis.producer_binding(root, producers, images)
+            separate = root / 'subscriber-inputs.json'
+            separate.write_bytes((root / 'asset-manifest.json').read_bytes())
+            producers['subscriber']['asset_manifest']['path'] = separate.name
+            self.assertEqual(self.analysis.producer_binding(root, producers, images), expected)
+            separate.write_bytes(b'{}')
+            with self.assertRaisesRegex(ValueError, 'Receipt SHA-256'):
+                self.analysis.producer_binding(root, producers, images)
+
     def test_combined_producer_binds_both_asset_families_and_all_notices(self):
         """One combined producer must carry sixty photos, two model inputs and seven notices."""
         with tempfile.TemporaryDirectory() as temporary:
