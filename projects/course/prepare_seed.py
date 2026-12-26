@@ -31,12 +31,12 @@ from modules import pilot_execution as pilot
 from modules.infrastructure.qemu import host_workspace, runtime
 
 
-SOURCE_REVISION = '360b2dca2912723fffcddc1454edd13b2a0bda81'
-SEALING_PROOF_SHA256 = '422c6fb29f9e20d98cdf514f36af93540f46f8221490446cd573d75d5e4b4487'
+SOURCE_REVISION = '04a91ccd4a4097818b2a46e32db2821e1ee67e24'
+SEALING_PROOF_SHA256 = '63fc96d3f0bc8d6de058df1626ae42504872a26451ec6629f812856ac9f6757e'
 DONOR_SHA256 = {
     'os': '6bcc82f93e12e1307022ad876bb254e529c8e5df52ab08ea0cc02f113c8579ea',
-    'base': '4576a74e884d37f9fb2d84deba99f9f27e5e101b27e45ce6c93e6a7beba0cbe5',
-    'marker': 'fe23bfa7497574ef779e1d9415ba701e85a3dcfc107742796a20e4ddd398fc00',
+    'base': '639f620e7533e066f25de4907c14d53956a757fad140caf53f0bd1434c1ed68c',
+    'marker': 'd9bd18d3bbc5097e025f884afe834437ecda7ce70dbc4e2726743e447f8dba85',
 }
 _NAMES = {'os': 'ubuntu2004.qcow2', 'base': 'course-base.qcow2',
           'marker': 'original-ready.meta.json'}
