@@ -1,15 +1,12 @@
 """Unit tests for network emulation helpers."""
 
-import tempfile
 import unittest
-from pathlib import Path
-from unittest import mock
 
 from infrastructure import network
 
 
 class NetworkHelpersTests(unittest.TestCase):
-    """Check the arguments consumed by the directed link runtime and the archive writer."""
+    """Check the arguments consumed by the directed link runtime."""
 
     def test_default_4g_profiles(self):
         """With no overrides, preserve the five default tier profiles."""
@@ -30,27 +27,6 @@ class NetworkHelpersTests(unittest.TestCase):
         filters = [command for command in commands if command[2] == "filter"]
         self.assertEqual([command[-1] for command in filters], targets)
         self.assertTrue(all(command[command.index("flowid") + 1] == "1:1" for command in filters))
-
-    def test_network_record_write_raises_clear_error(self):
-        with tempfile.TemporaryDirectory() as tempdir:
-            results_path = (
-                Path(tempdir)
-                / ".continuum"
-                / "logs"
-                / "network_validation"
-                / "netperf_results_2026-05-21_15:30:42.ndjson"
-            )
-            artifact_file = mock.Mock()
-            artifact_file.write.side_effect = OSError("disk full")
-
-            with self.assertRaises(RuntimeError) as raised:
-                network._write_network_record(  # pylint: disable=protected-access
-                    artifact_file, str(results_path), {"value": 1}
-                )
-
-            self.assertIn(str(results_path), str(raised.exception))
-            self.assertIn("disk full", str(raised.exception))
-            self.assertIsInstance(raised.exception.__cause__, OSError)
 
 
 if __name__ == "__main__":

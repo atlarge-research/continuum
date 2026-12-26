@@ -192,13 +192,6 @@ prefix_rule(
 )
 
 prefix_rule(
-    pattern = ["python3", "scripts/test/verify_network_profiles.py"],
-    decision = "allow",
-    justification = "Network profile verification reads generated netperf results only.",
-    match = ["python3 scripts/test/verify_network_profiles.py --results-file logs/network_validation/netperf_results.ndjson"],
-)
-
-prefix_rule(
     pattern = ["yamllint", "-c", "sysconfig/yamllint.yml"],
     decision = "allow",
     justification = "YAML linting is read-only validation.",

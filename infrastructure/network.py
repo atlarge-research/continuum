@@ -1,8 +1,5 @@
 """QEMU address sequencing, traffic control profiles and Netperf command arguments."""
 
-import json
-import logging
-
 
 def next_configured_ip(config, middle_ip, postfix_ip):
     """Advance within the configured half-open address window."""
@@ -108,45 +105,3 @@ transaction_rate,p50_latency,p90_latency,p99_latency",
         tp_commands.append(["netperf", "-H", ip, "-t", "TCP_STREAM"])
 
     return lat_commands, tp_commands
-
-
-def _write_network_record(artifact_file, results_path, record):
-    try:
-        rendered = json.dumps(record, allow_nan=False, sort_keys=True)
-        artifact_file.write(rendered + "\n")
-        artifact_file.flush()
-    except (OSError, TypeError, ValueError) as exc:
-        raise RuntimeError(
-            "Failed to write network validation artifact %s: %s" % (results_path, exc)
-        ) from exc
-
-
-def benchmark_output(config, machine, pair, artifact_file, results_path):
-    """Execute and persist exactly one latency and throughput invocation for a pair."""
-    lat_commands, tp_commands = netperf_commands([pair["target_ip"]])
-    commands = (("latency", lat_commands[0]), ("throughput", tp_commands[0]))
-    for direction, command in commands:
-        output, error = machine.process(config, command, ssh=pair["source_ssh"])[0]
-        rendered_output = "\n".join(output)
-        rendered_error = "\n".join(error)
-        logging.info(
-            "From %s %s to %s %s: %s",
-            pair["source"],
-            pair["source_ssh"],
-            pair["target"],
-            pair["target_ip"],
-            command,
-        )
-        logging.info("\n%s", rendered_output)
-        logging.info("\n%s", rendered_error)
-        entry = {
-            "kind": "ContinuumNetperfInvocation",
-            "schema_version": 1,
-            "timestamp": config["timestamp"],
-            **pair,
-            "direction": direction,
-            "command": command,
-            "output": rendered_output,
-            "error": rendered_error,
-        }
-        _write_network_record(artifact_file, results_path, entry)

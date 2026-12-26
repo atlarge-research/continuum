@@ -223,7 +223,7 @@ class DirectedLinksTests(unittest.TestCase):
 
     def test_netperf_rejects_numeric_tails_without_the_expected_banner_and_heading(self):
         """Accept the two known report formats and refuse unrelated numeric rows."""
-        resources, guests = _fixture(("cloud", "endpoint"))
+        resources, guests = _fixture(("cloud", "cloud"))
         probes = plan_netperf(plan_static_links(_network(), resources, guests),
                               directions=((1, 2),))
         rtt_row = "1000,12000,22000,300,4,9000,18000,21000"
@@ -235,6 +235,7 @@ class DirectedLinksTests(unittest.TestCase):
         stream = NetperfObservation(
             1, 2, "throughput", 0, f"TCP STREAM TEST\nThroughput\n{stream_row}", "",
         )
+        self.assertEqual(probes[1].configured_rate_mbps, 1000)
         self.assertEqual([row.value for row in collect_observations(probes, (rtt, stream))],
                          [12.0, 4.25])
         for changed in (
@@ -243,6 +244,10 @@ class DirectedLinksTests(unittest.TestCase):
             replace(rtt, stdout=f"{rtt.stdout}\n{rtt_row}"),
             replace(stream, stdout=f"TCP STREAM TEST\nother output\n{stream_row}"),
             replace(stream, stdout=f"{stream.stdout}\n{stream_row}"),
+            replace(stream, stderr="netperf failed"),
+            replace(stream, stdout="0"),
+            replace(stream, stdout="-1"),
+            replace(stream, stdout="1e999"),
         ):
             rows = (changed, stream) if changed.metric == "rtt" else (rtt, changed)
             with self.subTest(changed=changed), self.assertRaises(ValueError):

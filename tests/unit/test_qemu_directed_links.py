@@ -506,7 +506,22 @@ class QemuDirectedLinksTests(unittest.TestCase):
                 self.assertEqual(records[0]['listener_address'], address)
 
     def test_netperf_keeps_roundtrip_units_and_forward_rate_separate(self):
-        """TCP_RR measures RTT; TCP_STREAM is a separate measured forward rate."""
+        """Record native reports and scalar replies with the correct direction and units."""
+        latency_lines = [
+            "MIGRATED TCP REQUEST/RESPONSE TEST from 0.0.0.0 port 0",
+            "Minimum Mean Maximum Stddev Transaction 50th 90th 99th",
+            "Latency Latency Latency Latency Rate Percentile Percentile Percentile",
+            "Microseconds Microseconds Microseconds Microseconds Tran/s Latency Latency Latency",
+            "74503 91700.29 193985 12030.85 10.700 91666 99000 108888",
+        ]
+        throughput_lines = [
+            "MIGRATED TCP STREAM TEST from 0.0.0.0 port 0",
+            "Recv Send Send",
+            "Socket Socket Message Elapsed",
+            "Size Size Size Time Throughput",
+            "bytes bytes bytes secs. 10^6bits/sec",
+            "131072 16384 16384 13.30 6.24",
+        ]
         with tempfile.TemporaryDirectory() as temporary:
             launch, deployment = self.launch(Path(temporary))
             launch.config["qemu_netperf"] = True
@@ -515,17 +530,30 @@ class QemuDirectedLinksTests(unittest.TestCase):
 
             def probes(config, argv, **kwargs):
                 if argv[0] == "netperf":
-                    return [(["1,90000,100000,1,2,3,4,5" if "TCP_RR" in argv
-                              else "6.5"], [])]
+                    if argv[2] == deployment.allocations[1].ip:
+                        return [(latency_lines if "TCP_RR" in argv else throughput_lines, [])]
+                    return [(["1,90000,100000,1,2,3,4,5" if "TCP_RR" in argv else "6.5"], [])]
                 return transport(config, argv, **kwargs)
 
             launch.owner.process.side_effect = probes
             with patch.object(runtime, "_Netserver") as server:
                 report = json.loads(runtime.apply(launch, deployment).read_text())
             self.assertEqual(server.call_count, 2)
-        self.assertEqual([row["value"] for row in report["measurements"]], [90, 6.5, 90, 6.5])
-        self.assertEqual(report["measurements"][0]["probe"]["configured_added_rtt_ms"], 90)
-        self.assertEqual(report["measurements"][1]["probe"]["configured_rate_mbps"], 7.21)
+        rows = report["measurements"]
+        self.assertEqual([row["value"] for row in rows], [91.70029, 6.24, 90, 6.5])
+        self.assertEqual(rows[0]["observation"]["stdout"], "\n".join(latency_lines))
+        self.assertEqual(rows[1]["observation"]["stdout"], "\n".join(throughput_lines))
+        self.assertEqual(rows[0]["probe"]["configured_added_rtt_ms"], 90)
+        self.assertEqual(rows[1]["probe"]["configured_rate_mbps"], 7.21)
+
+    def test_link_setup_propagates_report_write_failure(self):
+        """Do not return a successful link check when the report cannot be saved."""
+        with tempfile.TemporaryDirectory() as temporary:
+            launch, deployment = self.launch(Path(temporary))
+            self.transport(launch)
+            with patch.object(runtime, "write_private_receipt", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    runtime.apply(launch, deployment)
 
     def test_foreground_supervisor_cleans_owned_server_on_stop_and_disconnect(self):
         """Exercise real child ownership and cleanup without SSH or physical guests."""
