@@ -154,7 +154,7 @@ assert 'resource_manager.plans' not in sys.modules
         with patch.dict(os.environ, {'CONTINUUM_PILOT_RUN_ID': nonce,
             'CONTINUUM_PILOT_EXPECTED_LOCK_SHA256':
                 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest()}), redirect_stdout(output):
-            self.assertEqual(fixture.invoke(installed_runtime=True, source=source, cli=True), 0)
+            self.assertEqual(fixture.invoke(source=source, cli=True), 0)
         expected = fixture.evidence/nonce/'phase_leg.json'
         self.assertEqual(output.getvalue().strip(), str(expected))
         self.assertEqual(json.loads(expected.read_bytes())['run_id'],
@@ -174,7 +174,7 @@ assert 'resource_manager.plans' not in sys.modules
                     fixture = pilot_case(self)
                     source = fixture.fresh_case(software=software, delete=delete)
                     self.assertEqual(fixture.invoke(
-                        installed_runtime=True, source=source, cli=True), 0)
+                        source=source, cli=True), 0)
                     fixture.runtime_load.assert_not_called()
                     self.assertNotIn('benchmark', fixture.events)
                     self.assertNotIn('preflight', fixture.events)
@@ -203,7 +203,7 @@ assert 'resource_manager.plans' not in sys.modules
         """Reject altered canonical receipts and incomplete snapshots."""
         fixture = pilot_case(self)
         source = fixture.fresh_case(software=True, delete=False)
-        result = fixture.invoke(installed_runtime=True, source=source)
+        result = fixture.invoke(source=source)
         receipt = result.directory / 'phase_leg.json'
         original = receipt.read_bytes()
         self._check_phase_report(result, 0)
@@ -239,7 +239,7 @@ assert 'resource_manager.plans' not in sys.modules
         """Reject a non-file without waiting for a writer."""
         fixture = pilot_case(self)
         source = fixture.fresh_case(software=False, delete=True)
-        result = fixture.invoke(installed_runtime=True, source=source)
+        result = fixture.invoke(source=source)
         lock = result.directory / "experiment_lock.json"
         lock.unlink()
         os.mkfifo(lock, 0o600)
@@ -254,7 +254,7 @@ assert 'resource_manager.plans' not in sys.modules
                 source = fixture.ordinary_endpoint(repository + "@sha256:" + "a" * 64)
                 with patch.object(continuum, "_report_pilot_result", return_value=0) as report:
                     self.assertEqual(fixture.invoke(
-                        installed_runtime=True, source=source, cli=True,
+                        source=source, cli=True,
                     ), 0)
                 fixture.runtime_load.assert_called_once()
                 report.assert_called_once_with(fixture.record.directory)

@@ -96,7 +96,7 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
             config.write_text(
                 json.dumps({"success_detection": {"canonical_network_validation": True}})
             )
-        completed = fixture.invoke(installed_runtime=True, source=private)
+        completed = fixture.invoke(source=private)
         prepared = prepare_lock(resolve_experiment(private))
         context = {
             "prepared": prepared,

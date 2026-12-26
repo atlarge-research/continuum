@@ -1,7 +1,7 @@
 """Offline pilot inputs and inert effects shared by coordinator, CLI and runner tests."""
 
 from contextlib import contextmanager, ExitStack, redirect_stdout
-from dataclasses import dataclass, replace
+from dataclasses import replace
 import hashlib
 import io
 import json
@@ -52,11 +52,17 @@ def successful_play():
              "vm_1 : ok=1 changed=0 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0"], [])
 
 
-@dataclass(frozen=True)
-class SuccessfulBenchmark:
-    """Fixture result returned only after benchmark success."""
-
-    metric: str
+def _benchmark_result(evidence, fail):
+    """Simulate incorrect module returns on both coordinator paths."""
+    if fail == "no result":
+        return None
+    if fail == "returned failure":
+        return replace(evidence, status="missing_required_data", detail="missing sample")
+    if fail == "workload cleanup":
+        return replace(evidence, cleanup="failed")
+    if fail == "wrong procedure":
+        return replace(evidence, procedure_id="empty")
+    return evidence
 
 
 def pilot_case(owner):
@@ -257,8 +263,7 @@ class PilotCase(unittest.TestCase):
         recipes = pilot_execution._base_recipes(experiment, prepared, repo_root=repo_root)
         return replace(self.admission, base_recipes=recipes)
 
-    def invoke(self, *, fail=None, installed_runtime=False, source=None, cli=False,
-               real_flannel=False):
+    def invoke(self, *, fail=None, source=None, cli=False, real_flannel=False):
         """Run the selected coordinator route with recorded host effects."""
         phase_only = self.experiment.benchmark is None and 'infrastructure' in (
             self.experiment.run.targets) and not self.experiment.run.prepare_for_resume
@@ -344,13 +349,10 @@ class PilotCase(unittest.TestCase):
             self.assertIs(_args[5], self.forward_context)
             if fail in {"benchmark", "both", "cleanup"}:
                 raise RuntimeError("benchmark")
-            if installed_runtime:
-                return BenchmarkExecution(
-                    self.experiment.benchmark.descriptor.name, {}, (), {}, (), (), {}, {},
-                    "passed", None,
-                    "verified", None,
-                )
-            return None if fail == "no result" else SuccessfulBenchmark("observed")
+            return _benchmark_result(BenchmarkExecution(
+                self.selected_prepared.experiment.benchmark.descriptor.name, {}, (), {}, (), (),
+                {}, {}, "succeeded", None, "succeeded", None,
+            ), fail)
 
         def finalize(record):
             self.events.append("finalize")
@@ -447,12 +449,6 @@ class PilotCase(unittest.TestCase):
             self.runtime_load = stack.enter_context(patch(
                 "modules.runtime_dispatch.load_benchmark_runtime", side_effect=selected_runtime,
             ))
-            callbacks = {
-                "run_benchmark": benchmark, "finalize_result": finalize,
-                "benchmark_success_type": SuccessfulBenchmark,
-            }
-            if installed_runtime:
-                callbacks = {}
             if cli:
                 stack.enter_context(patch(
                     "modules.infrastructure.qemu.sshd_admission.attest_sshd", side_effect=verify,
@@ -461,7 +457,7 @@ class PilotCase(unittest.TestCase):
             return run_pilot(
                 source or Path("experiment.yaml"),
                 repo_root=Path(__file__).resolve().parents[2],
-                attest_sshd=verify, **callbacks,
+                attest_sshd=verify,
             )
 
     def benchmark_continuation(self, *, ordinary=False, delete=True, producer="fresh", fail=None,
@@ -741,15 +737,12 @@ class PilotCase(unittest.TestCase):
             if fail == "missing data":
                 from modules.benchmarks.execution import BenchmarkFailure
                 raise BenchmarkFailure(replace(evidence, status="missing_required_data"))
-            if fail == "returned failure":
-                return replace(evidence, status="missing_required_data")
-            return evidence
-        module = __import__("importlib").import_module(f"modules.benchmarks.{current.benchmark.descriptor.name}.runtime")
+            return _benchmark_result(evidence, fail)
         plan_experiment = []
-        original_load = load_benchmark_runtime
         def load(prepared, **kwargs):
             plan_experiment.append(prepared.experiment)
-            return original_load(prepared, **kwargs)
+            runtime = load_benchmark_runtime(prepared, **kwargs)
+            return replace(runtime, run_benchmark=execute)
         def identity(*_args, **_kwargs):
             events.append("identity")
             if fail == "identity" and events.count("identity") > 1:
@@ -899,20 +892,11 @@ class PilotCase(unittest.TestCase):
                 events.clear()
                 running_benchmark = True
             if cli:
-                # The real CLI uses the installed run callback; only its workload transport is replaced.
-                from modules.runtime_dispatch import BenchmarkRuntime
-                def installed(prepared, **kwargs):
-                    runtime = load(prepared, **kwargs)
-                    return BenchmarkRuntime(runtime.procedure_id, runtime.preflight, execute,
-                                            runtime.finalize_result)
-                stack.enter_context(patch("modules.runtime_dispatch.load_benchmark_runtime", installed))
                 result = invoke_cli(source, "benchmark")
             else:
                 result = run_pilot(source, output_dir=self.evidence,
                     repo_root=Path(__file__).resolve().parents[2],
-                    attest_sshd=attest, run_benchmark=execute,
-                    finalize_result=module.finalize_result,
-                    benchmark_success_type=BenchmarkExecution,
+                    attest_sshd=attest,
                     **({'expected_state_sha256': expected_state_sha256,
                         'run_id': 'a0000000000040008000000000000001',
                         'expected_lock_sha256': 'sha256:'+hashlib.sha256(

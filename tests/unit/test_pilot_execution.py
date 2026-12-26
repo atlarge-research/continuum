@@ -25,7 +25,7 @@ from input.configuration.runtime_receipt import (
     ReceiptDurabilityError, canonical_json, write_private_receipt,
 )
 from modules import pilot_execution
-from modules.benchmarks.execution import BenchmarkExecution
+from modules.benchmarks.execution import BenchmarkExecution, BenchmarkFailure
 from modules.benchmarks.result_bundle import load_result_bundle
 from modules.infrastructure.qemu import python_bootstrap
 from modules.infrastructure.qemu import runtime as qemu_runtime
@@ -38,7 +38,7 @@ from modules.pilot_execution import (
     _trusted_ancestors,
     run_pilot,
 )
-from tests.unit.pilot_fixtures import PilotCase, SuccessfulBenchmark, pilot_case, successful_play
+from tests.unit.pilot_fixtures import PilotCase, pilot_case, successful_play
 
 
 class PilotExecutionTests(PilotCase):
@@ -295,8 +295,9 @@ class PilotExecutionTests(PilotCase):
 
     def test_retained_benchmark_failures_cleanup_once_and_never_complete(self):
         for delete in (False, True):
-            for failure in ("benchmark", "missing data", "returned failure", "registry cleanup", "regctl cleanup",
-                            "identity", "teardown", "state sync"):
+            for failure in ("benchmark", "missing data", "returned failure", "workload cleanup",
+                            "wrong procedure", "registry cleanup", "regctl cleanup", "identity",
+                            "teardown", "state sync"):
                 if failure == "teardown" and not delete:
                     continue
                 with self.subTest(delete=delete, failure=failure):
@@ -305,7 +306,7 @@ class PilotExecutionTests(PilotCase):
                         case.benchmark_continuation(ordinary=True, delete=delete, fail=failure)
                     if failure == "benchmark":
                         self.assertIs(caught.exception, case.expected_primary)
-                    events, root, _old, _directory = case.continuation
+                    events, root, old, _directory = case.continuation
                     self.assertEqual(events.count("destroy"), int(delete))
                     self.assertFalse((root / "benchmark_attempt_completed.json").exists())
                     self.assertTrue((root / "benchmark_attempt.json").exists())
@@ -313,6 +314,12 @@ class PilotExecutionTests(PilotCase):
                     receipt = load_result_bundle(path.parent)
                     self.assertFalse(receipt["acceptance"]["passed"])
                     self.assertEqual(receipt["deployment_teardown"]["requested"], delete)
+                    if failure in ("returned failure", "workload cleanup", "wrong procedure"):
+                        self.assertEqual((root / "state.json").read_bytes(), old)
+                    if failure == "returned failure":
+                        self.assertEqual(receipt["outcome"]["status"], "missing_required_data")
+                    if failure == "workload cleanup":
+                        self.assertEqual(receipt["workload_cleanup"]["status"], "failed")
 
     def test_retained_final_evidence_errors_preserve_primary_and_block_publication(self):
         for operation in ("mkdir", "inventory"):
@@ -415,7 +422,6 @@ class PilotExecutionTests(PilotCase):
 
     def test_fresh_phase_completion_binds_original_lock_and_durable_state(self):
         source = self.fresh_case(software=True, delete=False)
-        # Supplying benchmark callbacks must not change the selected phase route.
         result = self.invoke(source=source)
         self.assertNotIn('benchmark', self.events)
         self.assertNotIn('finalize', self.events)
@@ -443,7 +449,7 @@ class PilotExecutionTests(PilotCase):
             observed.append(True)
 
         with patch.object(pilot_execution, '_observability_access_hints', side_effect=hints):
-            self.invoke(installed_runtime=True, source=source)
+            self.invoke(source=source)
         self.assertEqual(observed, [True])
 
     def test_fresh_access_hints_require_successful_retained_software(self):
@@ -457,9 +463,9 @@ class PilotExecutionTests(PilotCase):
                 with patch.object(pilot_execution, '_observability_access_hints') as hints:
                     if failure:
                         with self.assertRaises(pilot_execution.PhaseLegFailure):
-                            case.invoke(installed_runtime=True, source=source, fail=failure)
+                            case.invoke(source=source, fail=failure)
                     else:
-                        case.invoke(installed_runtime=True, source=source)
+                        case.invoke(source=source)
                 hints.assert_not_called()
 
     def test_fresh_access_hints_require_published_receipt(self):
@@ -474,7 +480,7 @@ class PilotExecutionTests(PilotCase):
         with (patch.object(pilot_execution, 'write_private_receipt', side_effect=write),
               patch.object(pilot_execution, '_observability_access_hints') as hints):
             with self.assertRaises(pilot_execution.PhaseLegFailure):
-                self.invoke(installed_runtime=True, source=source)
+                self.invoke(source=source)
         hints.assert_not_called()
 
     def test_observability_access_hints_use_exact_action_controller_and_scoped_ssh(self):
@@ -517,7 +523,7 @@ class PilotExecutionTests(PilotCase):
     def test_fresh_network_evidence_survives_runtime_removal_and_result_move(self):
         source = self.fresh_case(network=True)
         self.network_capture_data = b'{"schema_version":1,"status":"complete","probes":[]}\n'
-        result = self.invoke(installed_runtime=True, source=source)
+        result = self.invoke(source=source)
         receipt = json.loads((result.directory / 'phase_leg.json').read_bytes())
         artifact = receipt['network_validation']
         self.assertEqual(artifact['sha256'],
@@ -536,7 +542,7 @@ class PilotExecutionTests(PilotCase):
         self.network_capture_data = canonical_json({'schema_version': 1, 'status': 'complete'})+b'\n'
         self.replay_capture_data = canonical_json({
             'schema_version': 1, 'status': 'complete', 'cleanup': 'verified', 'probes': []})+b'\n'
-        result = self.invoke(installed_runtime=True, source=source)
+        result = self.invoke(source=source)
         receipt_path = result.directory/'phase_leg.json'
         receipt = json.loads(receipt_path.read_bytes())
         replay = result.directory/'replay_validation.json'
@@ -579,7 +585,7 @@ class PilotExecutionTests(PilotCase):
         """A failed launch can retain explicit missing replay evidence without replacing it."""
         source = self.fresh_case(replay=True)
         with self.assertRaises(pilot_execution.PhaseLegFailure) as raised:
-            self.invoke(installed_runtime=True, source=source, fail='launch')
+            self.invoke(source=source, fail='launch')
         result = raised.exception.completion
         self.assertEqual(str(result.primary_failure), 'launch')
         receipt = json.loads((result.directory/'phase_leg.json').read_bytes())
@@ -596,7 +602,7 @@ class PilotExecutionTests(PilotCase):
                 if raw is not None:
                     case.network_capture_data = raw
                 with self.assertRaises(pilot_execution.PhaseLegFailure) as raised:
-                    case.invoke(installed_runtime=True, source=source)
+                    case.invoke(source=source)
                 self.assertIn('network', str(raised.exception.completion.primary_failure))
                 self.assertIn('rollback', case.events)
                 self.assertNotIn('software', case.events)
@@ -604,7 +610,7 @@ class PilotExecutionTests(PilotCase):
     def test_failed_network_capture_keeps_failure_receipt_when_snapshot_is_absent(self):
         source = self.fresh_case(network=True)
         with self.assertRaises(pilot_execution.PhaseLegFailure) as raised:
-            self.invoke(installed_runtime=True, source=source)
+            self.invoke(source=source)
         result = raised.exception.completion
         receipt = json.loads((result.directory / 'phase_leg.json').read_bytes())
         self.assertIsNotNone(result.primary_failure)
@@ -616,7 +622,7 @@ class PilotExecutionTests(PilotCase):
             self.experiment.provider, config={**self.experiment.provider.config, 'netperf': True},
         ))
         self.network_capture_data = b'{"schema_version":1,"status":"complete","probes":[]}\n'
-        self.invoke(installed_runtime=True)
+        self.invoke()
         self.assertEqual(self.record.retained_artifacts,
                          (('infrastructure.network_validation', 'network_validation.json'),
                           ('infrastructure.guest_known_hosts', 'guest_known_hosts'),
@@ -638,7 +644,7 @@ class PilotExecutionTests(PilotCase):
         self.network_capture_data = b'{"schema_version":1,"status":"complete"}\n'
         self.remove_network_snapshot = True
         with self.assertRaises(pilot_execution.PhaseLegFailure):
-            self.invoke(installed_runtime=True, source=source)
+            self.invoke(source=source)
 
     def test_benchmark_keeps_required_role_when_copied_network_file_disappears(self):
         self.experiment = replace(self.experiment, provider=replace(
@@ -646,7 +652,7 @@ class PilotExecutionTests(PilotCase):
         ))
         self.network_capture_data = b'{"schema_version":1,"status":"complete"}\n'
         self.remove_network_snapshot = True
-        self.invoke(installed_runtime=True)
+        self.invoke()
         self.assertEqual(self.record.retained_artifacts,
                          (('infrastructure.network_validation', 'network_validation.json'),
                           ('infrastructure.guest_known_hosts', 'guest_known_hosts'),
@@ -680,7 +686,7 @@ class PilotExecutionTests(PilotCase):
         source = self.fresh_case(software=True, delete=False)
         self.phase_failure = RuntimeError('actual software failure')
         with self.assertRaises(pilot_execution.PhaseLegFailure) as failure:
-            self.invoke(installed_runtime=True, source=source, fail='software')
+            self.invoke(source=source, fail='software')
         result = failure.exception.completion
         self.assertIs(result.primary_failure, self.phase_failure)
         self.assertIs(self.rollback_primary, self.phase_failure)
@@ -692,7 +698,7 @@ class PilotExecutionTests(PilotCase):
     def test_fresh_state_durability_failure_keeps_last_confirmed_phase(self):
         source = self.fresh_case(software=True)
         with self.assertRaises(pilot_execution.PhaseLegFailure) as failure:
-            self.invoke(installed_runtime=True, source=source, fail='state sync')
+            self.invoke(source=source, fail='state sync')
         result = failure.exception.completion
         self.assertIsInstance(result.primary_failure, ReceiptDurabilityError)
         self.assertEqual(result.phase_completed, 'infrastructure')
@@ -739,7 +745,7 @@ class PilotExecutionTests(PilotCase):
                 **self.experiment.provider.config, 'delete_on_exit': False,
             }))
         with self.assertRaises(pilot_execution.PhaseLegFailure) as failure:
-            self.invoke(installed_runtime=True, fail='cleanup')
+            self.invoke(fail='cleanup')
         result = failure.exception.completion
         self.assertEqual({name for name, _ in result.cleanup_failures}, {'forwards', 'registry'})
         self.assertEqual(self.events[-3:], ['close forwards', 'close registry', 'rollback'])
@@ -781,7 +787,7 @@ class PilotExecutionTests(PilotCase):
             return write(path, raw, label)
         with patch.object(pilot_execution, 'write_private_receipt', side_effect=save):
             with self.assertRaises(pilot_execution.PhaseLegFailure) as failure:
-                self.invoke(installed_runtime=True, source=source)
+                self.invoke(source=source)
         result = failure.exception.completion
         self.assertIs(result.primary_failure, error)
         self.assertEqual(result.phase_completed, 'software')
@@ -803,7 +809,7 @@ class PilotExecutionTests(PilotCase):
                     return write(path, raw, label)
                 with patch.object(pilot_execution, 'write_private_receipt', side_effect=save):
                     with self.assertRaises(pilot_execution.PhaseLegFailure) as failure:
-                        self.invoke(installed_runtime=True, source=source,
+                        self.invoke(source=source,
                                     fail='software' if failed_software else None)
                 result = failure.exception.completion
                 self.assertIs(result.primary_failure, primary if failed_software else publication)
@@ -821,7 +827,7 @@ class PilotExecutionTests(PilotCase):
         (existing / 'unrelated').write_bytes(b'preserve')
         with patch.object(pilot_execution, 'uuid4', return_value=identity):
             with self.assertRaises(FileExistsError):
-                self.invoke(installed_runtime=True, source=source)
+                self.invoke(source=source)
         self.assertEqual(list(existing.iterdir()), [existing / 'unrelated'])
         self.assertEqual(self.events, [])
 
@@ -834,7 +840,7 @@ class PilotExecutionTests(PilotCase):
         self.phase_failure = RuntimeError('primary software failure')
         self.fail_inner_cleanup = self.fail_rollback = True
         with self.assertRaises(pilot_execution.PhaseLegFailure) as failure:
-            self.invoke(installed_runtime=True, fail='software')
+            self.invoke(fail='software')
         result = failure.exception.completion
         self.assertIs(result.primary_failure, self.phase_failure)
         self.assertEqual({name for name, _ in result.cleanup_failures},
@@ -850,7 +856,7 @@ class PilotExecutionTests(PilotCase):
             }))
         self.fail_transport_cleanup = True
         with self.assertRaises(pilot_execution.PhaseLegFailure) as failure:
-            self.invoke(installed_runtime=True)
+            self.invoke()
         result = failure.exception.completion
         self.assertEqual(self.events[-2:], ['close regctl', 'rollback'])
         self.assertEqual([name for name, _ in result.cleanup_failures], ['regctl'])
@@ -862,7 +868,7 @@ class PilotExecutionTests(PilotCase):
         primary = RuntimeError('guest interpreter bootstrap')
         self.bootstrap_python.side_effect = primary
         with self.assertRaises(pilot_execution.PhaseLegFailure) as failure:
-            self.invoke(installed_runtime=True, source=source)
+            self.invoke(source=source)
         result = failure.exception.completion
         self.assertIs(result.primary_failure, primary)
         self.assertEqual(result.cleanup, 'verified')
@@ -872,7 +878,7 @@ class PilotExecutionTests(PilotCase):
     def test_fresh_software_final_identity_failure_cannot_claim_retention(self):
         source = self.fresh_case(software=True, delete=False)
         with self.assertRaises(pilot_execution.PhaseLegFailure) as failure:
-            self.invoke(installed_runtime=True, source=source, fail='teardown')
+            self.invoke(source=source, fail='teardown')
         result = failure.exception.completion
         self.assertEqual(result.phase_completed, 'software')
         self.assertEqual(result.deployment_teardown, 'unverified')
@@ -1232,21 +1238,6 @@ class PilotExecutionTests(PilotCase):
                 admission.assert_called_once_with(experiment, output_dir=None, repo_root=self.root, prepared=prepared)
                 load.assert_not_called()
 
-    def test_partial_callbacks_fail_before_resolution(self):
-        for callback in ("run_benchmark", "finalize_result", "benchmark_success_type"):
-            with (
-                self.subTest(callback=callback),
-                patch.object(pilot_execution, "resolve_experiment") as resolve,
-                patch.object(pilot_execution, "_run_retained_experiment") as retained,
-                self.assertRaisesRegex(ValueError, "callback"),
-            ):
-                run_pilot(
-                    "case.yaml", repo_root=self.root,
-                    attest_sshd=Mock(), **{callback: Mock()},
-                )
-            resolve.assert_not_called()
-            retained.assert_not_called()
-
     def test_installed_runtime_uses_the_single_prepared_lock_before_effects(self):
         prepared = prepare_lock(self.experiment)
         binding = Mock()
@@ -1430,23 +1421,13 @@ class PilotExecutionTests(PilotCase):
         self.assertIn('deploy', self.events)
         self.assertIn('teardown', self.events)
 
-    def test_installed_runtime_callbacks_execute_and_finalize_after_cleanup(self):
-        result = self.invoke(installed_runtime=True)
-        self.assertIs(type(self.record.benchmark), BenchmarkExecution)
-        self.assertEqual(self.record.cleanup, "verified")
-        self.assertEqual(self.record.phase_completed, "benchmark")
-        self.assertEqual(result, self.record.directory)
-        self.assertEqual(self.events[-5:], [
-            "benchmark", "close forwards", "close registry", "teardown", "finalize",
-        ])
-
     def test_one_endpoint_ordinary_coordinator_keeps_owned_context_and_optional_assets(self):
         for repository in ("docker.io/redplanet00/ordinary-fixture", "docker.io/library/busybox"):
             with self.subTest(repository=repository):
                 self.events.clear()
                 source = self.ordinary_endpoint(repository + "@sha256:" + "a" * 64)
                 with patch.object(pilot_execution, "_read_flannel") as read:
-                    result = self.invoke(installed_runtime=True, source=source)
+                    result = self.invoke(source=source)
                 read.assert_not_called()
                 self.runtime_load.assert_called_once()
                 self.assertEqual(len(self.selected_prepared.experiment.infrastructure.resources), 1)
@@ -1566,7 +1547,7 @@ class PilotExecutionTests(PilotCase):
         del document["benchmark"]["config"]["image_pins"]
         source.write_text(yaml.safe_dump(document), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "image_pins"):
-            self.invoke(installed_runtime=True, source=source)
+            self.invoke(source=source)
         self.runtime_load.assert_not_called()
         self.assertEqual(self.events, [])
         self.assertEqual(list(self.evidence.iterdir()), [])
@@ -1599,7 +1580,10 @@ class PilotExecutionTests(PilotCase):
         )
         self.assertEqual(self.record.cleanup, "verified")
         self.assertEqual(self.record.phase_completed, "benchmark")
-        self.assertEqual(self.record.benchmark, SuccessfulBenchmark("observed"))
+        self.assertIs(type(self.record.benchmark), BenchmarkExecution)
+        self.assertEqual(
+            self.record.benchmark.procedure_id, self.experiment.benchmark.descriptor.name,
+        )
         self.assertRegex(self.record.lock_sha256, r"^sha256:[0-9a-f]{64}$")
         self.assertEqual(result, self.record.directory)
         self.assertEqual(
@@ -1742,6 +1726,26 @@ class PilotExecutionTests(PilotCase):
             self.invoke(fail="no result")
         self.assertEqual(self.record.phase_completed, "software")
         self.assertIsNone(self.record.benchmark)
+
+    def test_returned_benchmark_failures_leave_fresh_state_at_software(self):
+        """Neither the saved state nor finalizer may mark a failed workload complete."""
+        for problem, error, message in (
+            ("returned failure", BenchmarkFailure, "missing sample"),
+            ("workload cleanup", BenchmarkFailure, "workload cleanup failed"),
+            ("wrong procedure", ValueError, "benchmark result differs from the selected procedure"),
+        ):
+            with self.subTest(problem=problem):
+                case = pilot_case(self)
+                with self.assertRaisesRegex(error, f"^{message}$") as caught:
+                    case.invoke(fail=problem)
+                state = json.loads((case.base / ".continuum/state.json").read_bytes())
+                self.assertEqual(state["phase_completed"], "software")
+                self.assertEqual(case.record.phase_completed, "software")
+                self.assertIs(case.record.primary_failure, caught.exception)
+                if error is BenchmarkFailure:
+                    self.assertIs(caught.exception.evidence, case.record.benchmark)
+                self.assertEqual(case.events.count("teardown"), 1)
+                self.assertEqual(case.events[-2:], ["teardown", "finalize"])
 
     def test_registry_readonly_preflight_checks_exact_image_and_port(self):
         for selected in (5000, 51193):

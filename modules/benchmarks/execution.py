@@ -57,7 +57,10 @@ class BenchmarkFailure(RuntimeError):
     """A failed benchmark carrying whatever its owned lifecycle observed."""
 
     def __init__(self, evidence):
-        super().__init__(evidence.detail or evidence.cleanup_detail or evidence.status)
+        fallback = evidence.status
+        if fallback == "succeeded" and evidence.cleanup != "succeeded":
+            fallback = f"workload cleanup {evidence.cleanup}"
+        super().__init__(evidence.detail or evidence.cleanup_detail or fallback)
         self.evidence = evidence
 
 

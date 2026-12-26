@@ -670,7 +670,7 @@ class RunSingleTestTests(unittest.TestCase):
         def child(_argv, **kwargs):
             output = io.StringIO()
             with mock.patch.dict(os.environ, kwargs['env'], clear=True), redirect_stdout(output):
-                code = fixture.invoke(installed_runtime=True, source=source, cli=True)
+                code = fixture.invoke(source=source, cli=True)
             return _mock_process(code, output.getvalue().encode(), b'')
         with mock.patch.dict(os.environ, {}, clear=True), \
                 mock.patch.object(run_tests_module.subprocess, 'Popen', side_effect=child) as popen, \
@@ -695,7 +695,7 @@ class RunSingleTestTests(unittest.TestCase):
             self.assertEqual(argv[2], str(source))
             output = io.StringIO()
             with mock.patch.dict(os.environ, kwargs['env'], clear=True), redirect_stdout(output):
-                code = fixture.invoke(installed_runtime=True, source=source, cli=True)
+                code = fixture.invoke(source=source, cli=True)
             return _mock_process(code, output.getvalue().encode(), b'')
         with mock.patch.dict(os.environ, {}, clear=True), \
                 mock.patch.object(run_tests_module.subprocess, 'Popen', side_effect=child), \
@@ -823,7 +823,7 @@ class RunSingleTestTests(unittest.TestCase):
                 fixture = fixtures[argv[2]]
                 output = io.StringIO()
                 with mock.patch.dict(os.environ, kwargs['env'], clear=True), redirect_stdout(output):
-                    code = fixture.invoke(installed_runtime=True, source=Path(argv[2]), cli=True)
+                    code = fixture.invoke(source=Path(argv[2]), cli=True)
                 return _mock_process(code, output.getvalue().encode(), b'')
             with mock.patch.dict(os.environ, {'CONTINUUM_TEST_RESULTS_DIR': str(root / 'reports')},
                                  clear=True), \

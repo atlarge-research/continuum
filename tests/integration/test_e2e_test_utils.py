@@ -460,7 +460,7 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
         fixture = pilot_case(self)
         source = fixture.fresh_case(software=False, delete=True)
         prepared = prepare_lock(resolve_experiment(source))
-        completed = fixture.invoke(installed_runtime=True, source=source)
+        completed = fixture.invoke(source=source)
         context = {'prepared': prepared, 'evidence_root': fixture.evidence,
                    'run_id': completed.directory.name,
                    'lock_sha256': 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest()}

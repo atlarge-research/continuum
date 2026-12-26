@@ -44,6 +44,7 @@ from input.configuration.resolved_experiment import Phase
 from input.configuration.resolved_lock import PreparedLock, prepare_lock
 from input.configuration.runtime_receipt import canonical_json, decode_json, write_private_receipt
 from input.configuration.validation_utils import is_int
+from modules.benchmarks.execution import BenchmarkExecution, BenchmarkFailure
 from modules.infrastructure.qemu import runtime as qemu_runtime
 from modules.infrastructure.qemu import host_workspace, python_bootstrap
 from modules.infrastructure.qemu.directed_links import (
@@ -119,7 +120,7 @@ class PilotCompletion:
     directory: Path
     lock_sha256: str
     phase_completed: Phase | None
-    benchmark: object
+    benchmark: BenchmarkExecution | None
     cleanup: str
     primary_failure: BaseException | None
     cleanup_failures: tuple[tuple[str, BaseException], ...]
@@ -141,7 +142,7 @@ class PilotCompletion:
 @dataclass
 class _Progress:
     phase: Phase | None = None
-    benchmark: object = None
+    benchmark: BenchmarkExecution | None = None
     primary: BaseException | None = None
     deployment_entered: bool = False
     cleanup_failures: list[tuple[str, BaseException]] = field(default_factory=list)
@@ -723,10 +724,26 @@ def _trust_artifacts(directory, *, required=False):
     return (*trust, *invocation)
 
 
+def _execute_benchmark(
+    runtime, prepared, deployment, runner, *, staged, forwards, directory, progress,
+):
+    """Require a successful result and cleanup before recording phase completion."""
+    result = runtime.run_benchmark(
+        prepared.experiment, prepared.plan, deployment, runner, staged, forwards, directory
+    )
+    if type(result) is not BenchmarkExecution:  # pylint: disable=unidiomatic-typecheck
+        raise ValueError("benchmark did not return the admitted success result type")
+    _check_deployment(deployment)
+    progress.benchmark = result
+    if result.procedure_id != runtime.procedure_id:
+        raise ValueError("benchmark result differs from the selected procedure")
+    if result.status != "succeeded" or result.cleanup != "succeeded":
+        raise BenchmarkFailure(result)
+
+
 def _run_phases(
     prepared, admission, launch, deployment, directory, run_id, transport, batch,
-    declarations, flannel, attest_sshd, run_benchmark, benchmark_success_type, stack,
-    progress, python_installations,
+    declarations, flannel, attest_sshd, benchmark_runtime, stack, progress, python_installations,
 ):
     experiment = prepared.experiment
     snapshot = prepared.plan.targets != _PHASES
@@ -780,13 +797,10 @@ def _run_phases(
     if "benchmark" not in prepared.plan.targets:
         return
     _check_deployment(deployment)
-    result = run_benchmark(
-        experiment, prepared.plan, deployment, runner, staged, forwards, directory
+    _execute_benchmark(
+        benchmark_runtime, prepared, deployment, runner, staged=staged, forwards=forwards,
+        directory=directory, progress=progress,
     )
-    if type(result) is not benchmark_success_type:
-        raise ValueError("benchmark did not return the admitted success result type")
-    _check_deployment(deployment)
-    progress.benchmark = result
     state = advance_state(state, *state_args, "benchmark", datetime.now(timezone.utc))
     _save_phase_state(state_args, state, directory, progress, snapshot=snapshot)
 
@@ -800,16 +814,9 @@ def _save_phase_state(state_args, state, directory, progress, *, snapshot):
 
 def run_pilot(
     source, *, repo_root, attest_sshd, output_dir=None,
-    run_benchmark=None, finalize_result=None,
-    benchmark_success_type=None, run_id=None, expected_lock_sha256=None,
-    expected_state_sha256=None,
+    run_id=None, expected_lock_sha256=None, expected_state_sha256=None,
 ):
     """Resolve, prepare and run one fresh or retained invocation."""
-    callbacks = (run_benchmark, finalize_result, benchmark_success_type)
-    if any(callback is None for callback in callbacks) and not all(
-        callback is None for callback in callbacks
-    ):
-        raise ValueError("pilot benchmark callbacks must be all supplied or all omitted")
     experiment = resolve_experiment(source)
     prepared = prepare_lock(experiment)
     if experiment.run.targets not in (('infrastructure',), ('software',), ('benchmark',),
@@ -818,8 +825,7 @@ def run_pilot(
     from modules.runtime_dispatch import load_benchmark_runtime
 
     runtime = (load_benchmark_runtime(prepared, repo_root=repo_root)
-               if experiment.benchmark is not None and 'benchmark' in experiment.run.targets
-               else None)
+               if 'benchmark' in experiment.run.targets else None)
     if expected_state_sha256 is not None:
         if (run_id is None or experiment.run.required_prior_phase is None
             or not isinstance(expected_state_sha256, str)
@@ -848,10 +854,7 @@ def run_pilot(
     if experiment.run.targets == ("benchmark",):
         return _run_retained_benchmark(
             experiment, prepared, admission, repo_root=repo_root, attest_sshd=attest_sshd,
-            run_benchmark=run_benchmark, finalize_result=finalize_result,
-            benchmark_success_type=benchmark_success_type,
-            benchmark_runtime=runtime,
-            **handoff,
+            benchmark_runtime=runtime, **handoff,
         )
     if (experiment.run.targets == ("software",)
         or (experiment.run.targets == ("infrastructure",) and experiment.run.prepare_for_resume)):
@@ -859,20 +862,13 @@ def run_pilot(
             experiment, prepared, admission, repo_root=repo_root, attest_sshd=attest_sshd,
             **handoff,
         )
-    if experiment.run.targets == _PHASES and run_benchmark is None:
-        from modules.benchmarks.execution import BenchmarkExecution
-
-        run_benchmark = runtime.run_benchmark
-        finalize_result = runtime.finalize_result
-        benchmark_success_type = BenchmarkExecution
     return _run_fresh_phase_experiment(
         experiment, prepared, admission, repo_root=repo_root, attest_sshd=attest_sshd,
-        run_benchmark=run_benchmark, finalize_result=finalize_result,
-        benchmark_success_type=benchmark_success_type, **handoff,
+        benchmark_runtime=runtime, **handoff,
     )
 
 
-def _finish_fresh_benchmark(prepared, directory, run_id, progress, finalize_result):
+def _finish_fresh_benchmark(prepared, directory, run_id, progress, runtime):
     """Finalize the benchmark after every owner has reported its cleanup outcome."""
     experiment = prepared.experiment
     cleanup = "verified"
@@ -889,7 +885,7 @@ def _finish_fresh_benchmark(prepared, directory, run_id, progress, finalize_resu
     )
     failure = progress.primary if progress.primary is not None else record.teardown_failure
     try:
-        result = finalize_result(record)
+        result = runtime.finalize_result(record)
     except Exception as exc:
         if failure is None:
             raise
@@ -1065,7 +1061,7 @@ def _fresh_deployment(manager, resources, progress, *, benchmark):
 
 def _run_fresh_phase_experiment(
     experiment, prepared, admission, *, repo_root, attest_sshd, run_id=None,
-    run_benchmark=None, finalize_result=None, benchmark_success_type=None,
+    benchmark_runtime=None,
 ):
     """Admit and execute the selected phases of a fresh QEMU deployment."""
     admission = _invocation(admission, experiment)
@@ -1074,9 +1070,8 @@ def _run_fresh_phase_experiment(
     scoped_ssh_options(admission.base_path / ".continuum/ssh/known_hosts")
     flannel = _software_flannel(experiment, admission)
     benchmark = experiment.run.targets == _PHASES
-    if benchmark and (not isinstance(benchmark_success_type, type)
-                      or benchmark_success_type.__module__ == "builtins"):
-        raise ValueError("pilot requires a concrete benchmark success result type")
+    if benchmark and benchmark_runtime is None:
+        raise ValueError("benchmark phase requires a selected runtime")
     recipes = admission.base_recipes
     qemu_runtime.validate_request(experiment, base_recipes=recipes, repo_root=repo_root)
     declarations = tuple(image for phase in prepared.plan.phases
@@ -1122,8 +1117,8 @@ def _run_fresh_phase_experiment(
                 installations = _workload_python(bundle, deployment, directory, progress)
                 _run_phases(
                     prepared, admission, launch, deployment, directory, run_id, transport, batch,
-                    declarations, flannel, attest_sshd, run_benchmark, benchmark_success_type,
-                    resources, progress, installations,
+                    declarations, flannel, attest_sshd, benchmark_runtime, resources,
+                    progress, installations,
                 )
         except BaseException as exc:
             if progress.primary is None:
@@ -1134,7 +1129,7 @@ def _run_fresh_phase_experiment(
             raise progress.primary
         raise RuntimeError("fresh run did not allocate an invocation directory")
     if benchmark:
-        return _finish_fresh_benchmark(prepared, directory, run_id, progress, finalize_result)
+        return _finish_fresh_benchmark(prepared, directory, run_id, progress, benchmark_runtime)
 
     return _finish_fresh_phase(prepared, directory, run_id, progress, deployment)
 
@@ -1600,20 +1595,10 @@ def _retained_artifacts(directory, *, network_required=False):
 
 
 def _run_retained_benchmark(experiment, prepared, admission, *, repo_root, attest_sshd,
-                            run_benchmark=None, finalize_result=None, benchmark_success_type=None,
-                            run_id=None, expected_state_sha256=None, benchmark_runtime=None):
+                            benchmark_runtime, run_id=None, expected_state_sha256=None):
     """Execute one software-to-benchmark continuation with independent guarded cleanup."""
-    from modules.runtime_dispatch import load_benchmark_runtime  # pylint: disable=import-outside-toplevel
-    from modules.benchmarks.execution import BenchmarkExecution  # pylint: disable=import-outside-toplevel
-
     network_required = bool(_fresh_network_artifacts(experiment))
-    runtime = benchmark_runtime or load_benchmark_runtime(prepared, repo_root=repo_root)
     runtimes = retained_runtimes(experiment, prepared.plan, repo_root=repo_root)
-    if run_benchmark is None:
-        run_benchmark, finalize_result = runtime.run_benchmark, runtime.finalize_result
-        benchmark_success_type = BenchmarkExecution
-    if not isinstance(benchmark_success_type, type) or benchmark_success_type.__module__ == "builtins":
-        raise ValueError("pilot requires a concrete benchmark success result type")
     admission = _invocation(admission, experiment, retained=True)
     qemu_runtime._validate_local_scope(experiment)
     if (experiment.run.prepare_for_resume or experiment.run.required_prior_phase != "software"
@@ -1725,14 +1710,10 @@ def _run_retained_benchmark(experiment, prepared, admission, *, repo_root, attes
                         registry, declarations, staged, targets, ssh_key=deployment.ssh_key,
                         known_hosts=deployment.known_hosts, ssh_admissions=proofs,
                     ), "forwards", progress)
-                    result = run_benchmark(experiment, prepared.plan, deployment, runner,
-                                           staged, forwards, directory)
-                    if type(result) is not benchmark_success_type:
-                        raise ValueError("benchmark did not return the admitted success result type")
-                    _check_deployment(deployment)
-                    progress.benchmark = result
-                    if result.status != "succeeded" or result.cleanup != "succeeded":
-                        raise ValueError("benchmark did not complete with verified workload cleanup")
+                    _execute_benchmark(
+                        benchmark_runtime, prepared, deployment, runner, staged=staged,
+                        forwards=forwards, directory=directory, progress=progress,
+                    )
                     if (network_capture is not None and network_capture != _private_bytes(
                             directory / "retained_network_validation.json")):
                         raise ValueError("required retained network evidence changed")
@@ -1781,7 +1762,7 @@ def _run_retained_benchmark(experiment, prepared, admission, *, repo_root, attes
             progress.benchmark, cleanup, progress.primary, tuple(progress.cleanup_failures),
             tuple(progress.uncertain_resources), delete, teardown_status,
             _retained_artifacts(directory, network_required=network_required))
-        path = finalize_result(record)
+        path = benchmark_runtime.finalize_result(record)
     except BaseException as exc:
         if failure is not None:
             failure.add_note(f"Retained benchmark evidence finalization failed: {exc!r}")
