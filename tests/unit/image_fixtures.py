@@ -47,18 +47,3 @@ def base_machine(is_local=True, raw_base_name=None):
     machine.edges = 0
     machine.endpoints = 0
     return machine
-
-
-def none_software_domain():
-    """Select a software-free cloud fixture."""
-    return {
-        "modules": [
-            {
-                "id": "none-main",
-                "type": "none",
-                "assign_to": {"match": {"cluster": "cloud-1"}},
-                "resolved_vm_ids": [1],
-                "config": {},
-            }
-        ]
-    }
