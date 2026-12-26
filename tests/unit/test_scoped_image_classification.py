@@ -299,6 +299,12 @@ class WorkloadEvidenceTests(unittest.TestCase):
             runtime._metrics(worker, {3: publisher[:2] + publisher[3:]}, 2)
         with self.assertRaisesRegex(ValueError, "per-image"):
             runtime._metrics(worker[:2] + worker[3:], {3: publisher}, 2)
+        for original, invalid in (("Latency (ns): 1800", "Latency (seconds): 1800"),
+                                  ("Latency (ns): 1800", "Latency (ns): -1"),
+                                  ("Sending data (bytes): 120", "Sending data (bytes): -1")):
+            damaged = [line.replace(original, invalid) for line in publisher]
+            with self.subTest(bad=invalid), self.assertRaisesRegex(ValueError, "send or return"):
+                runtime._metrics(worker, {3: damaged}, 2)
 
     def test_required_measurements_and_explicit_clock_skew_exclusion(self):
         # pylint: disable=protected-access

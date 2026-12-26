@@ -376,7 +376,9 @@ class ScopedTextTranslationTests(unittest.TestCase):
         self.assertEqual(counts['publisher.3.received'], 1)
         self.assertEqual(outputs['observed_outputs'], [row['output']])
         self.assertEqual(metrics['subscriber.raw_processing_mean_ms'], .002)
-        for replacement in ([], worker+[worker[1]],
+        for replacement in ([], worker+[worker[1]], worker[1:], worker[:-1],
+                            [worker[0].replace('1000', 'bad'), *worker[1:]],
+                            [*worker[:-1], 'Finished, processed texts: 2'],
                             [line.replace(row['output'], 'wrong') for line in worker],
                             [line.replace('2000', '2000 garbage') for line in worker],
                             [line.replace('2000', '2000 3000') for line in worker]):

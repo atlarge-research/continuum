@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
-from modules.benchmarks.image_classification.measurements import extract
+from modules.benchmarks.image_classification.measurements import extract, publisher_fields
 
 
 STAMP = "2026-11-07T00:00:00.000000001Z"
@@ -40,6 +40,24 @@ def worker(values=(900, 100), queue=()):
 
 
 class ClassificationMeasurementTests(unittest.TestCase):
+    def test_publisher_fields_keep_joined_observations_independent(self):
+        """A missing newline must never let a latency borrow the following payload size."""
+        payload = "Sending data (bytes): 104664"
+        sent = ("Sending data", "bytes", 104664)
+        self.assertEqual(list(publisher_fields("Latency (ns): 3644463497" + payload)),
+                         [("Latency", "ns", 3644463497), sent])
+        for bad in ("", "bad", "1.5", "123junk", "12 34"):
+            with self.subTest(bad=bad), self.assertLogs(level="WARNING"):
+                self.assertEqual(list(publisher_fields(f"Latency (ns): {bad}" + payload)), [sent])
+
+    def test_malformed_payload_with_mqtt_callback_is_quiet_and_excluded(self):
+        """Only the standalone malformed send in this pair emits a warning."""
+        line = "Sending data (bytes): bad"
+        with self.assertLogs(level="WARNING"):
+            self.assertEqual(list(publisher_fields(line)), [])
+        with self.assertNoLogs(level="WARNING"):
+            self.assertEqual(list(publisher_fields(line + "[ 16 ] Received PUBLISH")), [])
+
     def test_multiple_subscribers_keep_distinct_native_series_and_queue_coverage(self):
         """Equal values on different workers remain independent components."""
         components = [component('subscriber', worker(queue=(100, 200)), vm_id=vm_id, cri=True)
