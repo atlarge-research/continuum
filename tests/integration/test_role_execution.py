@@ -38,7 +38,13 @@ import sys
 tool = Path(sys.argv[0]).name
 args = sys.argv[1:]
 images = Path(os.environ["TEST_SLOT"]) / ".continuum/images"
-if tool == "qemu-img":
+if tool == "qemu-img" and args[0] in ("convert", "resize"):
+    disk = images / os.environ["TEST_SOURCE"]
+    if args[0] == "convert":
+        assert args == ["convert", "-O", "qcow2", str(images / "ubuntu2004.img"), str(disk)]
+    else:
+        assert args == ["resize", str(disk), "+8G"] and disk.exists()
+elif tool == "qemu-img":
     disk = Path(args[-1])
     backing = os.environ["TEST_SOURCE"] if disk.stem == "base" else str(images / "base.qcow2")
     assert args == ["create", "-f", "qcow2", "-F", "qcow2", "-b", backing,
@@ -50,8 +56,11 @@ elif tool == "cloud-localds":
                     str(images.parent / f"user_data_{name}.yml")], args
     assert Path(args[1]).is_file() and Path(args[3]).is_file()
 elif tool == "setfacl":
-    assert args[:2] == ["-m", "g:kvm:rw"] and len(args) == 3, args
-    assert Path(args[2]).parent == images and Path(args[2]).is_file(), args
+    target = Path(args[-1])
+    access = "r--" if target.name == os.environ["TEST_SOURCE"] else "rw-"
+    acl = f"u::{access},u:operator:r--,u:libvirt-qemu:{access},g::---,m::{access},o::---"
+    assert args == ["--set", acl, "--", str(target)], args
+    assert target.parent == images and target.is_file(), args
 else:
     raise AssertionError(tool)
 with open(os.environ["TEST_CALLS"], "a") as filep:
@@ -59,12 +68,12 @@ with open(os.environ["TEST_CALLS"], "a") as filep:
 if tool == os.environ.get("TEST_FAILURE"):
     print("simulated " + tool + " failure", file=sys.stderr)
     sys.exit(7)
-if tool != "setfacl":
+if tool != "setfacl" and args[0] != "resize":
     target = Path(args[-1] if tool == "qemu-img" else args[2])
     target.write_bytes(tool.encode())
     target.chmod(0o600)
 """ % sys.executable
-        for name in ("qemu-img", "cloud-localds", "setfacl"):
+        for name in ("qemu-img", "cloud-localds", "setfacl", "curl"):
             binary = binaries / name
             binary.write_text(script, encoding="utf-8")
             binary.chmod(0o700)
@@ -72,7 +81,7 @@ if tool != "setfacl":
         play.write_text(yaml.safe_dump([{
             "hosts": "localhost", "connection": "local", "gather_facts": False,
             "become": False,
-            "vars": {"base_path": str(slot), "image_name": "base",
+            "vars": {"base_path": str(slot), "image_name": "base", "username": "operator",
                      "ansible_python_interpreter": sys.executable,
                      **({"qemu_base_source_name": source} if source else {})},
             "environment": {
@@ -108,7 +117,7 @@ if tool != "setfacl":
             self.assertEqual(result.returncode, 0, result.stdout)
             disks = [images / "base.qcow2", images / "user_data_base.img"]
             for disk in disks:
-                self.assertEqual(disk.stat().st_mode & 0o777, 0o664)
+                self.assertEqual(disk.stat().st_mode & 0o777, 0o600)
             calls = [json.loads(line) for line in log.read_text().splitlines()]
             self.assertEqual([call[0] for call in calls],
                              ["qemu-img", "setfacl", "cloud-localds", "setfacl"])
@@ -141,6 +150,49 @@ if tool != "setfacl":
             self.assertEqual([args[2] for tool, args in calls if tool == "cloud-localds"],
                              [str(images / f"user_data_{n}.img") for n in ("first", "second")])
 
+            # Retain one overlay and the other VM's seed on a partial retry.
+            (images / "first.qcow2").unlink()
+            (images / "user_data_second.img").unlink()
+            log.write_text("")
+            result = self._run(play, env)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual([Path(args[-1]).name for tool, args in calls if tool == "setfacl"],
+                             ["first.qcow2", "user_data_second.img"])
+
+    def test_os_access_follows_resize_and_skips_a_warm_peer(self):
+        """Use only a local download and fake disk tools, then reject a pinned collision."""
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            images, log, play, env = self._fixture(root)
+            disk = images / "ubuntu2004.qcow2"
+            disk.unlink()
+            source = root / "input"
+            source.write_bytes(b"fixture")
+            data = yaml.safe_load(play.read_text())
+            data[0]["roles"] = ["qemu_os_image"]
+            data[0]["vars"]["qemu_os_image_source_url"] = source.as_uri()
+            play.write_text(yaml.safe_dump(data))
+            result = self._run(play, env)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertEqual([(tool, args[0]) for tool, args in
+                              map(json.loads, log.read_text().splitlines())], [
+                ("qemu-img", "convert"), ("qemu-img", "resize"), ("setfacl", "--set")])
+            marker = images / ".ubuntu2004.qcow2_resized"
+            self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
+            before = disk.stat().st_ctime_ns, marker.stat().st_ctime_ns
+            source.unlink()
+            log.write_text("")
+            result = self._run(play, env)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            data[0]["vars"]["qemu_os_image_source_sha256"] = "1" * 64
+            play.write_text(yaml.safe_dump(data))
+            result = self._run(play, env)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("pinned", result.stdout)
+            self.assertEqual(log.read_text(), "")
+            self.assertEqual((disk.stat().st_ctime_ns, marker.stat().st_ctime_ns), before)
+
     def test_jammy_base_names_its_same_directory_source(self):
         """The tool fixture checks the dated OS basename against its exact argv."""
         with tempfile.TemporaryDirectory() as tempdir:
@@ -164,7 +216,7 @@ if tool != "setfacl":
                 self.assertFalse(log.exists())
 
     def test_creation_failures_report_original_operation_and_numeric_context(self):
-        for failure in ("qemu-img", "cloud-localds"):
+        for failure in ("qemu-img", "cloud-localds", "setfacl"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tempdir:
                 images, _log, play, env = self._fixture(Path(tempdir), failure)
                 result = self._run(play, env)
@@ -173,7 +225,7 @@ if tool != "setfacl":
                               "uid", "gid", "mode", "operator", "ACL"):
                     self.assertIn(token, result.stdout)
                 if failure == "cloud-localds":
-                    self.assertEqual((images / "base.qcow2").stat().st_mode & 0o777, 0o664)
+                    self.assertEqual((images / "base.qcow2").stat().st_mode & 0o777, 0o600)
 
 
 class DockerInstallExecutionTests(unittest.TestCase):

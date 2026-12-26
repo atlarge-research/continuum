@@ -144,12 +144,15 @@ class QemuHostWorkspaceTests(unittest.TestCase):
 
     def test_create_uses_only_fresh_owner_root_and_native_acl_commands(self):
         """Fresh directory creation is not permission repair or adoption."""
-        with workspace() as (root, _alias, request):
+        with workspace() as (root, alias, request):
             with patch.object(host_workspace.subprocess, 'run') as run:
                 host_workspace.create(request)
             self.assertTrue((root / '.continuum/images').is_dir())
             self.assertEqual((root / '.continuum/tmp').stat().st_mode & 0o777, 0o700)
             self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args.args[0][-2:], [
+                str(alias / '.continuum'), str(alias / '.continuum/images'),
+            ])
             self.assertEqual(run.call_args_list[0].args[0][:2], ['setfacl', '-k'])
             with self.assertRaisesRegex(ValueError, 'empty'):
                 host_workspace.create(request)

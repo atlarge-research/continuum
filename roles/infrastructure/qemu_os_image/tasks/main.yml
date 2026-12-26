@@ -1,10 +1,4 @@
 ---
-- name: Ensure QEMU images directory exists
-  ansible.builtin.file:
-    path: "{{ base_path }}/.continuum/images"
-    state: directory
-    mode: "0755"
-
 - name: Check curl is available on host
   ansible.builtin.command: which curl
   register: qemu_os_image_curl
@@ -31,53 +25,71 @@
       Install host prerequisites first.
   when: qemu_os_image_qemu_img.rc != 0
 
-- name: Download Ubuntu source image
-  ansible.builtin.get_url:
-    url: "{{ qemu_os_image_source_url }}"
-    checksum: "{{ 'sha256:' ~ qemu_os_image_source_sha256 if qemu_os_image_source_sha256 else omit }}"
-    dest: "{{ base_path }}/.continuum/images/{{ qemu_os_image_download_name }}"
-    mode: "0644"
-
-- name: Convert Ubuntu source image to qcow2
-  ansible.builtin.command: >
-    qemu-img convert -O qcow2
-    {{ base_path }}/.continuum/images/{{ qemu_os_image_download_name }}
-    {{ base_path }}/.continuum/images/{{ qemu_os_image_qcow2_name }}
-  args:
-    creates: "{{ base_path }}/.continuum/images/{{ qemu_os_image_qcow2_name }}"
-
-- name: Set Ubuntu qcow2 mode for libvirt access
-  ansible.builtin.file:
-    path: "{{ base_path }}/.continuum/images/{{ qemu_os_image_qcow2_name }}"
-    mode: "0664"
-
-- name: Grant kvm group ACL on Ubuntu qcow2 image
-  ansible.builtin.command: >
-    setfacl -m g:kvm:rw
-    {{ base_path }}/.continuum/images/{{ qemu_os_image_qcow2_name }}
-  changed_when: false
-
-- name: Remove downloaded source image
-  ansible.builtin.file:
-    path: "{{ base_path }}/.continuum/images/{{ qemu_os_image_download_name }}"
-    state: absent
-
-- name: Check whether OS image resize marker exists
+- name: Check for a cached OS disk on this owner
   ansible.builtin.stat:
-    path: "{{ base_path }}/.continuum/images/.{{ qemu_os_image_qcow2_name }}_resized"
-  register: qemu_os_image_resize_marker
+    path: "{{ base_path }}/.continuum/images/{{ qemu_os_image_qcow2_name }}"
+    get_checksum: false
+    get_mime: false
+  register: qemu_os_image_cached
 
-- name: Resize qcow2 OS image once
-  ansible.builtin.command: >
-    qemu-img resize
-    {{ base_path }}/.continuum/images/{{ qemu_os_image_qcow2_name }}
-    {{ qemu_os_image_resize_delta }}
-  changed_when: true
-  when: not qemu_os_image_resize_marker.stat.exists
+- name: Refuse to adopt an unexpected disk during pinned preparation
+  ansible.builtin.assert:
+    that: not qemu_os_image_source_sha256 or not qemu_os_image_cached.stat.exists
+    fail_msg: "A pinned OS disk appeared after admission. Preserve it for inspection."
 
-- name: Persist resize marker
-  ansible.builtin.file:
-    path: "{{ base_path }}/.continuum/images/.{{ qemu_os_image_qcow2_name }}_resized"
-    state: touch
-    mode: "0644"
-  when: not qemu_os_image_resize_marker.stat.exists
+# A missing Focal image on another owner can select this play on a warm host.
+- name: Prepare only missing OS disks
+  when: not qemu_os_image_cached.stat.exists
+  block:
+    - name: Download Ubuntu source image
+      ansible.builtin.get_url:
+        url: "{{ qemu_os_image_source_url }}"
+        checksum: "{{ 'sha256:' ~ qemu_os_image_source_sha256 if qemu_os_image_source_sha256 else omit }}"
+        dest: "{{ base_path }}/.continuum/images/{{ qemu_os_image_download_name }}"
+        mode: "0600"
+
+    - name: Convert Ubuntu source image to qcow2
+      ansible.builtin.command:
+        argv:
+          - qemu-img
+          - convert
+          - -O
+          - qcow2
+          - "{{ base_path }}/.continuum/images/{{ qemu_os_image_download_name }}"
+          - "{{ base_path }}/.continuum/images/{{ qemu_os_image_qcow2_name }}"
+        creates: "{{ base_path }}/.continuum/images/{{ qemu_os_image_qcow2_name }}"
+      register: qemu_os_image_converted
+
+    - name: Stop if the target appeared before conversion
+      ansible.builtin.assert:
+        that: qemu_os_image_converted.changed
+
+    - name: Remove downloaded source image
+      ansible.builtin.file:
+        path: "{{ base_path }}/.continuum/images/{{ qemu_os_image_download_name }}"
+        state: absent
+
+    - name: Resize the new qcow2 OS disk
+      ansible.builtin.command:
+        argv:
+          - qemu-img
+          - resize
+          - "{{ base_path }}/.continuum/images/{{ qemu_os_image_qcow2_name }}"
+          - "{{ qemu_os_image_resize_delta }}"
+      changed_when: true
+
+    - name: Grant read-only access to the new backing disk
+      ansible.builtin.command:
+        argv:
+          - setfacl
+          - --set
+          - "u::r--,u:{{ username }}:r--,u:libvirt-qemu:r--,g::---,m::r--,o::---"
+          - "--"
+          - "{{ base_path }}/.continuum/images/{{ qemu_os_image_qcow2_name }}"
+      changed_when: false
+
+    - name: Persist resize marker
+      ansible.builtin.file:
+        path: "{{ base_path }}/.continuum/images/.{{ qemu_os_image_qcow2_name }}_resized"
+        state: touch
+        mode: "0600"

@@ -1920,7 +1920,7 @@ class QemuRuntimeTests(unittest.TestCase):
                 call(["setfacl", "-k", "--", str(workspace)], check=True, timeout=10),
                 call(["setfacl", "--set",
                       f"user::rwx,user:{qemu_uid}:--x,group::---,mask::--x,other::---",
-                      "--", str(workspace)], check=True, timeout=10),
+                      "--", str(workspace), str(workspace / "images")], check=True, timeout=10),
             ])
 
     def test_guard_has_one_stable_inode_and_rejects_contention(self):

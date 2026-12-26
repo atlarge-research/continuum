@@ -209,7 +209,7 @@ def _copy(source, destination, pin):
         shutil.copyfileobj(incoming, outgoing, 1024 * 1024)
         outgoing.flush()
         os.fsync(outgoing.fileno())
-    destination.chmod(0o644)
+    destination.chmod(0o600)
     if _file(destination)[0] != pin:
         raise ValueError('Staged course copy changed')
 
@@ -261,7 +261,12 @@ def import_seed(config, *, receipt, receipt_sha256, os_image, base_image, ready_
                 for role, target in (('os', _NAMES['os']), ('base', name+'.qcow2')):
                     _copy(paths[role], images/target,
                           {key: files[role][key] for key in ('bytes', 'sha256')})
-                (images/('.'+_NAMES['os']+'_resized')).touch(mode=0o644)
+                # Keep the operator's read access if libvirt takes ownership of a backing file.
+                acl = (f'u::r--,u:{os.geteuid()}:r--,u:{admission.libvirt_uid}:r--,'
+                       'g::---,m::r--,o::---')
+                subprocess.run(['setfacl', '--set', acl, '--', str(images/_NAMES['os']),
+                                str(images/(name+'.qcow2'))], check=True, timeout=10)
+                (images/('.'+_NAMES['os']+'_resized')).touch(mode=0o600)
                 payload = qemu._canonical_base_image_metadata(
                     launch.config, [launch.owner], name, expected=expected)
                 host_cache_helper.publish(str(images/(name+'.meta.json')),

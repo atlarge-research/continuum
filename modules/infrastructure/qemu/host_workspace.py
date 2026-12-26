@@ -125,7 +125,7 @@ def fresh_layout(root):
     images, temporary = workspace / 'images', workspace / 'tmp'
     if {entry.name for entry in workspace.iterdir()} not in ({'images'}, {'images', 'tmp'}):
         raise ValueError('QEMU fresh workspace must contain only an image cache and empty tmp')
-    _cache_directory(images, 0o755)
+    _cache_directory(images, 0o710, 0o755)
     if os.path.lexists(temporary):
         _cache_directory(temporary, 0o700)
         if any(temporary.iterdir()):
@@ -133,10 +133,10 @@ def fresh_layout(root):
     return images
 
 
-def _cache_directory(path, mode):
+def _cache_directory(path, *modes):
     info = path.lstat()
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
-        or stat.S_IMODE(info.st_mode) != mode):
+        or stat.S_IMODE(info.st_mode) not in modes):
         raise ValueError(f'QEMU cache directory has unexpected ownership or mode: {path}')
 
 
@@ -186,8 +186,10 @@ def inspect_cache(root, libvirt_uid, cache):
     if images is None:
         return
     temporary = images.parent / 'tmp'
-    if (_acl(images.parent) != _workspace_acl(libvirt_uid)
-        or _acl(images) != ('user::rwx', 'group::r-x', 'other::r-x')
+    # Existing owner-local caches used 0755 inside the protected workspace.
+    traversal = _workspace_acl(libvirt_uid)
+    if (_acl(images.parent) != traversal
+        or _acl(images) not in (traversal, ('user::rwx', 'group::r-x', 'other::r-x'))
         or (temporary.exists() and _acl(temporary) != ('user::rwx', 'group::---', 'other::---'))):
         raise ValueError('QEMU cache workspace has unexpected access ACLs')
     entries = _cache_files(images, cache)
@@ -215,11 +217,11 @@ def create_layout(root, libvirt_uid):
         return
     workspace.mkdir(mode=0o700)
     subprocess.run(['setfacl', '-k', '--', str(workspace)], check=True, timeout=10)
-    acl = ','.join(_workspace_acl(libvirt_uid))
-    subprocess.run(['setfacl', '--set', acl, '--', str(workspace)], check=True, timeout=10)
     images = workspace / 'images'
-    images.mkdir(mode=0o755)
-    images.chmod(0o755)
+    images.mkdir(mode=0o700)
+    acl = ','.join(_workspace_acl(libvirt_uid))
+    subprocess.run(['setfacl', '--set', acl, '--', str(workspace), str(images)],
+                   check=True, timeout=10)
     (workspace / 'tmp').mkdir(mode=0o700)
 
 

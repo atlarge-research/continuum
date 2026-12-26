@@ -6,6 +6,7 @@ from contextlib import contextmanager, ExitStack
 from copy import deepcopy
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -100,15 +101,15 @@ class CoursePrepareSeedTests(unittest.TestCase):
             if self.extra_data:
                 info['format-specific']['data']['data-file'] = 'foreign'
             stdout = json.dumps(info)
-        elif arguments[0] == 'setfacl':
-            if '--set' in arguments:
-                Path(arguments[-1]).chmod(0o710)
+        elif arguments[:2] == ['setfacl', '--set']:
+            for target in map(Path, arguments[4:]):
+                target.chmod(0o710 if target.is_dir() else 0o440)
+        elif arguments[:2] == ['setfacl', '-k']:
+            pass
         elif arguments[0] == 'getfacl':
             name = Path(arguments[-1]).name
-            acl = {'images': ('user::rwx', 'group::r-x', 'other::r-x'),
-                   'tmp': ('user::rwx', 'group::---', 'other::---')}.get(
-                       name, ('user::rwx', 'user:999:--x', 'group::---',
-                              'mask::--x', 'other::---'))
+            acl = (('user::rwx', 'group::---', 'other::---') if name == 'tmp' else
+                   ('user::rwx', 'user:999:--x', 'group::---', 'mask::--x', 'other::---'))
             stdout = '\n'.join(acl)+'\n'
         else:
             self.fail(f'Unexpected native command: {arguments}')
@@ -233,6 +234,11 @@ class CoursePrepareSeedTests(unittest.TestCase):
         images = self.workspace/'.continuum/images'
         self.assertEqual(json.loads((images/'base.meta.json').read_bytes()), self.expected)
         self.assertEqual((images/'base.qcow2').read_bytes(), before[self.paths['base']])
+        self.assertEqual((images/'.ubuntu2004.qcow2_resized').stat().st_mode & 0o777, 0o600)
+        acl = f'u::r--,u:{os.geteuid()}:r--,u:999:r--,g::---,m::r--,o::---'
+        grants = [cmd[4:] for cmd in self.commands if cmd[:4] == ['setfacl', '--set', acl, '--']]
+        self.assertEqual([[Path(p).name for p in paths] for paths in grants],
+                         [['ubuntu2004.qcow2', 'base.qcow2']])
         self.assertEqual({path: path.read_bytes() for path in before}, before)
         self.assertEqual(list(self.workspace.iterdir()), [self.workspace/'.continuum'])
         self.assertFalse(list(self.evidence.rglob('phase_leg.json')))

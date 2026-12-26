@@ -590,6 +590,25 @@ class QemuMachinePlaybookEnvTests(unittest.TestCase):
 
             self.assertEqual(runner.ansible_playbook_bin, str(fake_playbook))
 
+    def test_unreadable_source_and_resize_marker_remain_untouched(self):
+        """A failed host read never authorizes rebuilding an existing disk."""
+        with tempfile.TemporaryDirectory() as root:
+            images = pathlib.Path(root) / ".continuum/images"
+            images.mkdir(parents=True)
+            disk, marker = images / "ubuntu2004.qcow2", images / ".ubuntu2004.qcow2_resized"
+            disk.write_bytes(b"cache")
+            marker.touch()
+            machine = mock.Mock(is_local=True)
+            machine.process.return_value = [([str(disk)], [])]
+            runner = mock.Mock()
+            with mock.patch.object(os, "access", return_value=False), self.assertRaisesRegex(
+                RuntimeError, "unreadable"
+            ):
+                qemu_module.os_image({"infrastructure": {"base_path": root}}, [machine], runner)
+            runner.run_playbook.assert_not_called()
+            self.assertEqual(disk.read_bytes(), b"cache")
+            self.assertTrue(marker.exists())
+
     def test_os_image_uses_physical_inventory(self):
         """Image preparation selects the unprivileged physical runner."""
         machine = mock.Mock()

@@ -5,12 +5,6 @@
       - vm_nodes is sequence
     fail_msg: "qemu_vm_image role expects vm_nodes to be a list."
 
-- name: Ensure QEMU images directory exists
-  ansible.builtin.file:
-    path: "{{ base_path }}/.continuum/images"
-    state: directory
-    mode: "0755"
-
 - name: Check base image exists
   ansible.builtin.stat:
     path: "{{ base_path }}/.continuum/images/{{ base_image_name }}.qcow2"
@@ -35,21 +29,18 @@
   loop: "{{ vm_nodes }}"
   loop_control:
     label: "{{ item }}"
+  register: qemu_vm_image_overlays
 
-- name: Set VM qcow2 modes for libvirt access
-  ansible.builtin.file:
-    path: "{{ base_path }}/.continuum/images/{{ item }}.qcow2"
-    mode: "0664"
-  loop: "{{ vm_nodes }}"
-  loop_control:
-    label: "{{ item }}"
-
-- name: Grant kvm group ACL on VM qcow2 images
-  ansible.builtin.command: >
-    setfacl -m g:kvm:rw
-    {{ base_path }}/.continuum/images/{{ item }}.qcow2
+- name: Grant private access to new VM overlays
+  ansible.builtin.command:
+    argv:
+      - setfacl
+      - --set
+      - "u::rw-,u:{{ username }}:r--,u:libvirt-qemu:rw-,g::---,m::rw-,o::---"
+      - "--"
+      - "{{ base_path }}/.continuum/images/{{ item }}.qcow2"
   changed_when: false
-  loop: "{{ vm_nodes }}"
+  loop: "{{ qemu_vm_image_overlays.results | selectattr('changed') | map(attribute='item') | list }}"
   loop_control:
     label: "{{ item }}"
 
@@ -65,20 +56,17 @@
   loop: "{{ vm_nodes }}"
   loop_control:
     label: "{{ item }}"
+  register: qemu_vm_image_seeds
 
-- name: Set VM cloud-init disk modes for libvirt access
-  ansible.builtin.file:
-    path: "{{ base_path }}/.continuum/images/user_data_{{ item }}.img"
-    mode: "0664"
-  loop: "{{ vm_nodes }}"
-  loop_control:
-    label: "{{ item }}"
-
-- name: Grant kvm group ACL on VM cloud-init disks
-  ansible.builtin.command: >
-    setfacl -m g:kvm:rw
-    {{ base_path }}/.continuum/images/user_data_{{ item }}.img
+- name: Grant private access to new VM cloud-init disks
+  ansible.builtin.command:
+    argv:
+      - setfacl
+      - --set
+      - "u::rw-,u:{{ username }}:r--,u:libvirt-qemu:rw-,g::---,m::rw-,o::---"
+      - "--"
+      - "{{ base_path }}/.continuum/images/user_data_{{ item }}.img"
   changed_when: false
-  loop: "{{ vm_nodes }}"
+  loop: "{{ qemu_vm_image_seeds.results | selectattr('changed') | map(attribute='item') | list }}"
   loop_control:
     label: "{{ item }}"

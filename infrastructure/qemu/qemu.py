@@ -64,12 +64,6 @@ def _load_host_cache_helper_source():
 _HOST_CACHE_HELPER_SOURCE = _load_host_cache_helper_source()
 
 
-def _delete_local_path(path):
-    """Best-effort local cleanup retained for the OS-image cache path."""
-    if os.path.exists(path):
-        os.remove(path)
-
-
 def _base_image_metadata_path(config, raw_base_name):
     """Return the cache metadata path for one raw base image name."""
     return os.path.join(
@@ -1896,15 +1890,7 @@ def os_image(config, machines, runner=None):
             need_image = True
             break
         if machine.is_local and not os.access(image_path, os.R_OK):
-            logging.info("Cached OS image is unreadable; removing and rebuilding: %s", image_path)
-            _delete_local_path(image_path)
-            resize_marker = os.path.join(
-                config["infrastructure"]["base_path"],
-                ".continuum/images/.ubuntu2004.qcow2_resized",
-            )
-            _delete_local_path(resize_marker)
-            need_image = True
-            break
+            raise RuntimeError(f"Cached OS image is unreadable. Preserve the disk at {image_path}")
 
     if runner is None:
         runner = ansible.AnsibleRunner(config, machines)

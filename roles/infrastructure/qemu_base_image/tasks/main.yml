@@ -12,12 +12,6 @@
       - base_path | length > 0
     fail_msg: "qemu_base_image role requires base_path to be set."
 
-- name: Ensure QEMU images directory exists
-  ansible.builtin.file:
-    path: "{{ base_path }}/.continuum/images"
-    state: directory
-    mode: "0755"
-
 - name: Check qemu-img is available on host
   ansible.builtin.command: which qemu-img
   register: qemu_base_image_qemu_img
@@ -74,16 +68,14 @@
         creates: "{{ base_path }}/.continuum/images/{{ image_name }}.qcow2"
       register: qemu_base_image_created
 
-    - name: Set base qcow2 mode for libvirt access  # noqa: no-handler
-      ansible.builtin.file:
-        path: "{{ base_path }}/.continuum/images/{{ image_name }}.qcow2"
-        mode: "0664"
-      when: qemu_base_image_created.changed
-
-    - name: Grant kvm group ACL on base qcow2 image  # noqa: no-handler
-      ansible.builtin.command: >
-        setfacl -m g:kvm:rw
-        {{ base_path }}/.continuum/images/{{ image_name }}.qcow2
+    - name: Grant private access to the new base disk  # noqa: no-handler
+      ansible.builtin.command:
+        argv:
+          - setfacl
+          - --set
+          - "u::rw-,u:{{ username }}:r--,u:libvirt-qemu:rw-,g::---,m::rw-,o::---"
+          - "--"
+          - "{{ base_path }}/.continuum/images/{{ image_name }}.qcow2"
       changed_when: false
       when: qemu_base_image_created.changed
 
@@ -98,16 +90,14 @@
         creates: "{{ base_path }}/.continuum/images/user_data_{{ image_name }}.img"
       register: qemu_base_cloud_init_created
 
-    - name: Set base cloud-init disk mode for libvirt access  # noqa: no-handler
-      ansible.builtin.file:
-        path: "{{ base_path }}/.continuum/images/user_data_{{ image_name }}.img"
-        mode: "0664"
-      when: qemu_base_cloud_init_created.changed
-
-    - name: Grant kvm group ACL on base cloud-init disk  # noqa: no-handler
-      ansible.builtin.command: >
-        setfacl -m g:kvm:rw
-        {{ base_path }}/.continuum/images/user_data_{{ image_name }}.img
+    - name: Grant private access to the new base cloud-init disk  # noqa: no-handler
+      ansible.builtin.command:
+        argv:
+          - setfacl
+          - --set
+          - "u::rw-,u:{{ username }}:r--,u:libvirt-qemu:rw-,g::---,m::rw-,o::---"
+          - "--"
+          - "{{ base_path }}/.continuum/images/user_data_{{ image_name }}.img"
       changed_when: false
       when: qemu_base_cloud_init_created.changed
   rescue:

@@ -13,37 +13,24 @@ class QemuImageRoleTests(unittest.TestCase):
         task_path = repo_root / "roles/infrastructure" / role_name / "tasks/main.yml"
         return yaml.safe_load(task_path.read_text(encoding="utf-8"))
 
-    def _task_names(self, tasks):
-        names = []
-        for task in tasks:
-            names.append(task.get("name"))
-            names.extend(self._task_names(task.get("block", [])))
-        return names
-
-    def test_qemu_os_image_grants_libvirt_access_to_generated_qcow2(self):
-        tasks = self._load_tasks("qemu_os_image")
-        names = self._task_names(tasks)
-
-        self.assertIn("Set Ubuntu qcow2 mode for libvirt access", names)
-        self.assertIn("Grant kvm group ACL on Ubuntu qcow2 image", names)
-
-    def test_qemu_base_image_grants_libvirt_access_to_generated_disks(self):
-        tasks = self._load_tasks("qemu_base_image")
-        names = self._task_names(tasks)
-
-        self.assertIn("Set base qcow2 mode for libvirt access", names)
-        self.assertIn("Grant kvm group ACL on base qcow2 image", names)
-        self.assertIn("Set base cloud-init disk mode for libvirt access", names)
-        self.assertIn("Grant kvm group ACL on base cloud-init disk", names)
-
-    def test_qemu_vm_image_grants_libvirt_access_to_generated_disks(self):
-        tasks = self._load_tasks("qemu_vm_image")
-        names = self._task_names(tasks)
-
-        self.assertIn("Set VM qcow2 modes for libvirt access", names)
-        self.assertIn("Grant kvm group ACL on VM qcow2 images", names)
-        self.assertIn("Set VM cloud-init disk modes for libvirt access", names)
-        self.assertIn("Grant kvm group ACL on VM cloud-init disks", names)
+    def test_only_new_disks_grant_access_to_the_operator_and_qemu(self):
+        """Keep group and other entries empty on every new disk type."""
+        for role, access, count in (("qemu_os_image", "r--", 1), ("qemu_base_image", "rw-", 2),
+                                    ("qemu_vm_image", "rw-", 2)):
+            with self.subTest(role=role):
+                tasks = [step for task in self._load_tasks(role)
+                         for step in task.get("block", [task])]
+                commands = [task.get("ansible.builtin.command") for task in tasks]
+                grants = [cmd["argv"] for cmd in commands
+                          if isinstance(cmd, dict) and cmd.get("argv", [])[:1] == ["setfacl"]]
+                self.assertEqual(len(grants), count)
+                rule = ("u::" + access + ",u:{{ username }}:r--,u:libvirt-qemu:"
+                        + access + ",g::---,m::" + access + ",o::---")
+                for argv in grants:
+                    self.assertEqual(argv[:-1], ["setfacl", "--set", rule, "--"])
+                for task in tasks:
+                    settings = task.get("ansible.builtin.file", {})
+                    self.assertNotIn(settings.get("mode"), ("0664", "0755", "0644"))
 
 
 class DockerSetupRoleTests(unittest.TestCase):
