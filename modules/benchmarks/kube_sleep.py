@@ -74,7 +74,7 @@ def planned_scope(experiment, plan, *, descriptor, runtime, memory, cores=8):
             and options.get('runtime_filesystem') == validated.get('runtime_filesystem', default)
             and options.get('kube_version') == 'v1.27.0' and options.get('cache_worker') is True
             and options.get('resource_metrics') == {'kubelet_insecure_tls': True}
-            and 'pod_capacity' not in options and 'clock_witness' not in options
+            and 'pod_capacity' not in options
             and (node.get('sha256'), node.get('manifest_sha256')) == (NODE_PIN, MANIFEST_PIN)
             and software.assigned_vm_ids == selection.assigned_vm_ids == participants,
             'Expected the pinned stock Kata installation with official Metrics Server')

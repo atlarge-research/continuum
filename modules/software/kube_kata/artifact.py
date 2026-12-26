@@ -11,9 +11,6 @@ RELEASE_BYTES = 149377196
 # Match live and recorded processes to the executables in this release.
 QEMU_SHA256 = "73cf9c4aa2dfa23be14ce4e1c3eaa01b31fe1db719e2e8ce67736450dfc3fc92"
 SHIM_SHA256 = "dc3adf69d6e8b9066c49bf0139bb97b64f9908cae96f3d957ed2f52055333e09"
-WITNESS_SHA256 = "bead5855ba3477c460d107bf1c8a85f1fcc7a2af2349df8ac16993924c4a42b2"
-WITNESS_BYTES = 51253928
-WITNESS_EXECUTABLE = "/opt/kata/bin/containerd-shim-kata-v2-r04-clock-witness"
 
 
 def _canonical_path(name):
@@ -36,43 +33,24 @@ def resolve_option(value):
 
 def verify_archive(value):
     """Hash the bounded no-follow release before any guest action is prepared."""
-    option = resolve_option(value)
-    return _verify_file(Path(option["archive"]), RELEASE_BYTES, RELEASE_SHA256,
-                        "Kata release archive")
-
-
-def resolve_clock_witness(value):
-    """Recognize one private shim derivative without selecting it implicitly."""
-    if (not isinstance(value, Mapping) or set(value) != {"path", "sha256"}
-            or not _canonical_path(value["path"]) or value["sha256"] != WITNESS_SHA256):
-        raise ValueError("clock_witness requires the exact private shim path and SHA-256")
-    return dict(value)
-
-
-def verify_clock_witness(value):
-    """Hash the private witness without following links or accepting alternate bytes."""
-    option = resolve_clock_witness(value)
-    return _verify_file(Path(option["path"]), WITNESS_BYTES, WITNESS_SHA256, "Kata clock witness")
-
-
-def _verify_file(path, size_limit, sha256, label):
+    path = Path(resolve_option(value)["archive"])
     if path.resolve(strict=True) != path:
-        raise ValueError(label+" must have a canonical physical path")
+        raise ValueError("Kata release archive must have a canonical physical path")
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, "rb") as stream:
         before = os.fstat(stream.fileno())
-        if not stat.S_ISREG(before.st_mode) or before.st_size != size_limit:
-            raise ValueError(label+" size/type differs")
+        if not stat.S_ISREG(before.st_mode) or before.st_size != RELEASE_BYTES:
+            raise ValueError("Kata release archive size/type differs")
         digest = hashlib.sha256()
         size = 0
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             size += len(chunk)
-            if size > size_limit:
-                raise ValueError(label+" grew beyond its bound")
+            if size > RELEASE_BYTES:
+                raise ValueError("Kata release archive grew beyond its bound")
             digest.update(chunk)
         after = os.fstat(stream.fileno())
-    if (size != size_limit or digest.hexdigest() != sha256
+    if (size != RELEASE_BYTES or digest.hexdigest() != RELEASE_SHA256
         or (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
         != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
-        raise ValueError(label+" hash changed or differs")
+        raise ValueError("Kata release archive hash changed or differs")
     return path

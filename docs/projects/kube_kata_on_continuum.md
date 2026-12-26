@@ -81,11 +81,7 @@ The stock Metrics Server run at `bd00a4a2` on node1 (20 physical cores) used the
 
 The earlier stock run at `2dc6be15` on node2 (Xeon Silver 4210R) used `cache_worker: false`. It completed 100 applications and recorded 100 trace anchors. Reprocessing gave 1,400 deployment, 800 Kata, 30 Kubernetes and 18 OS rows. Keep results separate by cache setting and host. Resource row counts depend on the sampled window.
 
-The later cached pilot at `30568d70` used a private shim and a modified Metrics Server. It produced all four tables. An uncached pilot on that revision left one of 100 deployment chains unordered and lacked a worker resource observation. See the [development evidence](../development/rework_release_handoff.md#columbo-and-kata). Neither private diagnostic is needed for the standard procedure.
-
-### Replay private shim clocks offline
-
-For an existing private capture, [`clock_replay.replay(directory)`](../../modules/benchmarks/empty_kata/clock_replay.py) checks worker-local clock bounds. [`resource_producer_replay.replay(directory)`](../../modules/benchmarks/empty_kata/resource_producer_replay.py) and [`resource_producer_values.replay(directory)`](../../modules/benchmarks/empty_kata/resource_producer_values.py) check sample selection and values. A reproduced quantity can still have uncertain order. Interpret clock domains separately.
+The later cached pilot at `30568d70` used a private shim and a modified Metrics Server. It produced all four tables. An uncached pilot on that revision left one of 100 deployment chains unordered and lacked a worker resource observation. See the [development evidence](../development/rework_release_handoff.md#columbo-and-kata). Use the matching historical revision for private capture readers. The standard procedure uses the published shim and Metrics Server.
 
 ## BR23 thesis reproduction
 

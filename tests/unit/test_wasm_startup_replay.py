@@ -18,8 +18,7 @@ from input.configuration.resolved_lock import prepare_lock
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import analysis, result_bundle
 from modules.benchmarks.empty import clock
-from modules.benchmarks.wasm_memory import dense_memory_replay, metrics_producer, replay, runtime
-from modules.software.kube_kata import metrics
+from modules.benchmarks.wasm_memory import dense_memory_replay, replay, runtime
 from tests.unit.empty_clock_fixtures import observation
 from tests.unit.wasm_memory_fixtures import UID, job_reply, pod_reply, prepared
 
@@ -29,7 +28,7 @@ def _replay_root(test):
     return Path(test.enterContext(tempfile.TemporaryDirectory()))
 
 
-def _profile(root, arm='runc-python', count=10, *, shared=False, memory=False, producer=False):
+def _profile(root, arm='runc-python', count=10, *, shared=False, memory=False):
     """Build just the authenticated profile. Native records are a separate replay gate."""
     root.mkdir(mode=0o700)
     prepared(root, arm=arm)
@@ -44,15 +43,6 @@ def _profile(root, arm='runc-python', count=10, *, shared=False, memory=False, p
             config = document['software']['modules'][0]['config']
             if count > 10:
                 config['pod_capacity'] = {'max_pods': 500, 'node_cidr_prefix': 22}
-            if producer:
-                key = {10: 'r12_selection_capture', 100: 'r12_dense_selection_capture',
-                       400: metrics.R12_DENSE_400_OPTION}[count]
-                config['resource_metrics'][key] = True
-                leaf, digest = metrics.image_identity(config['resource_metrics'])
-                config['image_pins']['metrics-server'] = {
-                    'source_ref': 'oci-archive:/tmp/metrics.oci.tar@'+leaf, 'config_digest': digest}
-        elif name == 'environment' and producer:
-            document['provider']['config']['registry_port'] = 5000
         elif name == 'environment' and shared:
             document['provider']['config']['registry_namespace'] = 'continuum/test'
         path.write_text(yaml.safe_dump(document))
@@ -98,8 +88,6 @@ def _profile(root, arm='runc-python', count=10, *, shared=False, memory=False, p
              400: runtime.DENSE_400_STARTUP_ROLES}[count]
     if memory:
         roles = runtime.MEMORY_ROLES_BY_COUNT[count]
-        if producer:
-            roles += metrics_producer.ROLES if count == 10 else (metrics_producer.DENSE_ROLE,)
         result['counts'].update({'applications.started': count, 'applications.completed': 0})
     (root/'benchmark').mkdir()
     for role in roles:
@@ -109,7 +97,7 @@ def _profile(root, arm='runc-python', count=10, *, shared=False, memory=False, p
                 'infrastructure.guest_known_hosts')
     result_bundle.write_result_bundle(root, result=result, artifact_paths=files,
                                       expected_artifact_roles=expected)
-    return dense_memory_replay.Inputs(root, allow_private_400=producer and count == 400)
+    return dense_memory_replay.Inputs(root)
 
 
 def _log(pod, *, done=False, memory=False):
@@ -273,7 +261,7 @@ def _seal(run, source):
 
 
 @contextmanager
-def _repin(path, changes, *, private_400=False):
+def _repin(path, changes):
     """Rehash each substituted operand, then restore the original complete fixture."""
     receipt = path/'result.json'
     original = receipt.read_bytes()
@@ -289,7 +277,7 @@ def _repin(path, changes, *, private_400=False):
             file.write_bytes(changed)
             pin.update(size=len(changed), sha256='sha256:'+analysis.sha(changed))
         receipt.write_bytes(canonical_json(record)+b'\n')
-        yield dense_memory_replay.Inputs(path, allow_private_400=private_400).result
+        yield dense_memory_replay.Inputs(path).result
     finally:
         for file, raw in undo.items():
             file.write_bytes(raw)
@@ -315,6 +303,20 @@ class StartupProfileTests(unittest.TestCase):
                 self.assertEqual(profile['worker'].ip, '192.168.100.3')
                 self.assertEqual(profile['reference'],
                                  source.result['observed_images'][0]['staged_ref'])
+
+    def test_four_hundred_archive_rejects_oversized_streams_and_totals(self):
+        source = _profile(self.root/'case', count=400, memory=True)
+        for size, count in ((runtime.DENSE_400_LIST_LIMIT+1, 1),
+                            (runtime.DENSE_400_LIST_LIMIT, 33)):
+            with self.subTest(size=size):
+                result = deepcopy(source.result)
+                for index in range(count):
+                    role = f'command-{index:04d}.stdout'
+                    result['artifacts'][role] = {'path': 'benchmark/'+role, 'size': size,
+                                                 'sha256': 'sha256:'+'1'*64}
+                (source.directory/'result.json').write_bytes(canonical_json(result)+b'\n')
+                with self.assertRaisesRegex(ValueError, 'portable artifact bound'):
+                    replay.Inputs(source.directory)
 
     def test_bound_recomposition_before_untrusted_expansion_or_path_resolution(self):
         source = _profile(self.root/'case')

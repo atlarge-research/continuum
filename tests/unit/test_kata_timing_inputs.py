@@ -934,20 +934,19 @@ class KataTimingInputTests(KataTimingCase):
         self.assertIs(caught.exception, primary)
 
     def test_actual_driver_keeps_warmup_primary_cleanup_and_functional_verdict(self):
-        for fail in (False, True):
-            with self.subTest(measured_failure=fail):
-                directory = self.root/str(fail)/('a'*32)
+        for primary in (None, RuntimeError('measured primary'), KeyboardInterrupt('interrupted')):
+            with self.subTest(measured_failure=primary):
+                directory = self.root/type(primary).__name__/('a'*32)
                 directory.mkdir(parents=True)
                 run = self.run
                 run.directory, run.artifacts, run.proofs = directory, {}, {}
                 run.reference = '127.0.0.1:5000/empty@sha256:'+'b'*64
                 run.config_digest = 'sha256:'+'a'*64
                 events = []
-                primary = RuntimeError('measured primary')
                 def execute(*, warmup):
                     phase = 'warmup' if warmup else 'measured'
                     events.append(phase)
-                    if not warmup and fail:
+                    if not warmup and primary is not None:
                         raise primary
                     run.save(phase+'.completed.json', b'{}\n')
                     if not warmup:
@@ -964,7 +963,7 @@ class KataTimingInputTests(KataTimingCase):
                     collector.started = True
                 def finish():
                     events.append('capture.finish')
-                    if fail:
+                    if primary is not None:
                         raise ValueError('secondary collection failure')
                     run.save('timing-inputs.json',
                              b'{"raw_complete":false,"timing_qualified":false}')
@@ -999,13 +998,16 @@ class KataTimingInputTests(KataTimingCase):
                       patch.object(run, 'traces', side_effect=traces),
                       patch.object(runtime.time, 'sleep', side_effect=lambda n:
                                    events.append(('settle', n)))):
-                    if fail:
+                    if primary is not None:
                         with self.assertRaises(runtime.execution.BenchmarkFailure) as raised:
                             runtime.run_benchmark(experiment, plan, None, None, (),
                                                   forwards, directory)
                         self.assertIs(raised.exception.__cause__, primary)
-                        self.assertIn('secondary collection failure', '\n'.join(primary.__notes__))
+                        notes = getattr(primary, '__notes__', ())
+                        self.assertIn('secondary collection failure', '\n'.join(notes))
                         self.assertEqual(raised.exception.evidence.cleanup, 'succeeded')
+                        self.assertEqual(raised.exception.evidence.metrics[
+                            'trace.current_anchors'], 0.0)
                     else:
                         result = runtime.run_benchmark(experiment, plan, None, None, (),
                                                        forwards, directory)

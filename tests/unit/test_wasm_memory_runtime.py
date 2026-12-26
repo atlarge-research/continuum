@@ -293,7 +293,7 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
         return memory_membership._locked_owner(lambda _: raw, dict(result, lock_sha256=pin))
 
     def test_stock_memory_cases_select_the_startup_route_and_stock_metrics(self):
-        from modules.benchmarks.wasm_memory import descriptor, memory_membership, metrics_producer
+        from modules.benchmarks.wasm_memory import descriptor, memory_membership
         from modules.software.kube_kata import metrics
 
         def benchmark_runtime(path):
@@ -337,8 +337,7 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
                     with self.assertRaisesRegex(ValueError, 'locked Metrics Server'):
                         self._changed_metrics_owner(lock, portable, 'resource_metrics',
                                                     {'kubelet_insecure_tls': 1})
-                    pin = {'source_ref': 'oci-archive:/tmp/metrics.oci.tar@'+metrics.CAPTURE_LEAF,
-                           'config_digest': metrics.CAPTURE_CONFIG}
+                    pin = {'source_ref': metrics.SOURCE, 'config_digest': 'sha256:'+'1'*64}
                     with self.assertRaisesRegex(ValueError, 'pinned Metrics'):
                         self._changed_metrics_owner(lock, portable, 'image_pins',
                                                     {'metrics-server': pin})
@@ -357,16 +356,6 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
                         cohort['pod_capacity'] = {'max_pods': 500, 'node_cidr_prefix': 22}
                         profile.write_text(yaml.safe_dump(software))
                         self.assertEqual(benchmark_runtime(dense).procedure_id, 'wasm_memory')
-                        option = (metrics_producer.DENSE_OPTION if count == 100
-                                  else metrics.R12_DENSE_400_OPTION)
-                        with (patch.dict(cohort['resource_metrics'], {option: True}),
-                              patch.dict(cohort['image_pins'])):
-                            leaf, digest = metrics.image_identity(cohort['resource_metrics'])
-                            cohort['image_pins']['metrics-server'] = {
-                                'source_ref': 'oci-archive:/tmp/metrics.oci.tar@'+leaf,
-                                'config_digest': digest}
-                            profile.write_text(yaml.safe_dump(software))
-                            self.assertEqual(benchmark_runtime(dense).procedure_id, 'wasm_memory')
                         cohort['resource_metrics']['kubelet_insecure_tls'] = False
                         profile.write_text(yaml.safe_dump(software))
                         for path in (case, dense):
@@ -383,36 +372,7 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
         actions, = (entries for owner, entries in groups.items() if owner.id == primary.id)
         kube_kata.preflight(lock.experiment, lock.plan, primary, actions)
 
-    def test_private_ten_addons_reuse_their_exact_locked_route(self):
-        from modules.benchmarks.wasm_memory import memory_membership, replay
-        from modules.software.kube_kata import metrics
-        from tests.unit.test_wasm_startup_replay import _profile
-
-        for arm in (*SHIM_ARMS, *MAPPED_ARMS[1:], 'crun-python'):
-            with self.subTest(arm=arm), tempfile.TemporaryDirectory() as temporary:
-                profile = Path(temporary)/'profile'
-                inputs = _profile(profile, arm, memory=True, producer=True)
-                lock = prepare_lock(resolve_experiment(profile/'experiment.yaml'))
-                self._preflight_metrics(lock)
-                _, addon = lock.experiment.software
-                scope = replay._workload(inputs, memory_pass=True, ten_producer=True)
-                self.assertEqual((scope['arm'], scope['runtime_owner']),
-                                 (arm, 'software.module:'+addon.id))
-                self.assertEqual(memory_membership._locked_owner(inputs.read, inputs.result),
-                                 scope['runtime_owner'])
-                with self.assertRaisesRegex(ValueError, 'private producer'):
-                    replay._workload(inputs, memory_pass=True)
-
-                for key in ('r12_selection_capture', 'kubelet_insecure_tls'):
-                    with self.assertRaisesRegex(ValueError, 'Metrics Server'):
-                        self._changed_metrics_owner(lock, inputs.result, 'resource_metrics',
-                                                    {key: 1})
-                pin = {'source_ref': metrics.SOURCE, 'config_digest': metrics.CONFIG}
-                with self.assertRaisesRegex(ValueError, 'pinned Metrics'):
-                    self._changed_metrics_owner(lock, inputs.result, 'image_pins',
-                                                {'metrics-server': pin})
-
-    def test_dense_memory_admits_only_the_matching_private_capture_and_tls(self):
+    def test_dense_memory_requires_the_stock_metrics_scope(self):
         from modules.benchmarks.wasm_memory import replay, runtime
         from tests.unit.test_wasm_startup_replay import _profile
 
@@ -421,14 +381,12 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
         for arm, count in cases:
             with self.subTest(arm=arm, count=count), tempfile.TemporaryDirectory() as temporary:
                 profile = Path(temporary)/'profile'
-                inputs = _profile(profile, arm, count, memory=True, producer=True)
+                inputs = _profile(profile, arm, count, memory=True)
                 lock = prepare_lock(resolve_experiment(profile/'experiment.yaml'))
                 self._preflight_metrics(lock)
-                self.assertTrue(replay._workload(inputs, memory_pass=True)['dense_producer'])
+                self.assertEqual(replay._workload(inputs, memory_pass=True)['arm'], arm)
                 module, *addons = lock.experiment.software
-                for key in ('r12_selection_capture', 'r12_dense_400_selection_capture',
-                            'r04_selection_capture', 'r12_dense_selection_capture',
-                            'kubelet_insecure_tls'):
+                for key in ('r12_dense_selection_capture', 'kubelet_insecure_tls'):
                     option = dict(module.config['resource_metrics'])
                     option[key] = 1 if key in option else True
                     bad = replace(module, config={**module.config, 'resource_metrics': option})
@@ -619,9 +577,9 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
                                                 'pass': 'memory', 'sleep_time': 6000},
                             'lock_sha256': 'sha256:'+hashlib.sha256(raw_lock).hexdigest()}
                         dense_inputs = SimpleNamespace(count=count, result=dense_result,
-                            private_400=False, read=lambda _role: raw_lock)
-                        self.assertEqual(replay._resolve(dense_inputs, True)[-2:],
-                                         ('software.module:wamr', False))
+                                                       read=lambda _role: raw_lock)
+                        self.assertEqual(replay._resolve(dense_inputs, True)[-1],
+                                         'software.module:wamr')
                         changed = json.loads(raw_lock)
                         addons = changed['payload']['settings']['software']['modules']
                         addons[1]['config']['libiwasm']['sha256'] = '0'*64
@@ -632,14 +590,10 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
                         with self.assertRaises(ValueError):
                             replay._resolve(dense_inputs, True)
             module, addon = lock.experiment.software
-            for option in ('r12_dense_selection_capture', 'r12_dense_400_selection_capture',
-                           'r04_selection_capture'):
-                private = replace(module, config={**module.config, 'resource_metrics': {
-                    'kubelet_insecure_tls': True, option: True}})
-                with self.subTest(option=option), self.assertRaisesRegex(
-                        ValueError, 'stock Metrics Server or exact private'):
-                    runtime.planned_scope(replace(lock.experiment, software=(private, addon)),
-                                          lock.plan)
+            stale = replace(module, config={**module.config, 'resource_metrics': {
+                'kubelet_insecure_tls': True, 'r12_selection_capture': True}})
+            with self.assertRaises(ValueError):
+                runtime.planned_scope(replace(lock.experiment, software=(stale, addon)), lock.plan)
             lock_path = root/'experiment_lock.json'
             lock_path.write_bytes(lock.serialized)
             fingerprint = 'sha256:'+hashlib.sha256(lock.serialized).hexdigest()
@@ -650,6 +604,9 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
             read = memory_clock._artifact_reader(root, result)
             self.assertEqual(memory_membership._locked_owner(read, result),
                              'software.module:'+addon.id)
+            with self.assertRaisesRegex(ValueError, 'locked Metrics Server'):
+                self._changed_metrics_owner(lock, result, 'resource_metrics',
+                                            {'r12_selection_capture': True})
             result['artifacts']['experiment.lock']['path'] = 'benchmark/experiment.lock'
             with self.assertRaisesRegex(ValueError, 'artifact path differs'):
                 memory_membership._locked_owner(read, result)

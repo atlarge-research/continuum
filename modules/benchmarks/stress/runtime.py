@@ -84,7 +84,7 @@ def planned_scope(experiment, plan):
             and software.config['kube_deployment'] == 'pod'
             and software.config['cache_worker'] is True
             and set(software.config.get('resource_metrics', {})) == {'kubelet_insecure_tls'}
-            and 'pod_capacity' not in software.config and 'clock_witness' not in software.config
+            and 'pod_capacity' not in software.config
             and set(software.assigned_vm_ids) == set(selection.assigned_vm_ids)
             == {controller, *workers},
             'requires matching runtime and snapshotter with stock metrics')

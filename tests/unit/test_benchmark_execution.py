@@ -89,6 +89,14 @@ class SharedExecutionTests(unittest.TestCase):
         )
         self.assertEqual((status, output, error), (7, b"a\x00", b"b"))
 
+    def test_scoped_transport_retains_only_the_configured_output_bound(self):
+        """Retain exact available bytes up to the caller's smaller transport limit."""
+        with self.assertRaises(execution.CaptureFailure) as raised:
+            execution.capture((sys.executable, '-I', '-c', 'print("x"*65536)'), None, 5,
+                              stream_limit=4096)
+        self.assertEqual(raised.exception.stdout, b'x'*4096)
+        self.assertEqual(raised.exception.stderr, b'')
+
     def test_capture_timeout_preserves_partial_streams_and_original_cause(self):
         """A child that writes both streams before hanging retains actual failure evidence."""
         with self.assertRaises(execution.CaptureFailure) as caught:

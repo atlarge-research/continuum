@@ -59,8 +59,6 @@ def _400_wide_roles(inputs, ledger, run):
                              '400-Pod Metrics collection is oversized')
         if pin['size'] <= runtime.NATIVE_STREAM_LIMIT or role in ('running.json', 'loaded.json'):
             continue
-        if role in inputs.wide_producer_roles:
-            continue
         if role == 'commands.jsonl':
             analysis.require(pin['size'] <= runtime.DENSE_400_LEDGER_LIMIT,
                              '400-Pod command ledger is oversized')
@@ -106,17 +104,8 @@ def _phase(inputs, ledger, run, phase, *, submission):
         (start, end, worker, identity['node_uid'], pods, observer),
         report=report, submission=submission, max_attempts=contract[1],
         quarantine=data.get('metrics_quarantine', ()))
-    # The provisional wire-second test is distinct from exact future producer operands.
-    return {'data': data, 'observer': observer, 'owner': owner, 'bounds': [start, end],
+    return {'data': data, 'owner': owner, 'bounds': [start, end],
             'provisional': report, 'sample_stop_reason': stop}
-
-
-def _authenticate(directory, *, allow_private_400=False):
-    inputs = Inputs(directory, allow_private_400=allow_private_400)
-    run = _StoredRun(inputs, memory_pass=True)
-    analysis.require(run.dense_memory, 'R12 dense memory scope differs')
-    nodes = run.verify()
-    return inputs, run, nodes, _dense_phases(inputs, run)
 
 
 def _dense_phases(inputs, run):
@@ -136,17 +125,16 @@ def _dense_phases(inputs, run):
     idle, loaded = phases['baseline'], phases['loaded']
     analysis.require(idle['owner'] == loaded['owner'] and idle['bounds'][1] < loaded['bounds'][0],
                      'R12 dense idle/loaded owner clock differs')
-    return ledger, phases, checks, created, submission, deletion
+    return phases, checks, created, submission, deletion
 
 
 def stock_inputs(directory):
     """Return one checked stock result, final Nodes and both complete sampling phases."""
     inputs = Inputs(directory)
     run = _StoredRun(inputs, memory_pass=True)
-    analysis.require(not run.dense_producer, 'R12 private producer is outside stock sampling')
     nodes = run.verify()
     if run.dense_memory and run.arm in runtime.DENSE_ARMS:
-        _, dense, *_ = _dense_phases(inputs, run)
+        dense, *_ = _dense_phases(inputs, run)
         phases = {name: (row['data'], row['provisional']) for name, row in dense.items()}
     else:
         result = {'phases': {}, 'holds': []}
@@ -160,13 +148,16 @@ def stock_inputs(directory):
     return inputs, nodes, phases
 
 
-def replay(directory, *, allow_private_400=False):
+def replay(directory):
     """Authenticate exact native dense identity and nominally paired API/Linux reads."""
     result = {'kind': 'R12DenseNativeReplayV1', 'status': 'held', 'holds': [],
               'continuous_coverage': False, 'scientific_qualified': False}
     try:
-        inputs, run, _, dense = _authenticate(directory, allow_private_400=allow_private_400)
-        _, phases, checks, created, submission, deletion = dense
+        inputs = Inputs(directory)
+        run = _StoredRun(inputs, memory_pass=True)
+        analysis.require(run.dense_memory, 'R12 dense memory scope differs')
+        run.verify()
+        phases, checks, created, submission, deletion = _dense_phases(inputs, run)
         result.update(status='discrete_native_scope_verified', run_id=inputs.result['run_id'],
             worker=run.worker.name.replace('_', ''), create_command=submission,
             delete_command=deletion, checkpoints=checks, bound_pods=len(created),

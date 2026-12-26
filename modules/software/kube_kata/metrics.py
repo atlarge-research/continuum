@@ -10,31 +10,12 @@ import time
 
 import yaml
 
-from input.configuration.image_requirements import local_oci_archive_path, verified_image_ref
+from input.configuration.image_requirements import verified_image_ref
 from modules.software.kubernetes.runtime_assets import check_cri_image
 
 SOURCE = ('registry.k8s.io/metrics-server/metrics-server@sha256:'
           '78e46b57096ec75e302fbc853e36359555df5c827bb009ecfe66f97474cc2a5a')
 CONFIG = 'sha256:48d9cfaaf3904a3821b1e71e50d7cbcf52fb19d5286c59e0f86b1389d189b19c'
-CAPTURE_LEAF = 'sha256:9ae09518bdd47f7adb522b45db89d6adce5d996e8e832dcf570c610a33bcab6c'
-CAPTURE_CONFIG = 'sha256:8e936557fb2678b7c9c872a06bb3e492a9bf94137403eafab575e3913487598d'
-CAPTURE_PATH = '/tmp/continuum-r12-selection.jsonl'
-R12_DENSE_CAPTURE_LEAF = (
-    'sha256:7e27510ee4cccf0fa53be99670cc592d9d9fc5adfc14666b1aecd350f784a9e7')
-R12_DENSE_CAPTURE_CONFIG = (
-    'sha256:1c2a98b8f33823cec079e56f303b628a09525b5d61bb1950daa83182943a9624')
-R12_DENSE_CAPTURE_PATH = '/tmp/continuum-r12-dense-selection.jsonl'
-R12_DENSE_400_OPTION = 'r12_dense_400_selection_capture'
-R12_DENSE_400_CAPTURE_LEAF = (
-    'sha256:284c7279942d66378a663a5bf9d91b51b41d5bc41c26f270cea305d96bbbf37b')
-R12_DENSE_400_CAPTURE_CONFIG = (
-    'sha256:83af8879f32831f14b2030eb0b66a9dfff5c7ba63e25fc2d8b32cfda7b334fd2')
-R12_DENSE_400_CAPTURE_PATH = '/tmp/continuum-r12-dense-400-selection.jsonl'
-R04_CAPTURE_LEAF = 'sha256:7daa25adc390934036bdd1edea65d5ff4736060cac364a15ec022c7fd710af84'
-R04_CAPTURE_CONFIG = 'sha256:3755fa3b849205ea9ed48da5f127874d3e0c42a80dce51e19e6d79617f856f3f'
-R04_TRANSPORT_LEAF = 'sha256:ceedea47c03fb528a815e64d4091ed1e345fb99cc04b0c01796d5c822c46310f'
-R04_TRANSPORT_CONFIG = 'sha256:0ecf1badd547da05865704414f0bf2be73889d0c7c7e37452364774cd772afdb'
-R04_CAPTURE_PATH = '/tmp/continuum-r04-selection.jsonl'
 MANIFEST = Path(__file__).with_name('metrics-server-v0.7.2.yaml')
 MANIFEST_SHA256 = 'f103539a54ed72efe66616afc74a8bfaed651703cb3918797599046af5617441'
 PLAYBOOK = 'modules/software/kube_kata/metrics.yml'
@@ -49,9 +30,6 @@ _OBJECTS = (('ServiceAccount', 'metrics-server', 'kube-system'),
             ('APIService', 'v1beta1.metrics.k8s.io', None))
 _CORE = frozenset(('kube-apiserver', 'kube-controller-manager', 'kube-scheduler', 'etcd'))
 _QUANTITY = re.compile(r'(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:n|u|m|Ki|Mi|Gi|Ti|k|M|G)?\Z')
-_CAPTURE_NODE = re.compile(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?')
-_CAPTURE_OPTIONS = frozenset(('r12_selection_capture', 'r12_dense_selection_capture',
-                              R12_DENSE_400_OPTION, 'r04_selection_capture'))
 
 
 def require(value, message):
@@ -62,88 +40,21 @@ def require(value, message):
 
 def resolve_option(value):
     """Require an explicit TLS choice whenever the optional workload is selected."""
-    require(isinstance(value, Mapping)
-            and type(value.get('kubelet_insecure_tls')) is bool,  # pylint: disable=unidiomatic-typecheck
-            'resource_metrics requires boolean kubelet_insecure_tls')
-    capture = set(value)-{'kubelet_insecure_tls'}
-    require(len(capture) <= 1 and capture <= _CAPTURE_OPTIONS,
-            'resource_metrics requires boolean kubelet_insecure_tls and permits '
-            'at most one private selection capture')
-    for name in capture:
-        require(value[name] is True, f'{name} must be true when present')
+    require(isinstance(value, Mapping) and set(value) == {'kubelet_insecure_tls'}
+            and isinstance(value['kubelet_insecure_tls'], bool),
+            'resource_metrics requires only boolean kubelet_insecure_tls')
     return dict(value)
 
 
-def image_identity(option, reference=''):
-    """Return the exact Metrics Server image manifest and config for the selected mode."""
-    if option.get('r04_selection_capture'):
-        if reference.rpartition('@')[2] == R04_TRANSPORT_LEAF:
-            return R04_TRANSPORT_LEAF, R04_TRANSPORT_CONFIG
-        return R04_CAPTURE_LEAF, R04_CAPTURE_CONFIG
-    if option.get(R12_DENSE_400_OPTION):
-        return R12_DENSE_400_CAPTURE_LEAF, R12_DENSE_400_CAPTURE_CONFIG
-    if option.get('r12_dense_selection_capture'):
-        return R12_DENSE_CAPTURE_LEAF, R12_DENSE_CAPTURE_CONFIG
-    if option.get('r12_selection_capture'):
-        return CAPTURE_LEAF, CAPTURE_CONFIG
-    return SOURCE.rpartition('@')[2], CONFIG
+def validate_pin(source, config):
+    """Require the published Linux/amd64 Metrics Server image."""
+    require((source, config) == (SOURCE, CONFIG), 'requires pinned Metrics Server v0.7.2')
 
 
-def capture_path(option):
-    """Choose the exclusive mounted receipt path from the private image mode."""
-    if option.get('r04_selection_capture'):
-        return R04_CAPTURE_PATH
-    if option.get(R12_DENSE_400_OPTION):
-        return R12_DENSE_400_CAPTURE_PATH
-    if option.get('r12_dense_selection_capture'):
-        return R12_DENSE_CAPTURE_PATH
-    if option.get('r12_selection_capture'):
-        return CAPTURE_PATH
-    return None
-
-
-def r12_capture_pods(option):
-    """Return the single workload count admitted by an opted-in R12 observer."""
-    if option.get(R12_DENSE_400_OPTION):
-        return 400
-    if option.get('r12_dense_selection_capture'):
-        return 100
-    return 10 if option.get('r12_selection_capture') else None
-
-
-def validate_pin(source, config, option):
-    """Keep the stock and exact private OCI sources mutually exclusive."""
-    leaf, expected_config = image_identity(option, source)
-    if capture_path(option):
-        valid = (local_oci_archive_path(source) is not None
-                 and source.partition('@')[2] == leaf and config == expected_config)
-    else:
-        valid = (source, config) == (SOURCE, CONFIG)
-    require(valid, 'requires pinned Metrics Server v0.7.2 or its opted-in private selection image')
-
-
-def _capture_environment(option, node, second):
-    dual = option.get('r04_selection_capture')
-    path = capture_path(option)
-    if path is None:
-        require(node is None and second is None, 'capture targets differ from selected arm')
-        return []
-    names = (node, second) if dual else (node,)
-    require(all(isinstance(name, str) and len(name) <= 253 and _CAPTURE_NODE.fullmatch(name)
-                for name in names) and (node != second if dual else second is None),
-            'capture targets differ from selected arm')
-    result = [{'name': 'CONTINUUM_METRICS_CAPTURE_NODE', 'value': node}]
-    if dual:
-        result.append({'name': 'CONTINUUM_METRICS_CAPTURE_SECOND_NODE', 'value': second})
-    result.append({'name': 'CONTINUUM_METRICS_CAPTURE_FILE', 'value': path})
-    return result
-
-
-def render_manifest(source, reference, option, *, capture_node=None, capture_second_node=None):
-    """Render the bound image, TLS argument and optional fixed capture environment."""
+def render_manifest(source, reference, option):
+    """Render the bound image and the explicit kubelet TLS choice."""
     resolve_option(option)
-    environment = _capture_environment(option, capture_node, capture_second_node)
-    leaf, _config = image_identity(option, reference)
+    leaf = SOURCE.rpartition('@')[2]
     require(isinstance(source, bytes) and hashlib.sha256(source).hexdigest() == MANIFEST_SHA256,
             'manifest checksum differs from official v0.7.2 bytes')
     require(isinstance(reference, str) and re.fullmatch(
@@ -161,19 +72,17 @@ def render_manifest(source, reference, option, *, capture_node=None, capture_sec
     container['image'] = reference
     if option['kubelet_insecure_tls']:
         container['args'].append('--kubelet-insecure-tls')
-    if environment:
-        container['env'] = environment
     return yaml.safe_dump_all(documents, sort_keys=False)
 
 
-def bind(context, *, capture_node=None, capture_second_node=None):
+def bind(context):
     """Validate the optional owned staged input before any software preparation query."""
     owner = 'software.module:' + context.selection.id
     nodes = tuple(sorted(guest.vm_id for _resource, guest in context.targets))
     declaration, = (image for image in context.images
                      if image.owner == owner and image.role == 'metrics-server')
     option = context.selection.config['resource_metrics']
-    validate_pin(declaration.source_ref, declaration.expected_config_digest, option)
+    validate_pin(declaration.source_ref, declaration.expected_config_digest)
     require((declaration.target_vm_ids, declaration.local_name, declaration.platform)
             == (nodes, 'metrics-server:v0.7.2', 'linux/amd64'),
             'declaration differs from the selected node cohort')
@@ -188,9 +97,7 @@ def bind(context, *, capture_node=None, capture_second_node=None):
                                    owner, 'metrics-server',
                                    mapped_repository=context.forwards.registry.destination(
                                        declaration))
-    return reference, render_manifest(MANIFEST.read_bytes(), reference, option,
-                                      capture_node=capture_node,
-                                      capture_second_node=capture_second_node)
+    return reference, render_manifest(MANIFEST.read_bytes(), reference, option)
 
 
 def _contains(actual, expected):
@@ -244,8 +151,8 @@ def _top(lines, names, *, nodes):
                 for row in rows), 'top contains invalid or nonfinite quantities')
 
 
-def producer(document, call, names, *, uid, pod_spec, reference, config):
-    """Join the Deployment to its current Pod, native container and pinned image."""
+def _workload(document, call, names, *, uid, pod_spec, reference):
+    """Join the Deployment to its current Pod and CRI image, then find the core Pods."""
     pods = document('-n', 'kube-system', 'get', 'pods', '-l', 'k8s-app=metrics-server', '-o',
                     'json')['items']
     if not pods:
@@ -273,20 +180,11 @@ def producer(document, call, names, *, uid, pod_spec, reference, config):
     cri = inspected['status']
     require(cri['id'] == cid and cri['state'] == 'CONTAINER_RUNNING'
             and cri['metadata'] == {'name': 'metrics-server', 'attempt': container['restartCount']}
-            and cri['imageRef'] in (reference, config)
+            and cri['imageRef'] in (reference, CONFIG)
             and cri['labels'].get('io.kubernetes.pod.uid') == pod['metadata']['uid'],
             'current CRI pod/container binding differs')
     image = json.loads('\n'.join(call(guest, ['sudo', '-n', 'crictl', 'inspecti', reference])))
-    check_cri_image(image, reference, config)
-    return pod, guest, inspected, next(iter(owners))
-
-
-def _workload(document, call, names, *, uid, pod_spec, reference, config):
-    observed = producer(document, call, names, uid=uid, pod_spec=pod_spec,
-                        reference=reference, config=config)
-    if observed is None:
-        return None
-    pod, _, _, _ = observed
+    check_cri_image(image, reference, CONFIG)
     all_pods = document('-n', 'kube-system', 'get', 'pods', '-o', 'json')['items']
     core = [(row['metadata']['name'], row['metadata'].get('labels', {}).get('component'))
             for row in all_pods if row['metadata'].get('labels', {}).get('component') in _CORE]
@@ -296,26 +194,15 @@ def _workload(document, call, names, *, uid, pod_spec, reference, config):
     return {name for name, _component in core} | {pod['metadata']['name']}
 
 
-def verify(query, controller, guests, reference, option, *, seconds=600, capture_node=None,
-           capture_second_node=None):
+def verify(query, controller, guests, reference, option, *, seconds=600):
     """Verify rollout, actual pod/image identity, aggregation and finite native top results."""
     deadline = time.monotonic() + seconds
-    expected = list(yaml.safe_load_all(render_manifest(MANIFEST.read_bytes(), reference, option,
-        capture_node=capture_node, capture_second_node=capture_second_node)))
+    rendered = render_manifest(MANIFEST.read_bytes(), reference, option)
+    expected = list(yaml.safe_load_all(rendered))
     names = {guest.name.replace('_', ''): guest for guest in guests}
-    if option.get('r04_selection_capture'):
-        controller_name = controller.name.replace('_', '')
-        require(len(names) == 2 and names.get(controller_name) == controller
-                and capture_node == controller_name
-                and {capture_node, capture_second_node} == set(names),
-                'capture targets differ from the owned controller and worker')
-    else:
-        require(capture_node is None or capture_node in names,
-                'capture worker is outside owned guests')
     pod_spec = next(row for row in expected if row['kind'] == 'Deployment')['spec']['template'][
         'spec']
     api_spec = next(row for row in expected if row['kind'] == 'APIService')['spec']
-    _leaf, config = image_identity(option, reference)
     deployment_uid = None
 
     def call(guest, arguments):
@@ -361,7 +248,7 @@ def verify(query, controller, guests, reference, option, *, seconds=600, capture
             wait()
             continue
         expected_pods = _workload(document, call, names, uid=uid, pod_spec=pod_spec,
-                                  reference=reference, config=config)
+                                  reference=reference)
         if expected_pods is None:
             wait()
             continue

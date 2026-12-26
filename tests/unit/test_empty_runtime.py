@@ -36,7 +36,7 @@ from modules.benchmarks.execution import BenchmarkFailure
 from modules.runtime_dispatch import load_benchmark_runtime
 from tests.unit.kata_fixtures import devmapper_observation
 from tests.unit.kubernetes_fixtures import (
-    APPLY_JOB, KUBECTL_APPLY_TRACE, KUBECTL_TRACE, control_options,
+    APPLY_JOB, KUBECTL_APPLY_TRACE, KUBECTL_TRACE, control_options, kata_options,
 )
 
 TOKEN = 'a'*32
@@ -1620,111 +1620,31 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
             (root/'experiment.yaml').write_text(yaml.safe_dump(experiment))
             self.assertEqual(resolve_experiment(root/'experiment.yaml').benchmark.config[
                 'applications_per_worker'], 100)
-            selected['config']['resource_metrics'] = {
-                'kubelet_insecure_tls': True, 'r04_selection_capture': True}
-            metrics_pin = selected['config']['image_pins']['metrics-server'] = {
-                'source_ref': 'oci-archive:/operator/metrics-r04.oci.tar@sha256:'
-                    '7daa25adc390934036bdd1edea65d5ff4736060cac364a15ec022c7fd710af84',
-                'config_digest': 'sha256:'
-                    '3755fa3b849205ea9ed48da5f127874d3e0c42a80dce51e19e6d79617f856f3f'}
+            stock = kata_options(metrics=True)
+            selected['config']['resource_metrics'] = stock['resource_metrics']
+            metrics_pin = stock['image_pins']['metrics-server']
+            selected['config']['image_pins']['metrics-server'] = metrics_pin
             (root/'software.yaml').write_text(yaml.safe_dump(soft))
-            dual = resolve_experiment(root/'experiment.yaml')
-            dual_lock = prepare_lock(dual)
-            self.assertEqual(load_benchmark_runtime(dual_lock, repo_root=ROOT).procedure_id,
+            resolved = resolve_experiment(root/'experiment.yaml')
+            lock = prepare_lock(resolved)
+            self.assertEqual(load_benchmark_runtime(lock, repo_root=ROOT).procedure_id,
                              'empty_kata')
-            self.assertEqual(len(load_software_runtimes(dual, dual_lock.plan, repo_root=ROOT)), 1)
-            image, = (row for phase in dual_lock.plan.phases for row in phase.images
+            self.assertEqual(len(load_software_runtimes(resolved, lock.plan, repo_root=ROOT)), 1)
+            image, = (row for phase in lock.plan.phases for row in phase.images
                       if row.role == 'metrics-server')
             self.assertEqual((image.source_ref, image.expected_config_digest, image.target_vm_ids),
                 (metrics_pin['source_ref'], metrics_pin['config_digest'], (1, 2)))
-            one_pod = replace(dual, benchmark=replace(dual.benchmark, config={
-                **dual.benchmark.config, 'applications_per_worker': 1}))
-            with self.assertRaisesRegex(ValueError, 'fresh hundred-Pod'):
-                load_software_runtimes(one_pod, dual_lock.plan, repo_root=ROOT)
             original = metrics_pin['config_digest']
             metrics_pin['config_digest'] = 'sha256:' + 'a'*64
             (root/'software.yaml').write_text(yaml.safe_dump(soft))
-            with self.assertRaisesRegex(ValueError, 'private selection image'):
+            with self.assertRaisesRegex(ValueError, 'metrics-server'):
                 resolve_experiment(root/'experiment.yaml')
             metrics_pin['config_digest'] = original
-            selected['config']['runtime_filesystem'] = 'devmapper'
-            (root/'software.yaml').write_text(yaml.safe_dump(soft))
-            with self.assertRaisesRegex(ValueError, 'Kata QEMU with overlayfs'):
-                resolve_experiment(root/'experiment.yaml')
-            selected['config']['runtime_filesystem'] = 'overlayfs'
             (root/'software.yaml').write_text(yaml.safe_dump(soft))
             experiment['benchmark']['config']['applications_per_worker'] = 99
             (root/'experiment.yaml').write_text(yaml.safe_dump(experiment))
             with self.assertRaisesRegex(ValueError, 'hundred-pod'):
                 resolve_experiment(root/'experiment.yaml')
-
-    def test_r04_producer_capture_surrounds_resource_clock_and_precedes_cleanup(self):
-        for failure in (None, ValueError, KeyboardInterrupt, 'cancel_after'):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)/TOKEN
-                root.mkdir()
-                events = []
-                guest = SimpleNamespace(vm_id=2, name='worker')
-                run = SimpleNamespace(controller=object(), worker=guest, artifacts={},
-                    reference=REF, config_digest=PIN['config_digest'],
-                    proofs={}, peak_running=0, trace_count=0,
-                    save=lambda *_args: None, nodes=lambda: None,
-                    capacity=lambda: None, collector=lambda: None,
-                    command=lambda *_args, **_kwargs: b'{"status":{"id":"image"}}',
-                    cleanup=lambda: events.append('cleanup'), traces=lambda: None)
-                image = SimpleNamespace(immutable_ref=REF, identity=SimpleNamespace(
-                    config_digest=PIN['config_digest'], manifest_digest=REF.partition('@')[2]))
-                selection = SimpleNamespace(id='kata', config={
-                    'kata_artifact': {}, 'resource_metrics': {'r04_selection_capture': True}})
-                benchmark = SimpleNamespace(config={**kata_descriptor.OPTIONS,
-                                                     'applications_per_worker': 100})
-                software = SimpleNamespace(phase='software', images=())
-                clock = SimpleNamespace(
-                    start_clock_window=lambda: events.append('clock.start') or 0,
-                    begin=lambda: None, finish_clock_window=lambda: events.append('clock.finish'))
-                timing = SimpleNamespace(resources=clock, started=True,
-                                         begin=lambda: None, finish=lambda: None)
-                def observe(stage):
-                    events.append(stage)
-                    if stage == 'after' and failure == 'cancel_after':
-                        raise KeyboardInterrupt('primary measured failure')
-
-                producer = SimpleNamespace(observe=observe, finish=lambda:
-                                           events.append('producer.finish'))
-
-                def execute(*, warmup):
-                    events.append('warmup' if warmup else 'measured')
-                    if failure in (ValueError, KeyboardInterrupt) and not warmup:
-                        raise failure('primary measured failure')
-
-                run.execute = execute
-                with (patch.object(kata_runtime, 'planned_scope', return_value=(
-                        'owner', 1, 2, selection, {'worker': SimpleNamespace(
-                            source_ref=PIN['source_ref'])})),
-                      patch.object(kata_runtime.shared, '_bound_images', return_value=(
-                          {1: object(), 2: guest}, {'worker': (None, image)})),
-                      patch.object(kata_runtime, 'verified_image_ref', return_value=REF),
-                      patch.object(kata_runtime, 'check_cri_image'),
-                      patch.object(kata_runtime, '_Run', return_value=run),
-                      patch.object(kata_runtime.timing_inputs, 'Capture', return_value=timing),
-                      patch.object(kata_runtime.resource_producer, 'Capture',
-                                   return_value=producer)):
-                    arguments = (SimpleNamespace(benchmark=benchmark),
-                        SimpleNamespace(phases=[software]), None, None, (),
-                        SimpleNamespace(registry=SimpleNamespace(
-                            guest_authority='127.0.0.1:15300')), root)
-                    if failure:
-                        with self.assertRaisesRegex(
-                                BenchmarkFailure, 'primary measured failure') as caught:
-                            kata_runtime.run_benchmark(*arguments)
-                        evidence = caught.exception.evidence
-                    else:
-                        evidence = kata_runtime.run_benchmark(*arguments)
-                self.assertEqual(evidence.metrics['trace.current_anchors'], 0.0)
-                expected = ['warmup', 'cleanup', 'before', 'clock.start', 'measured', 'clock.finish']
-                if failure is not KeyboardInterrupt:
-                    expected.append('after')
-                self.assertEqual(events, [*expected, 'producer.finish', 'cleanup'])
 
     def test_shipped_case_resolves_actual_private_profiles_lock_and_trusted_dispatch(self):
         with tempfile.TemporaryDirectory() as temporary:

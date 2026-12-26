@@ -78,32 +78,10 @@ def preflight(experiment, plan, selection, actions):
             raise ValueError('Firecracker requires software-only, empty_kata, stress, '
                              'mem_usage or kube_startup')
         # pylint: enable=import-outside-toplevel
-    if 'clock_witness' in options:
-        from modules.benchmarks.empty_kata.runtime import planned_scope  # pylint: disable=import-outside-toplevel
-        planned_scope(experiment, plan)
     if isinstance(options.get("image_pins"), Mapping):
         options["image_pins"] = {name: dict(pin) if isinstance(pin, Mapping) else pin
                                  for name, pin in options["image_pins"].items()}
     descriptor.DESCRIPTOR.resolve_options(options, "kube_kata", "options")
-    metrics_option = options.get('resource_metrics', {})
-    pods = metrics.r12_capture_pods(metrics_option)
-    if pods is not None:
-        from modules.benchmarks.wasm_memory.runtime import planned_scope as r12_scope  # pylint: disable=import-outside-toplevel
-        benchmark = experiment.benchmark
-        cohort = {10: 'ten-Pod', 100: 'hundred-Pod', 400: '400-Pod'}[pods]
-        _require('benchmark' in plan.targets and benchmark is not None
-                 and benchmark.descriptor.name == 'wasm_memory'
-                 and (benchmark.config['pods'], benchmark.config['pass']) == (pods, 'memory'),
-                 f'capture requires the {cohort} R12 memory pilot')
-        r12_scope(experiment, plan)
-    if metrics_option.get('r04_selection_capture'):
-        from modules.benchmarks.empty_kata.runtime import planned_scope as r04_scope  # pylint: disable=import-outside-toplevel
-        benchmark = experiment.benchmark
-        _require('benchmark' in plan.targets and benchmark is not None
-                 and benchmark.descriptor.name == 'empty_kata'
-                 and benchmark.config.get('applications_per_worker') == 100,
-                 'R04 capture requires the fresh hundred-Pod empty_kata benchmark')
-        r04_scope(experiment, plan)
     resources = tuple(vm for vm in experiment.infrastructure.resources
                       if vm.vm_id in selection.assigned_vm_ids)
     roles = descriptor.DESCRIPTOR.placement_tags(resources, selection.config)
@@ -125,8 +103,6 @@ def base_recipe(selection, registry_authority):
     """Admit the Kata archive before base effects; install it only in software."""
     if selection.config["runtime"] != "runc":
         artifact.verify_archive(selection.config["kata_artifact"])
-    if 'clock_witness' in selection.config:
-        artifact.verify_clock_witness(selection.config['clock_witness'])
     return kubecontrol.base_recipe(selection, registry_authority)
 
 
@@ -208,20 +184,9 @@ def _docker_package_readback(context):
                      'Installed canonical Docker/containerd package versions differ')
 
 
-def _witness_nonce(context):
-    root = context.evidence_root
-    nonce = root.parents[1].name
-    _require(root.parent.name == 'software' and re.fullmatch(r'module-[0-9]+', root.name)
-             and re.fullmatch(r'[0-9a-f]{32}', nonce), 'Invalid Kata witness invocation directory')
-    return nonce
-
-
-def _shim_wrapper(hypervisor, nonce=None):
+def _shim_wrapper(hypervisor):
     config = ("KATA_CONF_FILE=/opt/kata/share/defaults/kata-containers/"
               f"configuration-{hypervisor}.toml")
-    if nonce is not None and hypervisor == "qemu":
-        return (f"#!/bin/bash\nCONTINUUM_R04_CLOCK_WITNESS={nonce} \\\n"
-                f'{config} \\\n  exec {artifact.WITNESS_EXECUTABLE} "$@"\n')
     return f'#!/bin/bash\n{config} /opt/kata/bin/containerd-shim-kata-v2 "$@"\n'
 
 
@@ -236,7 +201,6 @@ def _postcheck(context, inventory, reference, assets):
              == {name: name for name in ("kata-qemu", "kata-fc", "runc")}
              and len(document["items"]) == 3, "Kata RuntimeClass handlers differ")
     workers = inventory["all"]["children"]["clouds"]["children"]
-    nonce = _witness_nonce(context) if 'clock_witness' in context.selection.config else None
     for resource, guest in context.targets:
         if resource.tags.get("role") != "worker":
             continue
@@ -252,7 +216,7 @@ def _postcheck(context, inventory, reference, assets):
         for hypervisor in ("qemu", "fc"):
             wrapper = _query(context, guest, ["cat", "/usr/local/bin/containerd-shim-kata-"
                                               + hypervisor + "-v2"])
-            _require("\n".join(wrapper) + "\n" == _shim_wrapper(hypervisor, nonce),
+            _require("\n".join(wrapper) + "\n" == _shim_wrapper(hypervisor),
                      "Installed Kata shim wrapper differs")
             config = tomllib.loads("\n".join(_query(context, guest, ["sudo", "-n", "cat",
                 f"/opt/kata/share/defaults/kata-containers/configuration-{hypervisor}.toml"])))
@@ -276,11 +240,6 @@ def _postcheck(context, inventory, reference, assets):
                 _require(hashes == [FIRECRACKER_SHA256+'  /opt/kata/bin/firecracker',
                                     JAILER_SHA256+'  /opt/kata/bin/jailer'],
                          'Installed Firecracker or jailer hash differs')
-        if nonce is not None:
-            hashes = _query(context, guest, ['sudo', '-n', 'sha256sum',
-                                             artifact.WITNESS_EXECUTABLE])
-            _require(hashes == [artifact.WITNESS_SHA256+'  '+artifact.WITNESS_EXECUTABLE],
-                     'Installed private Kata clock witness differs')
         config = tomllib.loads("\n".join(_query(context, guest, [
             "sudo", "-n", "cat", "/etc/containerd/config.toml"])))
         cri = config["plugins"]["io.containerd.grpc.v1.cri"]["containerd"]
@@ -335,17 +294,7 @@ def prepare(context):
     if context.selection.config["runtime"] != "runc":
         archive = artifact.verify_archive(context.selection.config["kata_artifact"])
     option = context.selection.config.get('resource_metrics')
-    capture_targets = {'capture_node': None}
-    if option and metrics.capture_path(option):
-        worker, = (guest for resource, guest in context.targets
-                   if resource.tags.get('role') == 'worker')
-        capture_targets['capture_node'] = worker.name.replace('_', '')
-        if option.get('r04_selection_capture'):
-            controller, = (guest for resource, guest in context.targets
-                           if resource.tags.get('role') == 'controller')
-            capture_targets.update(capture_node=controller.name.replace('_', ''),
-                                   capture_second_node=worker.name.replace('_', ''))
-    resource_metrics = metrics.bind(context, **capture_targets) if option is not None else None
+    resource_metrics = metrics.bind(context) if option is not None else None
     kubernetes_context = _kubernetes_context(context)
     assets = prepare_kubernetes_assets(
         context.selection, context.targets, kubernetes_context.images, context.staged_images,
@@ -376,7 +325,7 @@ def prepare(context):
             metrics.verify(lambda guest, arguments, timeout: _query(
                 context, guest, arguments, timeout=timeout), controller,
                 tuple(guest for _resource, guest in context.targets), resource_metrics[0],
-                option, **capture_targets)
+                option)
         elif archive is not None and index == 2:
             context.forwards.assert_live()
             _docker_package_readback(context)
@@ -402,11 +351,6 @@ def _kata_inventory(context, archive, reference, assets, inventory):
         "rm_kata_containers_runtime": context.selection.config['runtime'],
         "rm_kata_containers_owner": "software.module:" + context.selection.id,
     })
-    if 'clock_witness' in context.selection.config:
-        path = artifact.verify_clock_witness(context.selection.config['clock_witness'])
-        inventory["all"]["vars"].update(
-            rm_kata_containers_clock_witness=str(path),
-            rm_kata_containers_clock_witness_nonce=_witness_nonce(context))
     workers = inventory["all"]["children"]["clouds"]
     hosts = workers.pop("hosts")
     workers["children"] = {}

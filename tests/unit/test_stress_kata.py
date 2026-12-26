@@ -53,7 +53,7 @@ class StressKataInputTests(unittest.TestCase):
             runtime.planned_scope(experiment, locked.plan)
             software, = experiment.software
             for change in ({'runtime': 'runc'}, {'runtime_filesystem': 'devmapper'},
-                           {'clock_witness': {}}, {'pod_capacity': {}},
+                           {'pod_capacity': {}},
                            {'resource_metrics': {'r04_selection_capture': True}}):
                 bad = replace(software, config={**software.config, **change})
                 with self.subTest(change=change), self.assertRaises(ValueError):

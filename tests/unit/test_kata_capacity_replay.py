@@ -18,7 +18,6 @@ from modules.benchmarks import analysis, kube_sleep, result_bundle
 from modules.benchmarks.kata_capacity import runtime
 from modules.benchmarks.kata_capacity.descriptor import IMAGE_PIN
 from modules.benchmarks.kata_capacity.replay import replay
-from modules.software.kube_kata.artifact import WITNESS_SHA256
 from tests.unit.kubernetes_fixtures import kata_options
 from tests.unit.test_kata_capacity import admitted_job
 from tests.unit.test_stress_inputs import RUN_ID, replace_artifact, write_guest_inputs
@@ -31,7 +30,7 @@ def _prepared(source, witness=False):
     options['node_artifact'].update(sha256=kube_sleep.NODE_PIN,
                                     manifest_sha256=kube_sleep.MANIFEST_PIN)
     if witness:
-        options['clock_witness'] = {'path': '/private/shim', 'sha256': WITNESS_SHA256}
+        options['clock_witness'] = {}
     clusters = [{'id': role, 'tier': 'cloud', 'resources': {'vms': {'count': 1,
                  'spec': {'cores': 8, 'memory_gb': memory, 'cpu_quota': 1.0}}}}
                 for role, memory in [('controller', 16), ('worker', 128)]]
@@ -256,11 +255,9 @@ class CapacityReplayTests(unittest.TestCase):
         self.assertEqual(report['observations'][-1]['pending_unassigned'], 1)
         self.assertFalse(report['scientific_qualified'])
 
-    def test_recomputed_witness_lock_is_incompatible_with_capacity(self):
-        with TemporaryDirectory() as source:
-            locked = _prepared(Path(source), witness=True)
-        with self.assertRaises(ValueError):
-            runtime.planned_scope(locked.experiment, locked.plan)
+    def test_legacy_clock_witness_rejected_before_capacity_planning(self):
+        with TemporaryDirectory() as source, self.assertRaisesRegex(ValueError, 'clock_witness'):
+            _prepared(Path(source), witness=True)
 
     def test_clean_but_held_attempt_cannot_be_promoted(self):
         with TemporaryDirectory() as folder:

@@ -31,7 +31,6 @@ class WasmDenseStartupTests(WasmRuntimeCase):
     def test_addon_startup400_admits_exact_stock_cohort(self):
         from modules.benchmarks.wasm_memory import descriptor, runtime
         from modules.runtime_dispatch import software_action_groups
-        from modules.software.kube_kata import metrics
         from modules.software.kube_kata import runtime as kube_kata
 
         for arm in ADDON_ARMS:
@@ -84,10 +83,10 @@ class WasmDenseStartupTests(WasmRuntimeCase):
                     groups = software_action_groups(lock.experiment, lock.plan)
                     actions, = (entries for owner, entries in groups.items() if owner.id == module.id)
                     kube_kata.preflight(lock.experiment, lock.plan, module, actions)
-                    private = replace(module, config={**module.config, 'resource_metrics': {
-                        'kubelet_insecure_tls': True, metrics.R12_DENSE_400_OPTION: True}})
+                    stale = replace(module, config={**module.config, 'resource_metrics': {
+                        'kubelet_insecure_tls': True, 'r12_dense_400_selection_capture': True}})
                     with self.assertRaisesRegex(ValueError, 'stock Metrics Server'):
-                        runtime.planned_scope(replace(lock.experiment, software=(private, addon)),
+                        runtime.planned_scope(replace(lock.experiment, software=(stale, addon)),
                                               lock.plan)
 
     def test_startup400_holds_cleanup_without_full_native_bindings(self):
@@ -265,7 +264,6 @@ class WasmDenseStartupTests(WasmRuntimeCase):
 
     def test_python_startup400_requires_exact_stock_cohort(self):
         from modules.benchmarks.wasm_memory import descriptor, runtime
-        from modules.software.kube_kata import metrics
 
         options = {**descriptor.OPTIONS, 'pods': 400, 'image_pins': {'worker': PIN}}
         self.assertEqual(descriptor.resolve_options(options, 'fixture', 'config'), options)
@@ -294,10 +292,10 @@ class WasmDenseStartupTests(WasmRuntimeCase):
             lock = prepare_lock(resolve_experiment(case_file))
             self.assertEqual(load_benchmark_runtime(lock, repo_root=ROOT).procedure_id, 'wasm_memory')
             module, = lock.experiment.software
-            private = replace(module, config={**module.config, 'resource_metrics': {
-                'kubelet_insecure_tls': True, metrics.R12_DENSE_400_OPTION: True}})
+            stale = replace(module, config={**module.config, 'resource_metrics': {
+                'kubelet_insecure_tls': True, 'r12_dense_400_selection_capture': True}})
             with self.assertRaisesRegex(ValueError, 'stock Metrics Server'):
-                runtime.planned_scope(replace(lock.experiment, software=(private,)), lock.plan)
+                runtime.planned_scope(replace(lock.experiment, software=(stale,)), lock.plan)
 
     def test_grouped_python_400_validates_exact_runtime_and_task_replies(self):
         from modules.benchmarks.wasm_memory import runtime
@@ -467,13 +465,12 @@ class WasmDenseStartupTests(WasmRuntimeCase):
                   patch.object(runtime._Run, 'bind')):
                 child, _ = run.dense_binding([], 'dense-001.')
                 child.save('proof', b'ab', stream_limit=2)
-                for options in ({'producer': True}, {'stream_limit': 1}, {'stream_limit': 2.0},
+                for options in ({'stream_limit': 1}, {'stream_limit': 2.0},
                                 {'stream_limit': runtime.NATIVE_STREAM_LIMIT+1}):
                     with self.subTest(options=options), self.assertRaises(ValueError):
                         child.save('extra', b'ab', **options)
                 self.assertEqual(child.artifacts, {'proof': run.artifacts['dense-001.proof']})
-                self.assertEqual((run.native_bytes, run.producer_bytes, child.native_bytes),
-                                 (2, 0, 0))
+                self.assertEqual((run.native_bytes, child.native_bytes), (2, 0))
 
     def test_scoped_startup100_uses_parent_controller_and_rejects_cross_batch_changes(self):
         from modules.benchmarks.wasm_memory import runtime
