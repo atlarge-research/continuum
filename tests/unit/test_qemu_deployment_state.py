@@ -101,9 +101,30 @@ class DeploymentStateTests(unittest.TestCase):
         self.assertEqual(replay, original)
         self.assertTrue(all(not guest.overlay_path.exists() for guest in replay.guests))
 
+    def test_resume_requires_the_supported_integer_schema_version(self):
+        """A valid deployment still needs an exact, typed receipt version."""
+        path = self.write(self.record())
+        document = json.loads(path.read_bytes())
+        version = document.pop("schema_version")
+        self.source["run"]["targets"] = ["software", "benchmark"]
+        resume = self.resolve()
+        for value in (None, str(version), True, float(version), version + 1):
+            with self.subTest(value=value):
+                invalid = dict(document, schema_version=value)
+                path.write_text(json.dumps(invalid), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "schema_version"):
+                    self.load(resume)
+        path.write_text(json.dumps(document), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "schema_version"):
+            self.load(resume)
+
     def test_transitions_only_advance_once_in_order_and_keep_guest_identity(self):
         initial = self.record()
         self.write(initial)
+        self.source["run"]["targets"] = ["benchmark"]
+        resume = self.resolve()
+        with self.assertRaisesRegex(ValueError, "phase"):
+            self.load(resume)
         for phase in ("infrastructure", "benchmark"):
             with self.assertRaisesRegex(ValueError, "next"):
                 self.advance(initial, phase)
@@ -113,8 +134,6 @@ class DeploymentStateTests(unittest.TestCase):
         self.write(software)
         benchmark = self.advance(software, "benchmark")
         self.write(benchmark)
-        self.source["run"]["targets"] = ["benchmark"]
-        resume = self.resolve()
         with self.assertRaisesRegex(ValueError, "phase"):
             self.load(resume)
 
@@ -128,6 +147,8 @@ class DeploymentStateTests(unittest.TestCase):
 
     def test_rejects_wrong_guest_identity_or_disk_pair(self):
         first, *rest = self.guests
+        with self.assertRaisesRegex(ValueError, "duplicate QEMU guest ip"):
+            self.record((replace(first, ip=rest[0].ip), *rest))
         for invalid in (
             replace(first, vm_id=True),
             replace(first, uuid=rest[0].uuid),

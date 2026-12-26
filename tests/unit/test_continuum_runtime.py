@@ -1,4 +1,4 @@
-"""Runtime target selection and infrastructure inventory generation."""
+"""Infrastructure inventory generation for QEMU."""
 
 import pathlib
 import tempfile
@@ -7,10 +7,11 @@ from unittest import mock
 
 from infrastructure import ansible as infrastructure_ansible
 from infrastructure import orchestration_schema
-from input.configuration import runtime_phase_targets
 
 
-class RuntimeTargetResolutionTests(unittest.TestCase):
+class InfrastructureInventoryTests(unittest.TestCase):
+    """Cover generated inventory groups, guest login names and defaults."""
+
     def test_canonical_infrastructure_only_groups_use_the_parsed_base_tier(self):
         from tests.unit.test_qemu_runtime import _experiment
         from modules.infrastructure.qemu import runtime
@@ -29,97 +30,6 @@ class RuntimeTargetResolutionTests(unittest.TestCase):
             self.assertIn("[base_cloud]", inventory)
             self.assertNotIn("[base_edge]", inventory)
             self.assertNotIn("kubeversion", inventory)
-
-    def test_resolve_targets_infrastructure_only(self):
-        config = {"domains": {"run": {"targets": ["infrastructure"]}}}
-        self.assertEqual(runtime_phase_targets.resolve_runtime_targets(config), (True, False, False))
-
-    def test_resolve_targets_software_only_without_infrastructure(self):
-        config = {
-            "infrastructure": {"provider": "qemu"},
-            "domains": {"run": {"targets": ["software"]}},
-        }
-        self.assertEqual(runtime_phase_targets.resolve_runtime_targets(config), (False, True, False))
-
-    def test_resolve_targets_application_supported(self):
-        config = {
-            "infrastructure": {"provider": "qemu"},
-            "domains": {"run": {"targets": ["application"]}},
-        }
-        self.assertEqual(runtime_phase_targets.resolve_runtime_targets(config), (False, False, True))
-
-    def test_resolve_targets_rejects_fresh_application_without_software(self):
-        for targets in (
-            ["infrastructure", "application"],
-            ["application", "infrastructure"],
-        ):
-            with self.subTest(targets=targets):
-                config = {"domains": {"run": {"targets": targets}}}
-                with self.assertRaisesRegex(
-                    ValueError,
-                    r"domains\.run\.targets: fresh application execution requires the software phase",
-                ):
-                    runtime_phase_targets.resolve_runtime_targets(config)
-
-    def test_resolve_targets_preserves_valid_fresh_and_resume_combinations(self):
-        cases = (
-            (["infrastructure"], (True, False, False)),
-            (["infrastructure", "software"], (True, True, False)),
-            (["infrastructure", "software", "application"], (True, True, True)),
-            (["software"], (False, True, False)),
-            (["software", "application"], (False, True, True)),
-            (["application"], (False, False, True)),
-        )
-        for targets, expected in cases:
-            with self.subTest(targets=targets):
-                config = {
-                    "infrastructure": {"provider": "qemu"},
-                    "domains": {"run": {"targets": targets}},
-                }
-                self.assertEqual(runtime_phase_targets.resolve_runtime_targets(config), expected)
-
-    def test_resolve_targets_allows_only_qemu_resume_but_accepts_fresh_runs(self):
-        for provider_name in ("aws", "gcp", "baremetal"):
-            with self.subTest(provider=provider_name, mode="resume"):
-                config = {
-                    "infrastructure": {"provider": provider_name},
-                    "domains": {"run": {"targets": ["software"]}},
-                }
-                with self.assertRaisesRegex(
-                    ValueError, "does not support run.targets that skip infrastructure"
-                ):
-                    runtime_phase_targets.resolve_runtime_targets(config)
-
-            with self.subTest(provider=provider_name, mode="fresh"):
-                config["domains"]["run"]["targets"] = ["infrastructure", "software"]
-                self.assertEqual(
-                    runtime_phase_targets.resolve_runtime_targets(config),
-                    (True, True, False),
-                )
-
-        config = {
-            "infrastructure": {"provider": "qemu"},
-            "domains": {"run": {"targets": ["application"]}},
-        }
-        self.assertEqual(
-            runtime_phase_targets.resolve_runtime_targets(config),
-            (False, False, True),
-        )
-
-    def test_required_completed_phase_for_resume(self):
-        self.assertIsNone(runtime_phase_targets.required_state_phase_for_targets(True, False, False))
-        self.assertEqual(
-            runtime_phase_targets.required_state_phase_for_targets(False, True, False),
-            "infrastructure",
-        )
-        self.assertEqual(
-            runtime_phase_targets.required_state_phase_for_targets(False, False, True),
-            "software",
-        )
-
-
-class InfrastructureInventoryTests(unittest.TestCase):
-    """Cover generated inventory groups, guest login names and defaults."""
 
     def test_create_inventory_vm_infra_only_cloud_does_not_require_kube_version(self):
         config = {

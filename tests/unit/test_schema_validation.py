@@ -5,7 +5,6 @@ from pathlib import Path
 
 from input.configuration import (
     provider_schema_validation,
-    run_schema_validation,
     validation_utils,
 )
 
@@ -13,113 +12,6 @@ from input.configuration import (
 class SchemaValidationTests(unittest.TestCase):
     def setUp(self):
         self.path = Path("/tmp/schema-validation.yaml")
-        self.allowed_targets = {"infrastructure", "software", "application"}
-        self.allowed_registry_refresh_modes = {"missing", "all"}
-
-    def test_validate_run_normalizes_and_defaults_registry_refresh(self):
-        run = {"targets": [" infrastructure ", "software"]}
-        targets = run_schema_validation.validate_run(
-            run,
-            self.path,
-            "run",
-            self.allowed_targets,
-            self.allowed_registry_refresh_modes,
-        )
-        self.assertEqual(targets, ["infrastructure", "software"])
-        self.assertEqual(run["registry_refresh"], "missing")
-        self.assertFalse(run["prepare_for_resume"])
-        self.assertNotIn("dry_run", run)
-        self.assertNotIn("clean", run)
-
-    def test_validate_run_rejects_removed_flags(self):
-        for key in ("dry_run", "clean"):
-            for value in (False, True):
-                with self.subTest(key=key, value=value):
-                    with self.assertRaisesRegex(ValueError, rf"run\.{key}.*unexpected key"):
-                        run_schema_validation.validate_run(
-                            {"targets": ["infrastructure"], key: value},
-                            self.path,
-                            "run",
-                            self.allowed_targets,
-                            self.allowed_registry_refresh_modes,
-                        )
-
-    def test_validate_run_accepts_prepare_for_resume_for_infra_only(self):
-        run = {"targets": ["infrastructure"], "prepare_for_resume": True}
-        targets = run_schema_validation.validate_run(
-            run,
-            self.path,
-            "run",
-            self.allowed_targets,
-            self.allowed_registry_refresh_modes,
-        )
-        self.assertEqual(targets, ["infrastructure"])
-        self.assertTrue(run["prepare_for_resume"])
-
-    def test_validate_run_rejects_non_boolean_prepare_for_resume(self):
-        run = {"targets": ["infrastructure"], "prepare_for_resume": "true"}
-        with self.assertRaises(ValueError) as exc:
-            run_schema_validation.validate_run(
-                run,
-                self.path,
-                "run",
-                self.allowed_targets,
-                self.allowed_registry_refresh_modes,
-            )
-        self.assertIn("run.prepare_for_resume", str(exc.exception))
-        self.assertIn("must be boolean", str(exc.exception))
-
-    def test_validate_run_rejects_prepare_for_resume_outside_infra_only(self):
-        run = {
-            "targets": ["infrastructure", "software"],
-            "prepare_for_resume": True,
-        }
-        with self.assertRaises(ValueError) as exc:
-            run_schema_validation.validate_run(
-                run,
-                self.path,
-                "run",
-                self.allowed_targets,
-                self.allowed_registry_refresh_modes,
-            )
-        self.assertIn("run.prepare_for_resume", str(exc.exception))
-        self.assertIn("run.targets is exactly [infrastructure]", str(exc.exception))
-
-    def test_validate_run_accepts_registry_refresh_modes(self):
-        for source, expected in (("missing", "missing"), ("all", "all"), (" ALL ", "all")):
-            with self.subTest(source=source):
-                run = {"targets": ["infrastructure"], "registry_refresh": source}
-                run_schema_validation.validate_run(
-                    run, self.path, "run", self.allowed_targets,
-                    self.allowed_registry_refresh_modes,
-                )
-                self.assertEqual(run["registry_refresh"], expected)
-
-    def test_validate_run_rejects_removed_image_prefetch_even_with_new_field(self):
-        for include_new in (False, True):
-            with self.subTest(include_new=include_new):
-                run = {"targets": ["infrastructure"], "image_prefetch": "off"}
-                if include_new:
-                    run["registry_refresh"] = "missing"
-                with self.assertRaisesRegex(ValueError, "run.image_prefetch") as exc:
-                    run_schema_validation.validate_run(
-                        run, self.path, "run", self.allowed_targets,
-                        self.allowed_registry_refresh_modes,
-                    )
-                self.assertIn("unexpected key", str(exc.exception))
-
-    def test_validate_run_rejects_invalid_registry_refresh(self):
-        run = {"targets": ["infrastructure"], "registry_refresh": "always"}
-        with self.assertRaises(ValueError) as exc:
-            run_schema_validation.validate_run(
-                run,
-                self.path,
-                "run",
-                self.allowed_targets,
-                self.allowed_registry_refresh_modes,
-            )
-        self.assertIn("run.registry_refresh", str(exc.exception))
-        self.assertIn("must be one of all, missing", str(exc.exception))
 
     def test_is_finite_number_accepts_only_finite_builtin_numbers(self):
         """Large integers stay finite regardless of floating-point range."""

@@ -42,6 +42,7 @@ class ResolvedExperimentTests(unittest.TestCase):
         self.assertEqual(result, self.resolve())
         self.assertEqual(result.run.targets, ("infrastructure", "software", "benchmark"))
         self.assertEqual(result.run.registry_refresh, "missing")
+        self.assertFalse(result.run.prepare_for_resume)
         self.assertIsNone(result.run.required_prior_phase)
         self.assertEqual(result.provider.descriptor.name, "qemu")
         self.assertTrue(result.provider.config["netperf"])
@@ -78,8 +79,20 @@ class ResolvedExperimentTests(unittest.TestCase):
         run = self.experiment["run"]
         run.pop("registry_refresh", None)
         self.assertEqual(self.resolve().run.registry_refresh, "missing")
-        run["registry_refresh"] = " All "
-        self.assertEqual(self.resolve().run.registry_refresh, "all")
+        for source, expected in ((" MISSING ", "missing"), (" All ", "all")):
+            with self.subTest(source=source):
+                run["registry_refresh"] = source
+                self.assertEqual(self.resolve().run.registry_refresh, expected)
+
+    def test_rejects_retired_run_flags(self):
+        """Old flags must fail before provisioning, even when set to false."""
+        for key in ("dry_run", "clean"):
+            for value in (False, True):
+                with self.subTest(key=key, value=value), mock.patch.dict(
+                    self.experiment["run"], {key: value},
+                ):
+                    with self.assertRaisesRegex(ValueError, rf"run\.{key}: unexpected key"):
+                        self.resolve()
 
     def test_rejects_invalid_or_misplaced_registry_refresh(self):
         """Only supported run-level refresh modes may affect image selection."""
@@ -300,6 +313,11 @@ class ResolvedExperimentTests(unittest.TestCase):
         run["prepare_for_resume"] = True
         with self.assertRaisesRegex(ValueError, "prepare_for_resume:.*infrastructure-only"):
             self.resolve()
+        del self.experiment["benchmark"]
+        run["targets"] = [" infrastructure "]
+        resolved = self.resolve().run
+        self.assertEqual(resolved.targets, ("infrastructure",))
+        self.assertTrue(resolved.prepare_for_resume)
 
     def test_each_selector_clause_must_match_and_only_software_allows_a_union(self):
         """A valid clause cannot mask an empty one or broaden a benchmark assignment."""
